@@ -219,16 +219,6 @@ jobs:
       working-directory: ${{ runner.temp }}
       run: |
         "$RUNNER_TEMP/clean/bin/pip" install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)[mcp]"
-        printf '%s\n' \
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
-          '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-          | "$RUNNER_TEMP/clean/bin/nlp2sql-mcp" > mcp-answers.txt
-        "$RUNNER_TEMP/clean/bin/python" - <<'EOF'
-        import json
-
-        answers = {message["id"]: message["result"] for message in map(json.loads, open("mcp-answers.txt"))}
-        tools = sorted(tool["name"] for tool in answers[2]["tools"])
-        print(tools)
-        assert tools == ["ask_database", "explain_sql", "explore_schema", "list_databases", "run_sql"], tools
-        EOF
+        "$RUNNER_TEMP/clean/bin/python" "$GITHUB_WORKSPACE/.github/scripts/mcp_handshake.py" \
+          "$RUNNER_TEMP/clean/bin/nlp2sql-mcp" | tee mcp-tools.json
+        grep -F '"tools": ["ask_database", "explain_sql", "explore_schema", "list_databases", "run_sql"]' mcp-tools.json

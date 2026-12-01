@@ -19,27 +19,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = {"ask_database", "explore_schema", "run_sql", "list_databases", "explain_sql"}
 
-# What an MCP client sends first: the handshake, then a request for the tools
-HANDSHAKE = "\n".join(
-    json.dumps(message)
-    for message in (
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "nlp2sql-tests", "version": "0"},
-            },
-        },
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-    )
-)
+# Talks to the server the way a client does; CI runs the same script against the wheel
+HANDSHAKE = ROOT / ".github" / "scripts" / "mcp_handshake.py"
 
 
-def _run(command: list[str], tmp_path: Path, stdin: str = "") -> subprocess.CompletedProcess:
+def _run(command: list[str], tmp_path: Path) -> subprocess.CompletedProcess:
     # No provider key and no database alias: nothing here may reach a provider or a database
     environment = {
         name: value
@@ -48,7 +32,7 @@ def _run(command: list[str], tmp_path: Path, stdin: str = "") -> subprocess.Comp
     }
     environment["PYTHONPATH"] = str(ROOT / "src")
     return subprocess.run(  # noqa: S603 (commands built in this file)
-        command, input=stdin, capture_output=True, text=True, env=environment, cwd=tmp_path, timeout=120, check=False
+        command, capture_output=True, text=True, env=environment, cwd=tmp_path, timeout=120, check=False
     )
 
 
@@ -134,10 +118,9 @@ def test_the_server_answers_a_client_and_lists_its_tools(tmp_path: Path, command
     if not _sdk_installed():
         pytest.skip("needs the mcp extra")
 
-    child = _run(command, tmp_path, stdin=HANDSHAKE + "\n")
+    child = _run([sys.executable, str(HANDSHAKE), *command], tmp_path)
 
+    # The script fails when stdout carries anything but the protocol, or when the server
+    # does not exit once the client closes its input
     assert child.returncode == 0, child.stderr[-2000:]
-    # stdout carries the protocol and nothing else: one JSON message per line
-    answers = {message["id"]: message["result"] for message in map(json.loads, child.stdout.splitlines())}
-    assert answers[1]["serverInfo"]["name"] == "nlp2sql"
-    assert {tool["name"] for tool in answers[2]["tools"]} == TOOLS
+    assert json.loads(child.stdout) == {"server": "nlp2sql", "tools": sorted(TOOLS)}
