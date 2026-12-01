@@ -22,6 +22,10 @@ pre-1.0.
 
 ## [Unreleased]
 
+### Removed
+
+- **Nine dependencies that no module imported.** `pip install nlp2sql` no longer installs `sqlalchemy`, `sqlalchemy-redshift`, `psycopg`, `greenlet`, `pandas`, `boto3`, `redis` or `azure-identity`, and no longer declares `httpx`, which the provider SDKs bring anyway. nlp2sql works the same without them. If your project imports one of them and relied on nlp2sql to install it, add it to your own dependencies.
+
 ## [0.2.0rc22] - 2026-11-20
 
 ### Added
