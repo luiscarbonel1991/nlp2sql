@@ -42,14 +42,14 @@ The library is designed for both simple schemas and large warehouses, but all pu
 
 | Document | Description |
 |----------|-------------|
-| [Architecture](docs/ARCHITECTURE.md) | Runtime flow, services, ports, and diagrams |
-| [API Reference](docs/API.md) | Python API, CLI, hooks, and metadata reference |
-| [Configuration](docs/CONFIGURATION.md) | Environment variables, examples, semantic context, cache behavior |
-| [Enterprise Guide](docs/ENTERPRISE.md) | Governed usage, scale, and deployment patterns |
-| [Redshift Support](docs/Redshift.md) | Redshift-specific notes using public examples |
-| [MySQL and MariaDB Support](docs/MySQL.md) | Install, connection URLs, read-only execution and dialect notes |
-| [Examples](examples/README.md) | Safe public examples based on the local e-commerce domain |
-| [Contributing](CONTRIBUTING.md) | Contribution guidelines |
+| [Architecture](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ARCHITECTURE.md) | Runtime flow, services, ports, and diagrams |
+| [API Reference](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md) | Python API, CLI, hooks, and metadata reference |
+| [Configuration](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/CONFIGURATION.md) | Environment variables, examples, semantic context, cache behavior |
+| [Enterprise Guide](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ENTERPRISE.md) | Governed usage, scale, and deployment patterns |
+| [Redshift Support](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/Redshift.md) | Redshift-specific notes using public examples |
+| [MySQL and MariaDB Support](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/MySQL.md) | Install, connection URLs, read-only execution and dialect notes |
+| [Examples](https://github.com/luiscarbonel1991/nlp2sql/blob/main/examples/README.md) | Safe public examples based on the local e-commerce domain |
+| [Contributing](https://github.com/luiscarbonel1991/nlp2sql/blob/main/CONTRIBUTING.md) | Contribution guidelines |
 
 ## Installation
 
@@ -241,7 +241,7 @@ At runtime the library:
 7. optionally validates, executes, and repairs
 8. returns a `QueryResult` with debug metadata
 
-See [Architecture](docs/ARCHITECTURE.md) for the full breakdown.
+See [Architecture](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ARCHITECTURE.md) for the full breakdown.
 
 ## Public Example Domain
 
@@ -354,12 +354,12 @@ uv run pytest -m "integration and llm"
 }
 ```
 
-See [mcp_server/README.md](mcp_server/README.md) for details.
+See [mcp_server/README.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/mcp_server/README.md) for details.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/CONTRIBUTING.md).
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](https://github.com/luiscarbonel1991/nlp2sql/blob/main/LICENSE).
