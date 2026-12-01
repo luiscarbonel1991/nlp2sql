@@ -34,7 +34,8 @@ jobs:
     - name: Install dependencies
       run: |
         uv pip install --system .
-        uv pip install --system ".[dev]"
+        # mcp: tests/mcp starts the MCP server and needs the SDK
+        uv pip install --system ".[dev,mcp]"
 
     - name: Unit tests
       env:
@@ -203,3 +204,31 @@ jobs:
       run: |
         "$RUNNER_TEMP/clean/bin/python" -c "import nlp2sql; print('nlp2sql', nlp2sql.__version__)"
         "$RUNNER_TEMP/clean/bin/nlp2sql" --help
+
+    - name: Without the mcp extra, the MCP command says what to install
+      working-directory: ${{ runner.temp }}
+      run: |
+        if "$RUNNER_TEMP/clean/bin/nlp2sql-mcp" 2> mcp-error.txt; then
+          echo "nlp2sql-mcp started without the MCP SDK"
+          exit 1
+        fi
+        cat mcp-error.txt
+        grep -F "pip install 'nlp2sql[mcp]'" mcp-error.txt
+
+    - name: With the mcp extra, the MCP server lists its tools
+      working-directory: ${{ runner.temp }}
+      run: |
+        "$RUNNER_TEMP/clean/bin/pip" install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)[mcp]"
+        printf '%s\n' \
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+          '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+          '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+          | "$RUNNER_TEMP/clean/bin/nlp2sql-mcp" > mcp-answers.txt
+        "$RUNNER_TEMP/clean/bin/python" - <<'EOF'
+        import json
+
+        answers = {message["id"]: message["result"] for message in map(json.loads, open("mcp-answers.txt"))}
+        tools = sorted(tool["name"] for tool in answers[2]["tools"])
+        print(tools)
+        assert tools == ["ask_database", "explain_sql", "explore_schema", "list_databases", "run_sql"], tools
+        EOF
