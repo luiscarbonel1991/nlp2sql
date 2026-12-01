@@ -26,6 +26,22 @@ pre-1.0.
 
 - **Python 3.13 and 3.14.** Both are declared in the package metadata and the unit tests run on them in CI, next to 3.10 and 3.12.
 
+- **The MCP server installs with the package.** `pip install 'nlp2sql[mcp]'` brings the server and the MCP SDK it needs, and the new `nlp2sql-mcp` command starts it (`python -m nlp2sql.mcp_server` does the same). An MCP configuration no longer needs a clone of the repository:
+
+  ```json
+  { "command": "uvx", "args": ["--from", "nlp2sql[mcp]", "nlp2sql-mcp"] }
+  ```
+
+  Without the extra, the command says what to install instead of failing on an import.
+
+### Changed
+
+- The MCP server moved from `mcp_server/` at the root of the repository to `nlp2sql.mcp_server` inside the package, and takes the version of the package. `mcp_server/pyproject.toml` is gone, which leaves four copies of the version to bump instead of seven.
+
+### Deprecated
+
+- **Starting the MCP server with `python /path/to/nlp2sql/mcp_server/server.py`.** The file is now a launcher for the server of the package, so existing configurations keep working. It will be removed in a later release: use the `nlp2sql-mcp` command.
+
 ### Removed
 
 - **Nine dependencies that no module imported.** `pip install nlp2sql` no longer installs `sqlalchemy`, `sqlalchemy-redshift`, `psycopg`, `greenlet`, `pandas`, `boto3`, `redis` or `azure-identity`, and no longer declares `httpx`, which the provider SDKs bring anyway. nlp2sql works the same without them. If your project imports one of them and relied on nlp2sql to install it, add it to your own dependencies.

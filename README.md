@@ -337,14 +337,14 @@ uv run pytest -m "integration and llm"
 
 ## MCP Server
 
-`nlp2sql` includes a Model Context Protocol server for assistant integration.
+`nlp2sql` includes a Model Context Protocol server, so an assistant such as Claude Code or Claude Desktop can ask your database questions. It installs with the `mcp` extra (`pip install 'nlp2sql[mcp]'`) and starts with the `nlp2sql-mcp` command. With `uvx` the configuration needs no install step:
 
 ```json
 {
   "mcpServers": {
     "nlp2sql": {
-      "command": "python",
-      "args": ["/path/to/nlp2sql/mcp_server/server.py"],
+      "command": "uvx",
+      "args": ["--from", "nlp2sql[mcp]", "nlp2sql-mcp"],
       "env": {
         "OPENAI_API_KEY": "${OPENAI_API_KEY}",
         "NLP2SQL_DEFAULT_DB_URL": "postgresql://testuser:testpass@localhost:5432/testdb"

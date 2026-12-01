@@ -131,7 +131,7 @@ NLP2SQL_CACHE_ENABLED=true
 
 ## MCP Server
 
-Located in `mcp_server/` - provides tools for AI assistants:
+Located in `src/nlp2sql/mcp_server/`, installed with the `mcp` extra and started with `nlp2sql-mcp` - provides tools for AI assistants:
 - `ask_database` - Natural language to SQL with optional execution
 - `explore_schema` - Schema discovery
 - `run_sql` - Direct SQL execution (read-only)

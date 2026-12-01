@@ -41,7 +41,7 @@ class FastMCP:
 
 sys.modules["mcp.server.fastmcp"] = types.SimpleNamespace(FastMCP=FastMCP)
 
-from mcp_server import server
+from nlp2sql.mcp_server import server
 
 SECRET = os.environ["TEST_SECRET"]
 URL = f"postgresql://reader:{SECRET}@db.example.com:5432/shop"
@@ -124,7 +124,7 @@ def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
         for name, value in os.environ.items()
         if not name.startswith("NLP2SQL_") and not name.endswith("_API_KEY")
     }
-    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "src")])
+    environment["PYTHONPATH"] = str(ROOT / "src")
     environment["TEST_SECRET"] = MARKER
     child = subprocess.run(  # noqa: S603 (this file's own script)
         [sys.executable, "-c", CHILD],

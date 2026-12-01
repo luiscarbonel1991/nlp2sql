@@ -5,7 +5,6 @@ version; these checks extend that guarantee to every other place the version
 is written, so a partial bump fails CI instead of shipping mixed versions.
 """
 
-import re
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +23,6 @@ def _toml(relative_path: str) -> dict[str, Any]:
         return tomllib.load(file)
 
 
-def _mcp_server_init_version() -> str:
-    source = (ROOT / "mcp_server" / "__init__.py").read_text()
-    match = re.search(r'^__version__ = "([^"]+)"', source, re.MULTILINE)
-    assert match, "mcp_server/__init__.py does not define __version__"
-    return match.group(1)
-
-
 def _uv_lock_version() -> str:
     packages = _toml("uv.lock")["package"]
     return next(package["version"] for package in packages if package["name"] == "nlp2sql")
@@ -43,11 +35,14 @@ VERSION_COPIES = {
     # The class default, not an instance: Settings has no env prefix, so a VERSION
     # environment variable would override the instance value.
     "src/nlp2sql/config/settings.py": lambda: Settings.model_fields["version"].default,
-    "mcp_server/pyproject.toml project.version": lambda: _toml("mcp_server/pyproject.toml")["project"]["version"],
-    "mcp_server/pyproject.toml tool.mcp.version": lambda: _toml("mcp_server/pyproject.toml")["tool"]["mcp"]["version"],
-    "mcp_server/__init__.py": _mcp_server_init_version,
     "uv.lock": _uv_lock_version,
 }
+
+
+def test_the_mcp_server_has_no_version_of_its_own() -> None:
+    """It ships inside the package since 0.2.0rc23; a second version could only drift."""
+    assert not (ROOT / "mcp_server" / "pyproject.toml").exists()
+    assert "__version__" not in (ROOT / "src" / "nlp2sql" / "mcp_server" / "__init__.py").read_text()
 
 
 @pytest.mark.parametrize("location", VERSION_COPIES)
