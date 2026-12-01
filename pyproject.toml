@@ -1,13 +1,13 @@
 [project]
 name = "nlp2sql"
 version = "0.2.0rc22"
-description = "Enterprise-ready Natural Language to SQL converter with multi-provider support. Built for production scale (1000+ tables) with Clean Architecture."
+description = "Natural language to SQL for Python, with pluggable databases and LLM providers (OpenAI, Anthropic, Gemini). PostgreSQL, Redshift, MySQL and MariaDB built in."
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
     { name = "luiscarbonel1991", email = "devhighlevel@gmail.com" }
 ]
-keywords = ["sql", "nlp", "ai", "natural-language", "database", "query-generation", "llm", "postgres", "mysql", "enterprise", "multi-provider", "production", "clean-architecture", "schema-filtering"]
+keywords = ["sql", "text-to-sql", "nl2sql", "nlp", "natural-language", "llm", "ai", "database", "query-generation", "postgresql", "redshift", "mysql", "mariadb", "mcp", "openai", "anthropic", "gemini"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -67,8 +67,10 @@ dev = [
 
 [project.urls]
 "Homepage" = "https://github.com/luiscarbonel1991/nlp2sql"
+"Documentation" = "https://github.com/luiscarbonel1991/nlp2sql/tree/main/docs"
+"Changelog" = "https://github.com/luiscarbonel1991/nlp2sql/blob/main/CHANGELOG.md"
+"Source" = "https://github.com/luiscarbonel1991/nlp2sql"
 "Bug Tracker" = "https://github.com/luiscarbonel1991/nlp2sql/issues"
-"Documentation" = "https://nlp2sql.readthedocs.io"
 
 [project.scripts]
 nlp2sql = "nlp2sql.cli:main"
