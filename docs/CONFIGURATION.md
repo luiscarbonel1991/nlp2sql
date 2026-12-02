@@ -56,6 +56,8 @@ export DATABASE_URL="mariadb://user:pass@localhost:3306/shop"
 | `NLP2SQL_EMBEDDINGS_DIR` | `./embeddings` | Disk location for schema indexes and table caches (`/tmp/nlp2sql_embeddings` if the working directory is read-only) |
 | `NLP2SQL_EXAMPLES_DIR` | `./examples_index` | Disk location for example indexes (`/tmp/nlp2sql_examples` if the working directory is read-only) |
 | `NLP2SQL_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Model of the local embedding provider |
+| `NLP2SQL_OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Model of the OpenAI embedding provider |
+| `NLP2SQL_SCHEMA_CACHE_ENABLED` | `true` | Use the cache given to `QueryGenerationService(cache=...)` for schema context. `connect()` gives it none, so the variable changes nothing there |
 
 ```bash
 export NLP2SQL_MAX_SCHEMA_TOKENS=8000
@@ -74,6 +76,16 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 - `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` and `NLP2SQL_SCHEMA_REFRESH_HOURS` both end with the tables being read from the database again, and the shorter one decides. Lower both to pick up schema changes sooner, or run `nlp2sql cache clear --tables`.
 - `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments.
 - changing the embedding provider or model for an existing cache usually requires `nlp2sql cache clear --embeddings`
+
+### Generation Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `NLP2SQL_TEMPERATURE` | `0.1` | Sampling temperature of each question, for the models that take one |
+| `NLP2SQL_MAX_TOKENS` | `2000` | Most tokens the model may use for the answer to a question |
+| `NLP2SQL_MAX_EXAMPLES` | `5` | Few-shot examples selected for a question |
+| `NLP2SQL_MAX_PROMPT_EXAMPLES` | `3` | How many of the selected examples are written into the prompt |
+| `NLP2SQL_RETRY_ATTEMPTS` | `3` | Attempts of the repair loop (`repair=True`) |
 
 ### General Settings
 

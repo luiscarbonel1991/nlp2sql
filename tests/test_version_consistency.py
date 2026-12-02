@@ -32,11 +32,13 @@ EXPECTED = _toml("pyproject.toml")["project"]["version"]
 
 VERSION_COPIES = {
     "src/nlp2sql/__init__.py": lambda: nlp2sql.__version__,
-    # The class default, not an instance: Settings has no env prefix, so a VERSION
-    # environment variable would override the instance value.
-    "src/nlp2sql/config/settings.py": lambda: Settings.model_fields["version"].default,
     "uv.lock": _uv_lock_version,
 }
+
+
+def test_settings_has_no_version_of_its_own() -> None:
+    """Nothing read it, and a VERSION variable in the environment could change it."""
+    assert "version" not in Settings.model_fields
 
 
 def test_the_mcp_server_has_no_version_of_its_own() -> None:

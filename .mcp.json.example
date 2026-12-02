@@ -20,22 +20,15 @@
         "NLP2SQL_SCHEMA_REFRESH_HOURS": "24",
 
         "_comment_embeddings": "Embedding Settings (optional)",
-        "NLP2SQL_EMBEDDING_PROVIDER": "local",
         "NLP2SQL_EMBEDDING_MODEL": "all-MiniLM-L6-v2",
-        "NLP2SQL_EMBEDDING_CACHE": "true",
 
         "_comment_query": "Query Generation",
         "NLP2SQL_TEMPERATURE": "0.1",
         "NLP2SQL_MAX_TOKENS": "2000",
         "NLP2SQL_RETRY_ATTEMPTS": "3",
 
-        "_comment_cache": "Cache Settings",
-        "NLP2SQL_CACHE_ENABLED": "true",
-        "NLP2SQL_CACHE_TTL": "3600",
-
         "_comment_general": "General",
-        "NLP2SQL_LOG_LEVEL": "INFO",
-        "NLP2SQL_DEBUG": "false"
+        "NLP2SQL_LOG_LEVEL": "INFO"
       }
     }
   }

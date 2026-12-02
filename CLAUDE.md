@@ -120,13 +120,11 @@ NLP2SQL_MAX_SCHEMA_TOKENS=8000
 NLP2SQL_SCHEMA_CACHE_ENABLED=true
 NLP2SQL_SCHEMA_REFRESH_HOURS=24
 
-# Embeddings
-NLP2SQL_EMBEDDING_PROVIDER=local
+# Embeddings (the provider is chosen in connect(), not by a variable)
 NLP2SQL_EMBEDDING_MODEL=all-MiniLM-L6-v2
 
 # General
 NLP2SQL_LOG_LEVEL=INFO
-NLP2SQL_CACHE_ENABLED=true
 ```
 
 ## MCP Server
