@@ -22,6 +22,10 @@ pre-1.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Python 3.13 and 3.14.** Both are declared in the package metadata and the unit tests run on them in CI, next to 3.10 and 3.12.
+
 ### Removed
 
 - **Nine dependencies that no module imported.** `pip install nlp2sql` no longer installs `sqlalchemy`, `sqlalchemy-redshift`, `psycopg`, `greenlet`, `pandas`, `boto3`, `redis` or `azure-identity`, and no longer declares `httpx`, which the provider SDKs bring anyway. nlp2sql works the same without them. If your project imports one of them and relied on nlp2sql to install it, add it to your own dependencies.
