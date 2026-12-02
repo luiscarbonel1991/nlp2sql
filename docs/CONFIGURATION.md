@@ -40,32 +40,38 @@ Supported formats:
 ```bash
 export DATABASE_URL="postgresql://testuser:testpass@localhost:5432/testdb"
 export DATABASE_URL="redshift://user:pass@cluster.region.redshift.amazonaws.com:5439/analytics"
+export DATABASE_URL="mysql://user:pass@localhost:3306/shop"
+export DATABASE_URL="mariadb://user:pass@localhost:3306/shop"
 ```
+
+`nlp2sql validate` and `nlp2sql config` read it. `connect()` and the other commands take the URL as an argument.
 
 ### Retrieval and Cache Settings
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NLP2SQL_MAX_SCHEMA_TOKENS` | `8000` | Maximum schema tokens sent to the model |
-| `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` | `24` | Refresh window for schema caches |
+| `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` | `24` | Age at which the cached list of tables, columns and keys of a database stops being used |
+| `NLP2SQL_SCHEMA_REFRESH_HOURS` | `24` | Time since the last refresh after which `connect()` drops that cached list and the in-memory schema caches |
 | `NLP2SQL_EMBEDDINGS_DIR` | `./embeddings` | Disk location for schema indexes and table caches (`/tmp/nlp2sql_embeddings` if the working directory is read-only) |
 | `NLP2SQL_EXAMPLES_DIR` | `./examples_index` | Disk location for example indexes (`/tmp/nlp2sql_examples` if the working directory is read-only) |
-| `NLP2SQL_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Default local embedding model |
-| `NLP2SQL_EMBEDDING_PROVIDER` | `local` | Default embedding provider |
+| `NLP2SQL_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Model of the local embedding provider |
 
 ```bash
 export NLP2SQL_MAX_SCHEMA_TOKENS=8000
 export NLP2SQL_SCHEMA_CACHE_TTL_HOURS=24
+export NLP2SQL_SCHEMA_REFRESH_HOURS=24
 export NLP2SQL_EMBEDDINGS_DIR=/data/nlp2sql/embeddings
 export NLP2SQL_EXAMPLES_DIR=/data/nlp2sql/examples
 export NLP2SQL_EMBEDDING_MODEL=all-MiniLM-L6-v2
-export NLP2SQL_EMBEDDING_PROVIDER=local
 ```
+
+The embedding provider is not set by an environment variable. `connect()` uses OpenAI embeddings when `provider` is a `ProviderConfig` for OpenAI itself (no `base_url`), and otherwise local embeddings when `nlp2sql[embeddings-local]` is installed, or none. To choose, pass `embedding_provider_type="local"` or `"openai"` to `connect()`, or `--embedding-provider` to `nlp2sql query`.
 
 ### Practical Notes
 
 - `NLP2SQL_MAX_SCHEMA_TOKENS` controls how much schema detail can fit into the prompt after retrieval and compression.
-- `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` affects when schema metadata and indexes are refreshed from the database.
+- `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` and `NLP2SQL_SCHEMA_REFRESH_HOURS` both end with the tables being read from the database again, and the shorter one decides. Lower both to pick up schema changes sooner, or run `nlp2sql cache clear --tables`.
 - `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments.
 - changing the embedding provider or model for an existing cache usually requires `nlp2sql cache clear --embeddings`
 
@@ -75,8 +81,6 @@ export NLP2SQL_EMBEDDING_PROVIDER=local
 |----------|---------|-------------|
 | `NLP2SQL_LLM_VALIDATION` | `false` | Also ask the LLM to review each generated query (a second call per question) |
 | `NLP2SQL_LOG_LEVEL` | `WARNING` in the CLI | Level of the CLI logs, written to stderr. The library itself never configures logging: applications set the level of the `nlp2sql` logger |
-| `NLP2SQL_CACHE_ENABLED` | `true` | Enable or disable query-result caching |
-| `NLP2SQL_ENV` | unset | Optional environment label |
 | `TOKENIZERS_PARALLELISM` | unset | Set to `false` to reduce tokenizer warnings |
 
 ## OpenAI-Compatible Endpoints
@@ -207,10 +211,10 @@ result = await nlp.ask(
 nlp2sql query \
   --database-url "$DATABASE_URL" \
   --question "Show revenue by source category for the flagship store" \
-  --semantic-context-file semantic-context.json
+  --semantic-context-file examples/ecommerce_semantic_context.json
 ```
 
-Both approaches end up producing the same runtime `SemanticContext`.
+[`examples/ecommerce_semantic_context.json`](../examples/ecommerce_semantic_context.json) is a file for the local e-commerce database. Both approaches end up producing the same runtime `SemanticContext`.
 
 ## Few-Shot Example Guidance
 
@@ -232,8 +236,10 @@ nlp = await nlp2sql.connect(
 nlp2sql query \
   --database-url "$DATABASE_URL" \
   --question "Show revenue by source category for the flagship store" \
-  --examples-file examples.json
+  --examples-file examples/ecommerce_examples.json
 ```
+
+[`examples/ecommerce_examples.json`](../examples/ecommerce_examples.json) shows the format: a list of objects with `question` and `sql`, and optionally `database_type` and `metadata`.
 
 ### How Examples Are Loaded
 
@@ -363,11 +369,10 @@ This is the recommended baseline for public experimentation.
 ## Example Production Baseline
 
 ```bash
-export NLP2SQL_ENV=production
 export NLP2SQL_LOG_LEVEL=INFO
-export NLP2SQL_CACHE_ENABLED=true
 export NLP2SQL_MAX_SCHEMA_TOKENS=8000
 export NLP2SQL_SCHEMA_CACHE_TTL_HOURS=24
+export NLP2SQL_SCHEMA_REFRESH_HOURS=24
 export NLP2SQL_EMBEDDINGS_DIR=/data/nlp2sql/embeddings
 export NLP2SQL_EXAMPLES_DIR=/data/nlp2sql/examples
 export OPENAI_API_KEY="sk-prod-..."

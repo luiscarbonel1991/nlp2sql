@@ -1,0 +1,30 @@
+{
+  "domain": "ecommerce_channel_performance",
+  "canonical_tables": ["daily_channel_metrics"],
+  "supporting_tables": ["stores", "marketing_channels"],
+  "required_filters": ["s.code = 'na_flagship'"],
+  "entity_mappings": [
+    {
+      "source_term": "North America flagship store",
+      "target": "store_scope",
+      "resolved_value": "na_flagship / North America",
+      "filter_expression": "s.code = 'na_flagship' AND s.region = 'North America'"
+    }
+  ],
+  "metric_definitions": [
+    {"name": "revenue", "description": "Revenue by day and source category."},
+    {"name": "orders_count", "description": "Orders by day and source category."}
+  ],
+  "dimension_definitions": [
+    {"name": "metric_date", "description": "Daily grain."},
+    {"name": "source_category", "description": "Channel grouping."}
+  ],
+  "rules": [
+    {
+      "name": "preserve_source_breakdown",
+      "description": "Keep source_category when the question asks for a source breakdown.",
+      "required_dimensions": ["source_category"],
+      "preferred_tables": ["daily_channel_metrics"]
+    }
+  ]
+}

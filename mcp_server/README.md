@@ -67,7 +67,7 @@ Add to your configuration file:
 }
 ```
 
-**Note:** `NLP2SQL_EMBEDDINGS_DIR` is required for Claude Desktop to avoid read-only filesystem errors. Set it to a writable directory where embedding indexes will be stored.
+**Note:** set `NLP2SQL_EMBEDDINGS_DIR` to a writable directory, so the schema indexes are kept between restarts. Without it the server writes to `./embeddings`, and to `/tmp/nlp2sql_embeddings` when the directory a client starts it in is read-only, as with Claude Desktop.
 
 If you installed the package with `pip` into an environment of your own, point `command` at the command of that environment and leave `args` empty:
 
@@ -316,6 +316,7 @@ Get a plain English explanation of what a SQL query does.
 |------|------|---------|-------------|
 | `sql` | string | required | SQL query to explain |
 | `database` | string | `"default"` | Database context for accurate explanations |
+| `schema` | string | `"public"` | Database schema of the query |
 
 **Example:**
 
@@ -406,7 +407,7 @@ All SQL execution goes through security validation:
 
 ### Read-only Transactions
 
-Queries run in read-only transactions (PostgreSQL and Redshift), so the database refuses a write even if the check above missed it. Configure the server with a database user that can only read; see [SECURITY.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/SECURITY.md#security-best-practices).
+Queries run in read-only transactions (PostgreSQL and Redshift) or on a read-only session (MySQL and MariaDB), so the database refuses a write even if the check above missed it. Configure the server with a database user that can only read; see [SECURITY.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/SECURITY.md#security-best-practices).
 
 ### Row Limits
 
@@ -446,7 +447,7 @@ Add the database URL to your config:
 }
 ```
 
-### "Query rejected: Only SELECT queries allowed"
+### "Query rejected: Only SELECT, WITH, or EXPLAIN queries are allowed"
 
 The `run_sql` tool only allows read-only queries for security. Use your database client directly for write operations.
 

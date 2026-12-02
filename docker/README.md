@@ -1,13 +1,13 @@
 # Docker Setup for nlp2sql Testing
 
-This directory contains Docker configurations for testing nlp2sql with PostgreSQL databases.
+This directory contains Docker configurations for testing nlp2sql with PostgreSQL, MySQL and MariaDB databases.
 
 ## Available Databases
 
 ### 1. Simple Test Database (Port 5432)
 - **Connection**: `postgresql://testuser:testpass@localhost:5432/testdb`
-- **Schema**: Simple e-commerce with users, products, orders
-- **Tables**: 6 main tables with sample data
+- **Schema**: Simple e-commerce with stores, marketing channels, users, products and orders
+- **Tables**: 9 tables and 2 views with sample data
 - **Use case**: Basic testing and development
 
 ### 2. Large Enterprise Database (Port 5433)
@@ -26,8 +26,8 @@ This directory contains Docker configurations for testing nlp2sql with PostgreSQ
 ### 4. MySQL 8.4 (Port 3306) and MariaDB 11.4 (Port 3307)
 - **Connection**: `mysql://testuser:testpass@127.0.0.1:3306/testdb` and `mariadb://testuser:testpass@127.0.0.1:3307/testdb`
 - **Schema**: The simple e-commerce schema, translated in `mysql/init-schema.sql`. Keep it in step with `init-schema.sql`
-- **Start**: `docker-compose up -d mysql mariadb`
-- **Data**: No volume. The schema is loaded again when the container is created; `docker-compose rm -sf mysql mariadb` resets it
+- **Start**: `docker compose up -d mysql mariadb`
+- **Data**: No volume. The schema is loaded again when the container is created; `docker compose rm -sf mysql mariadb` resets it
 - **Use case**: Integration tests of the MySQL adapter (`pytest -m integration tests/test_mysql_test_database.py tests/test_mysql_repository_against_servers.py`). They need the driver: `pip install 'nlp2sql[mysql]'`
 
 ## Quick Start
@@ -35,7 +35,7 @@ This directory contains Docker configurations for testing nlp2sql with PostgreSQ
 ### Default Setup (No Configuration Needed)
 ```bash
 cd docker
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Custom Configuration
@@ -46,32 +46,32 @@ cp .env.example .env
 nano .env
 
 # Start with custom configuration
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Start Specific Database
 ```bash
 # Only simple database
-docker-compose up -d postgres
+docker compose up -d postgres
 
 # Only large database
-docker-compose up -d postgres-large
+docker compose up -d postgres-large
 
 # Only LocalStack Redshift
-docker-compose up -d localstack
+docker compose up -d localstack
 
 # PostgreSQL databases only (skip Redshift)
-docker-compose up -d postgres postgres-large
+docker compose up -d postgres postgres-large
 ```
 
 ### Stop Databases
 ```bash
-docker-compose down
+docker compose down
 ```
 
 ### Reset Data (Remove Volumes)
 ```bash
-docker-compose down -v
+docker compose down -v
 ```
 
 ## Customization Options
@@ -99,7 +99,7 @@ All settings have sensible defaults and can be customized via environment variab
 ```bash
 export SIMPLE_DB_PORT=15432
 export LARGE_DB_PORT=15433
-docker-compose up -d
+docker compose up -d
 ```
 
 **Production-like Credentials:**
@@ -107,13 +107,13 @@ docker-compose up -d
 export SIMPLE_DB_USER=postgres
 export SIMPLE_DB_PASSWORD=secretpassword
 export SIMPLE_DB_NAME=myapp_dev
-docker-compose up -d
+docker compose up -d
 ```
 
 **Different PostgreSQL Version:**
 ```bash
 export POSTGRES_VERSION=15
-docker-compose up -d
+docker compose up -d
 ```
 
 ## Test with nlp2sql CLI
@@ -167,19 +167,24 @@ uv run nlp2sql benchmark \
 
 ### LocalStack Redshift Examples
 
-For comprehensive Redshift testing examples and setup, see the [Redshift documentation](../docs/Redshift.md).
+The Redshift tests (`tests/test_redshift_integration.py`) connect to port 5439 and are skipped when nothing answers there. See [Local Testing](../docs/Redshift.md#local-testing) in the Redshift documentation.
 
 ## Database Schemas
 
 ### Simple Database (testdb)
 ```
 testdb/
+├── stores (storefronts, with region and currency)
+├── marketing_channels (traffic sources)
 ├── users (customers)
 ├── categories (product categories)
 ├── products (product catalog)
 ├── orders (customer orders)
 ├── order_items (order line items)
-└── reviews (product reviews)
+├── reviews (product reviews)
+├── daily_channel_metrics (sessions, orders and revenue by day, store and channel)
+├── order_summaries (view)
+└── store_channel_sales (view)
 ```
 
 ### Large Database (enterprise)
@@ -260,8 +265,8 @@ This will show you the exact URLs to use with your current environment variables
 
 ## Notes
 
-- Both databases use PostgreSQL 16
-- Data is persisted in Docker volumes
+- Both PostgreSQL databases use PostgreSQL 16
+- PostgreSQL data is persisted in Docker volumes; MySQL and MariaDB have none
 - Schemas are automatically created on first startup
 - Sample data is included for immediate testing
 - All tables have proper indexes and foreign keys

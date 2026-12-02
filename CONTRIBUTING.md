@@ -9,7 +9,7 @@ By taking part in this project you agree to follow its [Code of Conduct](CODE_OF
 nlp2sql is built with enterprise production environments in mind:
 
 - **Clean Architecture**: Ports & Adapters pattern for maintainability
-- **Type Safety**: Full type annotations with mypy validation
+- **Type Safety**: Type annotations on every function
 - **Test-Driven Development**: Comprehensive test coverage
 - **Performance First**: Optimized for enterprise scale (1000+ tables)
 - **Multi-Provider**: Avoid vendor lock-in from day one
@@ -33,8 +33,12 @@ cd nlp2sql
 # Install in development mode
 ./install-dev.sh
 
+# Add the MySQL driver, pgvector and the MCP SDK. Without them their tests are skipped
+uv sync --extra mysql --extra pgvector --extra mcp
+
 # Set up test databases
-cd docker && docker compose up -d
+cd docker && docker compose up -d postgres mysql mariadb
+cd ..
 
 # Set environment variables
 export OPENAI_API_KEY=your-test-key
@@ -50,18 +54,17 @@ uv run nlp2sql validate
 
 ### 1. Code Quality Standards
 
-We maintain high code quality through automated tools:
+Ruff is the formatter and the linter. Run both on the files you changed:
 
 ```bash
-# Format code
-uv run ruff format .
+# Format
+uv run ruff format path/to/file.py
 
-# Lint code
-uv run ruff check .
-
-# Type checking
-uv run mypy src/
+# Lint
+uv run ruff check path/to/file.py
 ```
+
+The code base is not clean under either yet: `uv run ruff check .` reports findings in files your change does not touch, and `uv run mypy src/` reports errors. CI runs neither. A pull request should add no new findings, and new code is expected to have type hints.
 
 ### 2. Testing Requirements
 
@@ -71,7 +74,7 @@ All contributions must include comprehensive tests:
 # Unit tests: no database and no API keys (the first CI job runs these)
 uv run pytest -m "not integration and not llm"
 
-# Integration tests, against the Docker databases (cd docker && docker compose up -d)
+# Integration tests, against the Docker databases (cd docker && docker compose up -d postgres mysql mariadb)
 uv run pytest -m integration
 
 # Tests that call real LLM providers (need API keys and spend tokens)
@@ -107,10 +110,10 @@ src/nlp2sql/
 Example:
 
 ```python
-from typing import Dict, Any, Optional
-from ..ports.ai_provider import AIProviderPort
-from ..core.entities import DatabaseType, QueryResponse
+from typing import Optional
+
 from ..exceptions import ProviderException
+from ..ports.ai_provider import AIProviderPort, QueryContext, QueryResponse
 
 class ExampleAdapter(AIProviderPort):
     """Example AI provider adapter following enterprise patterns."""
@@ -187,9 +190,9 @@ Priority areas for enterprise contributions:
 
 - [ ] Create/update tests for your changes
 - [ ] Run the unit tests (`uv run pytest -m "not integration and not llm"`)
-- [ ] Check code quality (`uv run ruff check .`)
+- [ ] Format and lint the files you changed (`uv run ruff format`, `uv run ruff check`): no new findings
 - [ ] Update documentation if needed
-- [ ] Test with example databases (`cd docker && docker compose up -d`, then `uv run pytest -m integration`)
+- [ ] Test with example databases (`cd docker && docker compose up -d postgres mysql mariadb`, then `uv run pytest -m integration`)
 
 ### 2. PR Requirements
 
@@ -273,6 +276,8 @@ The PyPI workflow stops before building if the run is not on a tag, if the tag h
 
 ## Development Priorities
 
+The work towards the first stable release is tracked in [issue #99](https://github.com/luiscarbonel1991/nlp2sql/issues/99).
+
 ### Current Focus Areas
 
 1. **Database Support Expansion**
@@ -282,7 +287,6 @@ The PyPI workflow stops before building if the run is not on a tag, if the tag h
 2. **AI Provider Expansion**
    - AWS Bedrock integration
    - Azure OpenAI support
-   - Custom model support (local/self-hosted)
 
 3. **Enterprise Features**
    - Advanced audit logging
@@ -306,8 +310,7 @@ The PyPI workflow stops before building if the run is not on a tag, if the tag h
 
 ### Communication Channels
 
-- **GitHub Issues**: Bug reports, feature requests
-- **GitHub Discussions**: Design discussions, questions
+- **GitHub Issues**: Bug reports, feature requests, design discussions and questions
 - **Email**: devhighlevel@gmail.com (enterprise inquiries)
 
 ### Response Times

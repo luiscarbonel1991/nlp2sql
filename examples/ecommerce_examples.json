@@ -1,0 +1,20 @@
+[
+  {
+    "question": "Show daily revenue by source category for the North America flagship store",
+    "sql": "SELECT d.metric_date, mc.source_category, SUM(d.revenue) AS revenue FROM daily_channel_metrics d JOIN stores s ON d.store_id = s.id JOIN marketing_channels mc ON d.channel_id = mc.id WHERE s.code = 'na_flagship' GROUP BY d.metric_date, mc.source_category ORDER BY d.metric_date, mc.source_category",
+    "database_type": "postgres",
+    "metadata": {"category": "channel_performance"}
+  },
+  {
+    "question": "Which marketing channels brought the most orders to each store?",
+    "sql": "SELECT s.name AS store, mc.channel_name, SUM(d.orders_count) AS orders FROM daily_channel_metrics d JOIN stores s ON d.store_id = s.id JOIN marketing_channels mc ON d.channel_id = mc.id GROUP BY s.name, mc.channel_name ORDER BY s.name, orders DESC",
+    "database_type": "postgres",
+    "metadata": {"category": "channel_performance"}
+  },
+  {
+    "question": "Count active users by region",
+    "sql": "SELECT region, COUNT(*) AS active_users FROM users WHERE is_active = true GROUP BY region ORDER BY active_users DESC",
+    "database_type": "postgres",
+    "metadata": {"category": "users"}
+  }
+]

@@ -85,7 +85,7 @@ postgresql://username:password@cluster-id.region.redshift.amazonaws.com:5439/dat
 
 ## Redshift Guidance
 
-## 1. Keep Scope Small
+### 1. Keep Scope Small
 
 Warehouse schemas often contain staging, helper, and legacy tables. Prefer:
 
@@ -96,7 +96,7 @@ Warehouse schemas often contain staging, helper, and legacy tables. Prefer:
 
 This improves both retrieval quality and performance.
 
-## 2. Use Semantic Context for Canonical Facts
+### 2. Use Semantic Context for Canonical Facts
 
 If multiple Redshift tables could satisfy the same question, use semantic context to define:
 
@@ -107,7 +107,7 @@ If multiple Redshift tables could satisfy the same question, use semantic contex
 
 This is usually more reliable than relying on examples alone.
 
-## 3. Use Examples to Reinforce Approved Patterns
+### 3. Use Examples to Reinforce Approved Patterns
 
 Few-shot examples are still useful, especially when you need:
 
@@ -155,7 +155,9 @@ Then rerun with the intended embedding provider.
 
 ## Local Testing
 
-The repository also includes local Redshift-oriented test infrastructure through Docker and LocalStack-style flows. Use that for development rather than depending on private infrastructure names in docs or examples.
+There is no local Redshift to test against. `docker/docker-compose.yml` has a `localstack` service, and the tests in `tests/test_redshift_integration.py` connect to port 5439 of it, but they are skipped when nothing answers there, and CI does not start it. What runs on every change are the unit tests of the Redshift adapter, which use a mocked connection.
+
+`semantic-context.json` and `examples.json` in the command above stand for your own files; [`examples/`](../examples/) has two for the local e-commerce database that show the format.
 
 ## Related Docs
 

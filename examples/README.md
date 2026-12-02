@@ -14,9 +14,11 @@ All public-facing examples should stay aligned with the local e-commerce domain 
 - `stores`
 - `marketing_channels`
 - `users`
+- `categories`
 - `products`
 - `orders`
 - `order_items`
+- `reviews`
 - `daily_channel_metrics`
 
 This keeps the examples portable and avoids leaking any private warehouse vocabulary.
@@ -45,13 +47,16 @@ export OPENAI_API_KEY="your-openai-key"
 ## 3. Start with the DSL
 
 ```python
+import os
+
 import nlp2sql
 from nlp2sql import ProviderConfig
 
+database_url = os.environ["DATABASE_URL"]
 
 nlp = await nlp2sql.connect(
     database_url,
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
 )
 
 result = await nlp.ask("Show active users by region")
@@ -89,7 +94,7 @@ examples = [
 
 nlp = await nlp2sql.connect(
     database_url,
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),
     examples=examples,
 )
 ```
@@ -112,14 +117,16 @@ With semantic context and examples:
 nlp2sql query \
   --database-url "$DATABASE_URL" \
   --question "Show revenue by source category for the flagship store" \
-  --examples-file examples.json \
-  --semantic-context-file semantic-context.json \
+  --examples-file examples/ecommerce_examples.json \
+  --semantic-context-file examples/ecommerce_semantic_context.json \
   --validate \
   --repair \
   --show-semantic-context \
   --show-sql-intent-plan \
   --show-selected-examples
 ```
+
+[`ecommerce_examples.json`](ecommerce_examples.json) and [`ecommerce_semantic_context.json`](ecommerce_semantic_context.json) are in this directory. Run the command from the root of the repository.
 
 ## Example Categories
 
