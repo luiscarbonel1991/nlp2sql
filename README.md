@@ -9,7 +9,6 @@
   <a href="https://pepy.tech/projects/nlp2sql"><img src="https://static.pepy.tech/personalized-badge/nlp2sql?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads" alt="PyPI Downloads"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-blue.svg" alt="Python 3.10+"></a>
-  <a href="https://github.com/psf/black"><img src="https://img.shields.io/badge/code%20style-black-000000.svg" alt="Code style: black"></a>
 </p>
 
 # nlp2sql
@@ -54,23 +53,23 @@ The library is designed for both simple schemas and large warehouses, but all pu
 ## Installation
 
 ```bash
-# With UV (recommended)
-uv add nlp2sql
+# PostgreSQL and Amazon Redshift: the driver comes with the package
+pip install nlp2sql            # or: uv add nlp2sql
 
-# With pip
-pip install nlp2sql
-
-# With MySQL or MariaDB
+# MySQL or MariaDB
 pip install 'nlp2sql[mysql]'
 
-# With specific providers
-pip install nlp2sql[anthropic,gemini]
-pip install nlp2sql[all-providers]
+# MCP server, for Claude Code, Claude Desktop and other MCP clients
+pip install 'nlp2sql[mcp]'
 
-# With embeddings
-pip install nlp2sql[embeddings-local]
-pip install nlp2sql[embeddings-openai]
+# Local embeddings with sentence-transformers
+pip install 'nlp2sql[embeddings-local]'
+
+# Few-shot examples stored in PostgreSQL with pgvector
+pip install 'nlp2sql[pgvector]'
 ```
+
+An extra is the same package plus optional dependencies, so one command is enough and extras combine: `pip install 'nlp2sql[mysql,mcp]'`. The OpenAI, Anthropic and Gemini SDKs come with the package; set the key of the provider you use.
 
 ## Quick Start
 
@@ -93,7 +92,7 @@ from nlp2sql import ProviderConfig
 async def main():
     nlp = await nlp2sql.connect(
         "postgresql://testuser:testpass@localhost:5432/testdb",
-        provider=ProviderConfig(provider="openai", api_key="sk-..."),
+        provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     )
 
     result = await nlp.ask("Show active users by region")
@@ -107,6 +106,8 @@ asyncio.run(main())
 
 `connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`.
 
+Without `api_key`, the provider reads its key from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GOOGLE_API_KEY`). Pass `api_key=` only when the key comes from somewhere else, such as a secret manager.
+
 ### 3. Add Few-Shot Examples
 
 Pass examples directly to `connect()`. The library handles indexing for you.
@@ -114,7 +115,7 @@ Pass examples directly to `connect()`. The library handles indexing for you.
 ```python
 nlp = await nlp2sql.connect(
     "postgresql://testuser:testpass@localhost:5432/testdb",
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     examples=[
         {
             "question": "Show revenue by source category for the flagship store",
@@ -205,14 +206,16 @@ The CLI exposes the same concepts:
 nlp2sql query \
   --database-url postgresql://testuser:testpass@localhost:5432/testdb \
   --question "Show daily revenue by source category for the North America flagship store" \
-  --examples-file examples.json \
-  --semantic-context-file semantic-context.json \
+  --examples-file examples/ecommerce_examples.json \
+  --semantic-context-file examples/ecommerce_semantic_context.json \
   --validate \
   --repair \
   --show-semantic-context \
   --show-sql-intent-plan \
   --show-selected-examples
 ```
+
+Both files are in this repository; the paths are relative to its root.
 
 ## How It Works
 
@@ -250,9 +253,11 @@ This repository ships a local e-commerce integration domain used in tests and do
 - `stores`
 - `marketing_channels`
 - `users`
+- `categories`
 - `products`
 - `orders`
 - `order_items`
+- `reviews`
 - `daily_channel_metrics`
 
 The public examples intentionally stay inside that domain to avoid leaking any private warehouse schema.
@@ -306,7 +311,7 @@ from nlp2sql import DatabaseType, ProviderConfig, create_and_initialize_service
 
 service = await create_and_initialize_service(
     database_url="postgresql://testuser:testpass@localhost:5432/testdb",
-    provider_config=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider_config=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     database_type=DatabaseType.POSTGRES,
 )
 
@@ -322,13 +327,18 @@ print(result["sql"])
 ```bash
 git clone https://github.com/luiscarbonel1991/nlp2sql.git
 cd nlp2sql
-uv sync
 
-# Start the local public e-commerce database
-cd docker && docker compose up -d postgres
+# The extras bring the MySQL driver, pgvector and the MCP SDK. Without them their tests are skipped
+uv sync --extra mysql --extra pgvector --extra mcp
+
+# Start the local test databases
+cd docker && docker compose up -d postgres mysql mariadb
+
+# Unit tests: no database and no provider key
+cd ..
+uv run pytest -m "not integration and not llm"
 
 # Integration tests without llm
-cd ..
 uv run pytest -m "integration and not llm"
 
 # Optional llm integration tests

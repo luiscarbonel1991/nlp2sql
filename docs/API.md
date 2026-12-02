@@ -39,7 +39,7 @@ from nlp2sql import ProviderConfig
 
 nlp = await nlp2sql.connect(
     "postgresql://testuser:testpass@localhost:5432/testdb",
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
 )
 ```
 
@@ -49,8 +49,8 @@ nlp = await nlp2sql.connect(
 | Parameter                 | Type                                        | Description                                                         |
 | ------------------------- | ------------------------------------------- | ------------------------------------------------------------------- |
 | `database_url`            | `str`                                       | Database connection URL                                             |
-| `provider`                | `ProviderConfig | AIProviderPort | None`    | Provider config or a ready provider, otherwise resolved from environment |
-| `schema`                  | `str | None`                                | Schema name, usually `public` for PostgreSQL                        |
+| `provider`                | `ProviderConfig | AIProviderPort | None`    | Provider config or a ready provider. Without it, OpenAI with the key in `OPENAI_API_KEY` |
+| `schema`                  | `str`                                       | Schema name. Default `public`; for MySQL and MariaDB the default means the database of the URL |
 | `database_type`           | `DatabaseType | None`                       | Optional explicit override                                          |
 | `schema_filters`          | `dict | None`                               | Include or exclude schemas and tables                               |
 | `examples`                | `list[dict] | ExampleRepositoryPort | None` | Few-shot examples or custom repository                              |
@@ -58,7 +58,7 @@ nlp = await nlp2sql.connect(
 | `embedding_provider_type` | `str | None`                                | Auto-create embedding provider, typically `local` or `openai`. Default: OpenAI embeddings for chat on OpenAI itself, otherwise local embeddings when installed |
 | `hooks`                   | `ExecutionHooks | None`                     | Execution, classification, and repair hooks                         |
 | `semantic_hooks`          | `SemanticHooks | None`                      | Semantic resolver, validator, and optional default semantic context |
-| `semantic_context`        | `SemanticContext | dict | None`             | Default semantic context applied to future `ask()` calls            |
+| `semantic_context`        | `SemanticContext | None`                    | Default semantic context applied to future `ask()` calls            |
 | `llm_validation`          | `bool | None`                               | Also ask the LLM to review each query (a second call). Default: `NLP2SQL_LLM_VALIDATION`, off |
 
 
@@ -89,11 +89,13 @@ You can also pass semantic context directly into `connect()`. That context becom
 ## `ProviderConfig`
 
 ```python
+import os
+
 from nlp2sql import ProviderConfig
 
 config = ProviderConfig(
     provider="openai",
-    api_key="sk-...",
+    api_key=os.environ["OPENAI_API_KEY"],  # optional: without it, the provider reads this same variable
     model="gpt-5.6-terra",
     temperature=0.0,
     max_tokens=4000,
@@ -104,7 +106,7 @@ config = ProviderConfig(
 | Field         | Meaning                            |
 | ------------- | ---------------------------------- |
 | `provider`    | `openai`, `anthropic`, or `gemini` |
-| `api_key`     | provider credential                |
+| `api_key`     | provider credential; without it, the key of the environment (see below) |
 | `model`       | optional explicit model            |
 | `temperature` | generation temperature             |
 | `max_tokens`  | response budget                    |
@@ -115,8 +117,8 @@ not sent there. `provider` in `connect()` also takes a ready provider, such as
 `OpenAIAdapter(client=...)`. See
 [OpenAI-compatible endpoints](CONFIGURATION.md#openai-compatible-endpoints).
 
-`ProviderConfig.API_KEY_ENV_VARS` maps each provider to the environment variable the CLI
-reads its key from: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY`.
+`ProviderConfig.API_KEY_ENV_VARS` maps each provider to the environment variable its key is
+read from when `api_key` is not given: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY`.
 
 
 ## `NLP2SQL.ask(...)`
@@ -137,9 +139,9 @@ result = await nlp.ask(
 | `question`         | `str`                           | Natural language request                               |
 | `validate`         | `bool`                          | Run validation behavior if execution is available      |
 | `repair`           | `bool`                          | Allow repair attempts on semantic or execution failure |
-| `execution_mode`   | `str | None`                    | Explicit mode override                                 |
-| `timeout_seconds`  | `int | float | None`            | Optional timeout for execution-aware flows             |
-| `semantic_context` | `SemanticContext | dict | None` | Per-request semantic override                          |
+| `execution_mode`   | `ExecutionMode | str | None`    | Explicit mode override                                 |
+| `timeout_seconds`  | `int`                           | Timeout of the query when it is executed. Default `30` |
+| `semantic_context` | `SemanticContext | None`        | Per-request semantic override                          |
 
 
 ### Execution Modes
@@ -226,7 +228,7 @@ examples = [
 
 nlp = await nlp2sql.connect(
     "postgresql://testuser:testpass@localhost:5432/testdb",
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     examples=examples,
 )
 ```
@@ -281,7 +283,7 @@ from nlp2sql import DatabaseType, ProviderConfig, create_and_initialize_service
 
 service = await create_and_initialize_service(
     database_url="postgresql://testuser:testpass@localhost:5432/testdb",
-    provider_config=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider_config=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     database_type=DatabaseType.POSTGRES,
 )
 
@@ -300,7 +302,7 @@ adapter:
 ```python
 from nlp2sql import ProviderConfig, create_ai_provider
 
-provider = create_ai_provider(ProviderConfig(provider="anthropic", api_key="sk-ant-..."))
+provider = create_ai_provider(ProviderConfig(provider="anthropic"))  # the key comes from ANTHROPIC_API_KEY
 ```
 
 The `ai_provider` argument of `create_and_initialize_service()`, `create_query_service()` and
@@ -391,6 +393,8 @@ nlp2sql query \
   --show-selected-examples
 ```
 
+The two files are in the repository, for the local e-commerce database; the paths are relative to its root.
+
 ### Important Query Options
 
 
@@ -425,7 +429,7 @@ Benchmark one or more providers against the same workload.
 nlp2sql benchmark \
   --database-url postgresql://testuser:testpass@localhost:5432/testdb \
   --providers openai,anthropic \
-  --questions benchmark_questions.txt \
+  --questions examples/benchmark_questions.txt \
   --examples-file examples/ecommerce_examples.json \
   --semantic-context-file examples/ecommerce_semantic_context.json \
   --iterations 2

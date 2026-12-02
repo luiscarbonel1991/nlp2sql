@@ -81,4 +81,4 @@ When using nlp2sql in production:
    Do not grant `FILE`: it lets a query read and write files on the database server.
 3. **Enable query validation** to prevent dangerous SQL execution
 4. **Review generated SQL** before executing on sensitive data
-5. **Keep dependencies updated** - Run `uv sync` regularly
+5. **Keep nlp2sql and its dependencies updated** - `pip install --upgrade nlp2sql`, or `uv lock --upgrade` followed by `uv sync` in a uv project

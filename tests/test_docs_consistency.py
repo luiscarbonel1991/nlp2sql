@@ -1,0 +1,116 @@
+"""What the documentation tells a reader to type has to exist.
+
+Three things drifted before: install lines named extras that install nothing, commands
+pointed at example files that were not in the repository, and the configuration reference
+listed environment variables that no code reads.
+"""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from nlp2sql.utils.artifact_loader import load_examples_payload, load_semantic_context
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCUMENTS = [
+    ROOT / "README.md",
+    ROOT / "CONTRIBUTING.md",
+    ROOT / "SECURITY.md",
+    ROOT / "mcp_server" / "README.md",
+    ROOT / "examples" / "README.md",
+    ROOT / "docker" / "README.md",
+    *sorted((ROOT / "docs").glob("*.md")),
+]
+SOURCES = sorted((ROOT / "src" / "nlp2sql").rglob("*.py"))
+SETTINGS = ROOT / "src" / "nlp2sql" / "config" / "settings.py"
+
+EXTRAS_IN_TEXT = re.compile(r"nlp2sql\[([a-z0-9_,-]+)\]")
+INSTALL_LINE = re.compile(r"^\s*(?:pip install|uv add|uv pip install)\b.*nlp2sql\[")
+FILE_OPTION = re.compile(r"--(?:examples-file|semantic-context-file|questions)\s+(examples/\S+)")
+VARIABLE = re.compile(r"`(NLP2SQL_[A-Z0-9_]+)`")
+# Declared in Settings as: name: type = Field(..., validation_alias="NLP2SQL_...")
+SETTINGS_FIELD = re.compile(r'^\s+(\w+): [^\n]*validation_alias="(NLP2SQL_[A-Z0-9_]+)"', re.MULTILINE)
+
+
+def lines_of(document: Path) -> list[tuple[int, str]]:
+    return list(enumerate(document.read_text(encoding="utf-8").splitlines(), start=1))
+
+
+def test_the_documents_exist() -> None:
+    """Fails if a document moves, which would make the checks below pass on nothing."""
+    assert ROOT / "docs" / "CONFIGURATION.md" in DOCUMENTS
+    assert all(document.is_file() for document in DOCUMENTS)
+
+
+def test_extras_named_in_the_docs_are_declared() -> None:
+    tomllib = pytest.importorskip("tomllib")
+    with (ROOT / "pyproject.toml").open("rb") as file:
+        declared = set(tomllib.load(file)["project"]["optional-dependencies"])
+
+    named = {
+        (document.name, extra)
+        for document in DOCUMENTS
+        for match in EXTRAS_IN_TEXT.finditer(document.read_text(encoding="utf-8"))
+        for extra in match.group(1).split(",")
+    }
+
+    assert named, "no document names an extra: the pattern stopped matching"
+    assert not {(name, extra) for name, extra in named if extra not in declared}
+
+
+def test_install_lines_with_extras_are_quoted() -> None:
+    """zsh, the default shell on macOS, reads unquoted brackets as a file pattern and fails."""
+    unquoted = [
+        f"{document.name}:{number}: {line.strip()}"
+        for document in DOCUMENTS
+        for number, line in lines_of(document)
+        if INSTALL_LINE.match(line) and not re.search(r"""['"][^'"]*nlp2sql\[[^\]]+\][^'"]*['"]""", line)
+    ]
+
+    assert not unquoted
+
+
+def test_example_files_named_in_commands_exist() -> None:
+    named = {
+        (document.name, path)
+        for document in DOCUMENTS
+        for path in FILE_OPTION.findall(document.read_text(encoding="utf-8"))
+    }
+
+    assert named, "no command names a file under examples/: the pattern stopped matching"
+    assert not {(name, path) for name, path in named if not (ROOT / path).is_file()}
+
+
+def test_the_example_files_load() -> None:
+    examples = load_examples_payload(file_path=str(ROOT / "examples" / "ecommerce_examples.json"))
+    context = load_semantic_context(file_path=str(ROOT / "examples" / "ecommerce_semantic_context.json"))
+    questions = (ROOT / "examples" / "benchmark_questions.txt").read_text(encoding="utf-8").split("\n")
+
+    assert examples
+    assert all(example["sql"].startswith("SELECT ") for example in examples)
+    assert context is not None
+    assert context.canonical_tables == ["daily_channel_metrics"]
+    assert [question for question in questions if question.strip()]
+
+
+def variables_in_the_configuration_reference() -> list[str]:
+    return sorted(set(VARIABLE.findall((ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8"))))
+
+
+def test_the_configuration_reference_names_variables() -> None:
+    assert "NLP2SQL_MAX_SCHEMA_TOKENS" in variables_in_the_configuration_reference()
+
+
+@pytest.mark.parametrize("variable", variables_in_the_configuration_reference())
+def test_documented_variables_are_read_by_the_code(variable: str) -> None:
+    """A variable is read if code names it outside Settings, or reads its Settings field."""
+    code = "\n".join(source.read_text(encoding="utf-8") for source in SOURCES if source != SETTINGS)
+    fields = {alias: field for field, alias in SETTINGS_FIELD.findall(SETTINGS.read_text(encoding="utf-8"))}
+
+    read_directly = variable in code
+    read_through_settings = variable in fields and re.search(rf"\bsettings\.{fields[variable]}\b", code) is not None
+
+    assert read_directly or read_through_settings, (
+        f"{variable} is documented in docs/CONFIGURATION.md, but setting it changes nothing: no code reads it"
+    )

@@ -136,9 +136,9 @@ Example benchmark:
 nlp2sql benchmark \
   --database-url postgresql://testuser:testpass@localhost:5432/testdb \
   --providers openai,anthropic,gemini \
-  --questions benchmark_questions.txt \
-  --examples-file examples.json \
-  --semantic-context-file semantic-context.json
+  --questions examples/benchmark_questions.txt \
+  --examples-file examples/ecommerce_examples.json \
+  --semantic-context-file examples/ecommerce_semantic_context.json
 ```
 
 ## Operational Guidance

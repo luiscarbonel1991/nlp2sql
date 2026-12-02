@@ -20,7 +20,7 @@ from nlp2sql import ProviderConfig
 
 nlp = await nlp2sql.connect(
     "mysql://reader:password@localhost:3306/shop",
-    provider=ProviderConfig(provider="openai", api_key="sk-..."),
+    provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
 )
 
 result = await nlp.ask("How many orders did each store receive last month?", validate=True)

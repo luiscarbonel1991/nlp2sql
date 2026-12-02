@@ -1,0 +1,4 @@
+Show daily revenue by source category for the North America flagship store
+Which marketing channels brought the most orders to each store?
+Count active users by region
+What are the five best-selling products?

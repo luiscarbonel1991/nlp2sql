@@ -49,6 +49,13 @@ pre-1.0.
 ### Fixed
 
 - **The project page on PyPI.** The Documentation link pointed to a Read the Docs site that does not exist; it now opens the `docs/` folder on GitHub, next to new Changelog and Source links. The links inside the README are absolute, so they open from PyPI too. The package summary and keywords describe what the library does today, with MySQL and MariaDB.
+- **Documentation that did not match the code.** A review of every document against the package found these, now corrected:
+  - The README install block listed extras that install nothing (`anthropic`, `gemini`, `all-providers`, `embeddings-openai`) and unquoted lines that fail in zsh. It now says that PostgreSQL and Redshift need no extra, and lists `mysql`, `mcp`, `embeddings-local` and `pgvector`.
+  - Code samples passed `api_key="sk-..."` right after telling the reader to export the key, so a copied sample sent that text as the key. They now leave `api_key` out: the provider reads the key from the environment.
+  - `docs/CONFIGURATION.md` listed `NLP2SQL_EMBEDDING_PROVIDER`, `NLP2SQL_CACHE_ENABLED` and `NLP2SQL_ENV`, which no code reads, and did not list `NLP2SQL_SCHEMA_REFRESH_HOURS`, which is read. It now says how the embedding provider is chosen.
+  - Commands named `examples/ecommerce_examples.json` and `examples/ecommerce_semantic_context.json`, which were not in the repository. Both are now, with `examples/benchmark_questions.txt`.
+  - The development steps installed no extras and started one database, so the MySQL, MariaDB and pgvector tests were skipped without notice.
+  - `CONTRIBUTING.md` asked for a clean `ruff check .` and `mypy src/`, which `main` does not pass and CI does not run, and pointed to GitHub Discussions, which is not enabled. `docker/README.md` used the `docker-compose` command of Compose v1.
 
 ## [0.2.0rc22] - 2026-11-20
 
