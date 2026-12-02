@@ -27,10 +27,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # Every field here is read somewhere: tests/test_settings_fields_are_read.py fails for one
+    # that is not, and for one that docs/CONFIGURATION.md does not list.
+
     # General settings
-    app_name: str = "nlp2sql"
-    version: str = "0.2.0rc22"
-    debug: bool = Field(default=False, validation_alias="NLP2SQL_DEBUG")
     log_level: LogLevel = Field(default=LogLevel.INFO, validation_alias="NLP2SQL_LOG_LEVEL")
 
     # AI Provider settings
@@ -42,17 +42,6 @@ class Settings(BaseSettings):
     aws_access_key_id: Optional[str] = Field(default=None)
     aws_secret_access_key: Optional[str] = Field(default=None)
     aws_region: str = Field(default="us-east-1", validation_alias="AWS_DEFAULT_REGION")
-
-    # Database settings
-    default_database_type: str = Field(default="postgres", validation_alias="NLP2SQL_DEFAULT_DB_TYPE")
-    database_url: Optional[str] = Field(default=None)
-    database_pool_size: int = Field(default=10, validation_alias="NLP2SQL_DB_POOL_SIZE")
-    database_max_overflow: int = Field(default=20, validation_alias="NLP2SQL_DB_MAX_OVERFLOW")
-
-    # Cache settings
-    cache_enabled: bool = Field(default=True, validation_alias="NLP2SQL_CACHE_ENABLED")
-    cache_ttl_seconds: int = Field(default=3600, validation_alias="NLP2SQL_CACHE_TTL")
-    redis_url: Optional[str] = Field(default=None)
 
     # Schema settings
     max_schema_tokens: int = Field(default=8000, validation_alias="NLP2SQL_MAX_SCHEMA_TOKENS")
@@ -67,21 +56,13 @@ class Settings(BaseSettings):
     # A second LLM call that reviews the generated SQL; deterministic checks always run
     llm_validation: bool = Field(default=False, validation_alias="NLP2SQL_LLM_VALIDATION")
     retry_attempts: int = Field(default=3, validation_alias="NLP2SQL_RETRY_ATTEMPTS")
-    retry_delay_seconds: float = Field(default=1.0, validation_alias="NLP2SQL_RETRY_DELAY")
 
     # Embedding settings
-    # Note: embedding_provider is None by default because sentence-transformers is optional.
-    # Set to "local" (requires nlp2sql[embeddings-local]) or "openai" to enable embeddings.
-    embedding_provider: Optional[str] = Field(default=None, validation_alias="NLP2SQL_EMBEDDING_PROVIDER")
+    # The provider itself is chosen in connect() (embedding_provider_type), not here
     embedding_model: str = Field(default="all-MiniLM-L6-v2", validation_alias="NLP2SQL_EMBEDDING_MODEL")
     openai_embedding_model: str = Field(
         default="text-embedding-3-small", validation_alias="NLP2SQL_OPENAI_EMBEDDING_MODEL"
     )
-    embedding_cache_enabled: bool = Field(default=True, validation_alias="NLP2SQL_EMBEDDING_CACHE")
-
-    # Rate limiting
-    rate_limit_enabled: bool = Field(default=True, validation_alias="NLP2SQL_RATE_LIMIT_ENABLED")
-    rate_limit_requests_per_minute: int = Field(default=60, validation_alias="NLP2SQL_RATE_LIMIT_RPM")
 
     @field_validator("openai_api_key", "anthropic_api_key", "google_api_key", mode="before")
     @classmethod
@@ -90,21 +71,6 @@ class Settings(BaseSettings):
         if v == "":
             return None
         return v
-
-    @field_validator("debug", mode="before")
-    @classmethod
-    def validate_debug(cls, v: Any) -> bool:
-        """Validate debug is a boolean, ignore invalid values."""
-        if isinstance(v, bool):
-            return v
-        if isinstance(v, str):
-            v_lower = v.lower()
-            if v_lower in ("true", "1", "yes", "on"):
-                return True
-            if v_lower in ("false", "0", "no", "off", ""):
-                return False
-        # If invalid value, return default
-        return False
 
     def get_provider_config(self, provider: str) -> Dict[str, Any]:
         """Get configuration for specific provider."""

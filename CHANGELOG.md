@@ -36,7 +36,7 @@ pre-1.0.
 
 ### Changed
 
-- The MCP server moved from `mcp_server/` at the root of the repository to `nlp2sql.mcp_server` inside the package, and takes the version of the package. `mcp_server/pyproject.toml` is gone, which leaves four copies of the version to bump instead of seven.
+- The MCP server moved from `mcp_server/` at the root of the repository to `nlp2sql.mcp_server` inside the package, and takes the version of the package. `mcp_server/pyproject.toml` is gone, which leaves fewer copies of the version to bump.
 
 ### Deprecated
 
@@ -45,6 +45,7 @@ pre-1.0.
 ### Removed
 
 - **Nine dependencies that no module imported.** `pip install nlp2sql` no longer installs `sqlalchemy`, `sqlalchemy-redshift`, `psycopg`, `greenlet`, `pandas`, `boto3`, `redis` or `azure-identity`, and no longer declares `httpx`, which the provider SDKs bring anyway. nlp2sql works the same without them. If your project imports one of them and relied on nlp2sql to install it, add it to your own dependencies.
+- **Settings that did nothing.** `Settings` declared fifteen fields that no code read, so setting their environment variables changed nothing: `NLP2SQL_CACHE_ENABLED`, `NLP2SQL_CACHE_TTL`, `REDIS_URL`, `NLP2SQL_EMBEDDING_PROVIDER`, `NLP2SQL_EMBEDDING_CACHE`, `NLP2SQL_DEFAULT_DB_TYPE`, `NLP2SQL_DB_POOL_SIZE`, `NLP2SQL_DB_MAX_OVERFLOW`, `NLP2SQL_RETRY_DELAY`, `NLP2SQL_RATE_LIMIT_ENABLED`, `NLP2SQL_RATE_LIMIT_RPM`, `NLP2SQL_DEBUG`, and the fields `database_url`, `app_name` and `version`. They are gone. A `.env` file or an environment that still sets one of them keeps working: unknown variables are ignored. Code that read `settings.version` should read `nlp2sql.__version__`; the CLI still reads `DATABASE_URL` for `nlp2sql validate` and `nlp2sql config`. The version now has three copies to bump: `pyproject.toml`, `src/nlp2sql/__init__.py` and `uv.lock`.
 
 ### Fixed
 
@@ -55,6 +56,7 @@ pre-1.0.
   - `docs/CONFIGURATION.md` listed `NLP2SQL_EMBEDDING_PROVIDER`, `NLP2SQL_CACHE_ENABLED` and `NLP2SQL_ENV`, which no code reads, and did not list `NLP2SQL_SCHEMA_REFRESH_HOURS`, which is read. It now says how the embedding provider is chosen.
   - Commands named `examples/ecommerce_examples.json` and `examples/ecommerce_semantic_context.json`, which were not in the repository. Both are now, with `examples/benchmark_questions.txt`.
   - The development steps installed no extras and started one database, so the MySQL, MariaDB and pgvector tests were skipped without notice.
+  - `docs/CONFIGURATION.md` did not list seven variables that are read: `NLP2SQL_TEMPERATURE`, `NLP2SQL_MAX_TOKENS`, `NLP2SQL_MAX_EXAMPLES`, `NLP2SQL_MAX_PROMPT_EXAMPLES`, `NLP2SQL_RETRY_ATTEMPTS`, `NLP2SQL_OPENAI_EMBEDDING_MODEL` and `NLP2SQL_SCHEMA_CACHE_ENABLED`.
   - `CONTRIBUTING.md` asked for a clean `ruff check .` and `mypy src/`, which `main` does not pass and CI does not run, and pointed to GitHub Discussions, which is not enabled. `docker/README.md` used the `docker-compose` command of Compose v1.
 
 ## [0.2.0rc22] - 2026-11-20

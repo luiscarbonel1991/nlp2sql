@@ -112,7 +112,6 @@ def show_usage_patterns():
     print("export OPENAI_API_KEY='your-openai-key'")
     print("export DATABASE_URL='postgresql://user:pass@localhost:5432/db'")
     print("export NLP2SQL_MAX_SCHEMA_TOKENS=10000")
-    print("export NLP2SQL_CACHE_ENABLED=true")
     print("export NLP2SQL_LOG_LEVEL=INFO")
     print()
     print("# Programmatic configuration")

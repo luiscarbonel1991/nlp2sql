@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from nlp2sql.config.settings import Settings
 from nlp2sql.utils.artifact_loader import load_examples_payload, load_semantic_context
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,8 +30,6 @@ EXTRAS_IN_TEXT = re.compile(r"nlp2sql\[([a-z0-9_,-]+)\]")
 INSTALL_LINE = re.compile(r"^\s*(?:pip install|uv add|uv pip install)\b.*nlp2sql\[")
 FILE_OPTION = re.compile(r"--(?:examples-file|semantic-context-file|questions)\s+(examples/\S+)")
 VARIABLE = re.compile(r"`(NLP2SQL_[A-Z0-9_]+)`")
-# Declared in Settings as: name: type = Field(..., validation_alias="NLP2SQL_...")
-SETTINGS_FIELD = re.compile(r'^\s+(\w+): [^\n]*validation_alias="(NLP2SQL_[A-Z0-9_]+)"', re.MULTILINE)
 
 
 def lines_of(document: Path) -> list[tuple[int, str]]:
@@ -106,7 +105,8 @@ def test_the_configuration_reference_names_variables() -> None:
 def test_documented_variables_are_read_by_the_code(variable: str) -> None:
     """A variable is read if code names it outside Settings, or reads its Settings field."""
     code = "\n".join(source.read_text(encoding="utf-8") for source in SOURCES if source != SETTINGS)
-    fields = {alias: field for field, alias in SETTINGS_FIELD.findall(SETTINGS.read_text(encoding="utf-8"))}
+    # From the model, not from the text of settings.py: a Field(...) can span several lines
+    fields = {info.validation_alias: field for field, info in Settings.model_fields.items()}
 
     read_directly = variable in code
     read_through_settings = variable in fields and re.search(rf"\bsettings\.{fields[variable]}\b", code) is not None
