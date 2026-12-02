@@ -1,10 +1,8 @@
 {
   "mcpServers": {
     "nlp2sql": {
-      "command": "/path/to/nlp2sql/.venv/bin/python3",
-      "args": [
-        "/path/to/nlp2sql/mcp_server/server.py"
-      ],
+      "command": "/path/to/nlp2sql/.venv/bin/nlp2sql-mcp",
+      "args": [],
       "env": {
         "_comment_ai_providers": "AI Provider API Keys (at least one required)",
         "OPENAI_API_KEY": "${OPENAI_API_KEY}",

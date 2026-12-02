@@ -25,15 +25,17 @@ This MCP server provides **5 simple, idiomatic tools** optimized for BI analysts
 
 ## Installation
 
-```bash
-# Install from PyPI
-pip install nlp2sql "mcp<2"
+The server is part of the `nlp2sql` package. The `mcp` extra installs the MCP SDK it needs and the `nlp2sql-mcp` command:
 
-# Or with uv
-uv add nlp2sql "mcp<2"
+```bash
+pip install 'nlp2sql[mcp]'
 ```
 
-The server uses the 1.x API of the `mcp` SDK. It does not start with `mcp` 2.x.
+With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches the package and runs the command, which is what the configuration below does.
+
+For MySQL or MariaDB, add the driver: `nlp2sql[mcp,mysql]`.
+
+The server uses the 1.x API of the `mcp` SDK, and the extra keeps the SDK below 2.0.
 
 ## Configuration
 
@@ -49,8 +51,8 @@ Add to your configuration file:
 {
   "mcpServers": {
     "nlp2sql": {
-      "command": "python",
-      "args": ["/path/to/nlp2sql/mcp_server/server.py"],
+      "command": "uvx",
+      "args": ["--from", "nlp2sql[mcp]", "nlp2sql-mcp"],
       "env": {
         "OPENAI_API_KEY": "${OPENAI_API_KEY}",
         "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}",
@@ -66,6 +68,17 @@ Add to your configuration file:
 ```
 
 **Note:** `NLP2SQL_EMBEDDINGS_DIR` is required for Claude Desktop to avoid read-only filesystem errors. Set it to a writable directory where embedding indexes will be stored.
+
+If you installed the package with `pip` into an environment of your own, point `command` at the command of that environment and leave `args` empty:
+
+```json
+"command": "/path/to/venv/bin/nlp2sql-mcp",
+"args": []
+```
+
+**Provider keys go in the `env` block.** The server reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` from its own environment, and a client starts it in a directory of its choosing, so a `.env` file of your project is not a place it looks for them.
+
+**Coming from a clone of the repository?** Until 0.2.0rc22 the configuration pointed at `/path/to/nlp2sql/mcp_server/server.py`. That file still starts the server, and it will be removed in a later release: switch to the `nlp2sql-mcp` command.
 
 ### Database Aliases
 

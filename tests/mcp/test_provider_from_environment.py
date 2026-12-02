@@ -1,17 +1,14 @@
-"""Which AI provider the MCP server uses, from its environment (mcp_server/provider.py).
+"""Which AI provider the MCP server uses, from its environment (nlp2sql/mcp_server/provider.py).
 
-The module is loaded by path: it needs no MCP SDK, and the repository root is not on the
-import path of the test run.
+The module needs no MCP SDK: importing the package does not import the server.
 """
 
-import importlib.util
 import logging
-from pathlib import Path
-from types import ModuleType
 
 import pytest
 
 from nlp2sql import ProviderConfig
+from nlp2sql.mcp_server import provider
 
 ENDPOINT = "http://localhost:11434/v1"
 DB_URL = "postgresql://user:pass@localhost:5432/db"
@@ -21,17 +18,6 @@ ENVIRONMENT = (
     "NLP2SQL_LLM_MODEL",
     "NLP2SQL_LLM_API_KEY",
 )
-
-
-def _load() -> ModuleType:
-    path = Path(__file__).resolve().parents[2] / "mcp_server" / "provider.py"
-    spec = importlib.util.spec_from_file_location("nlp2sql_mcp_provider", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-provider = _load()
 
 
 @pytest.fixture(autouse=True)
