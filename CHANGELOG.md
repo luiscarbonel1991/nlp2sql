@@ -48,6 +48,10 @@ pre-1.0.
 
 ### Fixed
 
+- **`ProviderConfig(max_tokens=..., temperature=...)` was ignored by `ask()`.** The adapter stored both values and the request never carried them: a question asked without its own `max_tokens` and `temperature` took them from `NLP2SQL_MAX_TOKENS` (2000) and `NLP2SQL_TEMPERATURE` (0.1), with OpenAI, Anthropic and Gemini alike. So `connect(provider=ProviderConfig(provider="openai", max_tokens=4000))` still asked for 2000 tokens. The CLI was not affected, because it gives both values with each question. The order is now: the value given for the question (`generate_sql(max_tokens=...)`), then the one of `ProviderConfig` or of the adapter's constructor, then the environment variable. If you set these fields and saw no effect, they take effect with this release: a `max_tokens` above 2000 allows longer answers, and a `temperature` reaches the models that take one (OpenAI's sampling models and OpenAI-compatible servers).
+
+  `AIProviderPort` gains two properties for this, `default_max_tokens` and `default_temperature`. They are not abstract and return None, so a provider of your own needs no change: it keeps getting the values of the environment variables.
+
 - **The project page on PyPI.** The Documentation link pointed to a Read the Docs site that does not exist; it now opens the `docs/` folder on GitHub, next to new Changelog and Source links. The links inside the README are absolute, so they open from PyPI too. The package summary and keywords describe what the library does today, with MySQL and MariaDB.
 - **Documentation that did not match the code.** A review of every document against the package found these, now corrected:
   - The README install block listed extras that install nothing (`anthropic`, `gemini`, `all-providers`, `embeddings-openai`) and unquoted lines that fail in zsh. It now says that PostgreSQL and Redshift need no extra, and lists `mysql`, `mcp`, `embeddings-local` and `pgvector`.

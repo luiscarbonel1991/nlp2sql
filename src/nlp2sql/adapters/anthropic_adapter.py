@@ -65,6 +65,9 @@ class AnthropicAdapter(AIProviderPort):
         self.model = model or self.DEFAULT_MODEL
         self.max_tokens = first_not_none(max_tokens, self.DEFAULT_MAX_TOKENS)
         self.temperature = first_not_none(temperature, self.DEFAULT_TEMPERATURE)
+        # What the caller configured, apart from the defaults: the query service asks for it
+        self._given_max_tokens = max_tokens
+        self._given_temperature = temperature
         self._max_context_size = self._resolve_context_limit(self.model)
 
         if temperature is not None:
@@ -91,6 +94,16 @@ class AnthropicAdapter(AIProviderPort):
     @property
     def provider_type(self) -> AIProviderType:
         return AIProviderType.ANTHROPIC
+
+    @property
+    def default_max_tokens(self) -> int | None:
+        """The ``max_tokens`` given to the constructor; None when the default was taken."""
+        return self._given_max_tokens
+
+    @property
+    def default_temperature(self) -> float | None:
+        """The ``temperature`` given to the constructor; None when the default was taken."""
+        return self._given_temperature
 
     @staticmethod
     def _resolve_context_limit(model: str) -> int:

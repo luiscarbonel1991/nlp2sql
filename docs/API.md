@@ -112,6 +112,10 @@ config = ProviderConfig(
 | `max_tokens`  | response budget                    |
 | `base_url`    | another server that speaks OpenAI's API, such as Ollama or vLLM; `openai` only |
 
+`max_tokens` and `temperature` apply to every question asked through that provider. A value
+given for one question, as in `service.generate_sql(..., max_tokens=1000)`, comes before them.
+When neither gives a value, `NLP2SQL_MAX_TOKENS` (2000) and `NLP2SQL_TEMPERATURE` (0.1) decide.
+
 With `base_url`, `api_key` is the key of that server, and the OpenAI key of the environment is
 not sent there. `provider` in `connect()` also takes a ready provider, such as
 `OpenAIAdapter(client=...)`. See
