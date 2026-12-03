@@ -39,7 +39,6 @@ from .ports.embedding_provider import EmbeddingProviderPort
 from .ports.example_repository import ExampleRepositoryPort
 from .ports.error_classifier import ErrorClassifierPort
 from .ports.query_execution import QueryExecutionPort
-from .ports.query_safety import QuerySafetyPort
 from .ports.query_validator import QueryValidatorPort
 from .ports.repair_policy import RepairPolicyPort
 from .ports.schema_repository import SchemaRepositoryPort
@@ -103,8 +102,7 @@ __all__ = [
     "RepairPolicyPort",
     "SemanticResolverPort",
     "SemanticValidatorPort",
-    # Query Safety & Validation
-    "QuerySafetyPort",
+    # Query Validation
     "QueryValidatorPort",
     "SchemaRepositoryExecutionAdapter",
     "DefaultErrorClassifier",

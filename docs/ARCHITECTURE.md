@@ -72,8 +72,20 @@ Ports define the boundaries between orchestration and infrastructure:
 | `SemanticResolverPort` | Resolve business context for a question |
 | `SemanticValidatorPort` | Validate generated SQL against business rules |
 | `QueryValidatorPort` | Detect column-level query issues |
-| `QuerySafetyPort` | Enforce readonly and safety rules |
 | `CachePort` | External cache for reusable results |
+
+The read-only check is not a port. It is `is_safe_query()` in `core/sql_safety.py`, a function with no I/O:
+
+- `QueryGenerationService` calls it in every mode, so a result that writes is never marked as valid.
+- Every built-in repository calls it again in `execute_query()` and raises `SecurityException` before anything runs. This is the call that blocks.
+- The query then runs in a read-only transaction with a timeout.
+
+To add rules of your own:
+
+- Pass a `QueryExecutionPort` to `connect(execution_port=...)` that checks the SQL and then hands it to the repository. The built-in check still applies, so rules can be added and not removed.
+- Pass a `SemanticValidatorPort` to `connect(semantic_validator=...)` to mark SQL that breaks a business rule as invalid.
+
+A `QueryExecutionPort` that runs the SQL on a connection of its own does not go through a repository: the read-only check is then its responsibility.
 
 ### Adapters
 
@@ -278,7 +290,6 @@ graph TB
         SEMR[SemanticResolverPort]
         SEMV[SemanticValidatorPort]
         QVP[QueryValidatorPort]
-        QSP[QuerySafetyPort]
     end
 
     subgraph Adapters
@@ -302,7 +313,6 @@ graph TB
     QGS --> SV
     QGS --> AIP
     QGS --> QVP
-    QGS --> QSP
     SRSem --> SEMR
     SV --> SEMV
     SMSchema --> SRP
