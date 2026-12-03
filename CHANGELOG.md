@@ -43,6 +43,7 @@ Since `0.2.0rc23`:
 ### Removed
 
 - **Python 3.10 (behavior change).** nlp2sql now requires Python 3.11 or later. Python 3.10 reached end of life in October 2026, and a dependency of the `embeddings-local` extra can no longer be patched on it: `filelock` fixed two advisories ([GHSA-69hj-f68j-2879](https://github.com/advisories/GHSA-69hj-f68j-2879) and [GHSA-8mx5-7m5m-r77g](https://github.com/advisories/GHSA-8mx5-7m5m-r77g)) in releases that need Python 3.11. On Python 3.10, `pip install nlp2sql` keeps installing 0.2.0rc23, the last release that supports it. CI runs the unit tests on 3.11, 3.12, 3.13 and 3.14.
+- **`QuerySafetyPort` (behavior change).** `from nlp2sql import QuerySafetyPort` no longer works. The port was exported and listed in the architecture document, but no adapter implemented it and no service received one, so a class written against it never ran. Nothing changes in how a query is checked: the read-only check is `is_safe_query()` in `core/sql_safety.py`, called by the service and again by every built-in repository before a query runs. To add rules of your own, pass a `QueryExecutionPort` or a `SemanticValidatorPort` to `connect()`: [Architecture](docs/ARCHITECTURE.md#ports) says how. A test now fails when a port has no user, or when a document names a port that does not exist.
 
 ## [0.2.0rc23] - 2026-12-03
 

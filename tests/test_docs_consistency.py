@@ -1,8 +1,9 @@
 """What the documentation tells a reader to type has to exist.
 
-Three things drifted before: install lines named extras that install nothing, commands
-pointed at example files that were not in the repository, and the configuration reference
-listed environment variables that no code reads.
+Four things drifted before: install lines named extras that install nothing, commands
+pointed at example files that were not in the repository, the configuration reference
+listed environment variables that no code reads, and the architecture document described
+a port that nothing implemented or received.
 """
 
 import re
@@ -31,6 +32,8 @@ EXTRAS_IN_TEXT = re.compile(r"nlp2sql\[([a-z0-9_,-]+)\]")
 INSTALL_LINE = re.compile(r"^\s*(?:pip install|uv add|uv pip install)\b.*nlp2sql\[")
 FILE_OPTION = re.compile(r"--(?:examples-file|semantic-context-file|questions)\s+(examples/\S+)")
 VARIABLE = re.compile(r"`(NLP2SQL_[A-Z0-9_]+)`")
+PORT_NAME = re.compile(r"\b[A-Z][A-Za-z]+Port\b")
+PORT_CLASS = re.compile(r"^class ([A-Za-z]+Port)\b", re.MULTILINE)
 
 
 def lines_of(document: Path) -> list[tuple[int, str]]:
@@ -114,3 +117,48 @@ def test_documented_variables_are_read_by_the_code(variable: str) -> None:
     assert read_directly or read_through_settings, (
         f"{variable} is documented in docs/CONFIGURATION.md, but setting it changes nothing: no code reads it"
     )
+
+
+PORTS = ROOT / "src" / "nlp2sql" / "ports"
+
+
+def ports_the_package_defines() -> list[str]:
+    names: set[str] = set()
+    for module in sorted(PORTS.glob("*.py")):
+        names.update(PORT_CLASS.findall(module.read_text(encoding="utf-8")))
+    return sorted(names)
+
+
+def test_the_package_defines_ports() -> None:
+    assert "SchemaRepositoryPort" in ports_the_package_defines()
+
+
+def test_ports_named_in_the_docs_exist() -> None:
+    defined = set(ports_the_package_defines())
+    unknown = [
+        f"{document.relative_to(ROOT)}:{number}: {name}"
+        for document in DOCUMENTS
+        for number, line in lines_of(document)
+        for name in PORT_NAME.findall(line)
+        if name not in defined
+    ]
+
+    assert unknown == [], "the documents name ports that nlp2sql.ports does not define"
+
+
+@pytest.mark.parametrize("port", ports_the_package_defines())
+def test_every_port_has_a_user(port: str) -> None:
+    """A port that no module implements or receives is a promise the package does not keep.
+
+    The root __init__.py does not count: exporting a port is not using it.
+    """
+    package = ROOT / "src" / "nlp2sql"
+    users = [
+        source
+        for source in SOURCES
+        if PORTS not in source.parents
+        and source != package / "__init__.py"
+        and re.search(rf"\b{port}\b", source.read_text(encoding="utf-8"))
+    ]
+
+    assert users, f"{port} is defined in nlp2sql.ports, but no adapter implements it and no service receives it"
