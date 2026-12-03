@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -41,7 +42,6 @@ def _python(code: str, tmp_path: Path) -> subprocess.CompletedProcess:
 
 
 def test_the_command_is_declared() -> None:
-    tomllib = pytest.importorskip("tomllib")  # Python 3.11 and later
     with (ROOT / "pyproject.toml").open("rb") as file:
         scripts = tomllib.load(file)["project"]["scripts"]
 

@@ -5,6 +5,7 @@ version; these checks extend that guarantee to every other place the version
 is written, so a partial bump fails CI instead of shipping mixed versions.
 """
 
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,6 @@ import pytest
 
 import nlp2sql
 from nlp2sql.config.settings import Settings
-
-tomllib = pytest.importorskip("tomllib")
 
 ROOT = Path(__file__).resolve().parents[1]
 

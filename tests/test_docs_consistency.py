@@ -6,6 +6,7 @@ listed environment variables that no code reads.
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,6 @@ def test_the_documents_exist() -> None:
 
 
 def test_extras_named_in_the_docs_are_declared() -> None:
-    tomllib = pytest.importorskip("tomllib")
     with (ROOT / "pyproject.toml").open("rb") as file:
         declared = set(tomllib.load(file)["project"]["optional-dependencies"])
 
