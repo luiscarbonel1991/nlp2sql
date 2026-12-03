@@ -22,6 +22,8 @@ pre-1.0.
 
 ## [Unreleased]
 
+## [0.2.0rc23] - 2026-12-03
+
 ### Added
 
 - **Python 3.13 and 3.14.** Both are declared in the package metadata and the unit tests run on them in CI, next to 3.10 and 3.12.
