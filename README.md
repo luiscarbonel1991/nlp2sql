@@ -13,28 +13,23 @@
 
 # nlp2sql
 
-**DSL-first natural language to SQL, with pluggable databases and LLM providers**
+**Natural language to SQL for Python, with pluggable databases and LLM providers**
 
-`nlp2sql` turns a natural language question into SQL through a reusable Python DSL:
+`nlp2sql` turns a question in plain language into SQL for your database. It can also run the query read-only and return the rows. It is a Python library with one entry point, `connect()`, and it comes with a CLI and an MCP server.
 
-- `await connect(...)`
-- `await nlp.ask(...)`
-- optional few-shot examples
-- optional semantic context
-- optional validation and repair
-
-The library is designed for both simple schemas and large warehouses, but all public examples in this repository use the local e-commerce domain shipped with the project itself.
+`0.2.0` is the first stable release. [Public API and Versioning](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#public-api-and-versioning) says which names semantic versioning covers.
 
 ## Features
 
-- **DSL-first API**: `connect()` returns an `NLP2SQL` client with `ask()`, `validate()`, `explain()`, and `suggest()`
+- **One entry point**: `connect()` returns an `NLP2SQL` client with `ask()`, `validate()`, `explain()`, and `suggest()`
 - **Business-aware generation**: optional `SemanticContext` adds canonical tables, metrics, dimensions, rules, and mappings
-- **Execution modes**: generate only, generate plus validate, and generate plus validate plus repair
+- **SQL, or SQL and rows**: `ask()` returns the SQL; with `validate=True` it also runs the query and returns the rows; with `repair=True` a query that fails goes back to the model to be corrected
 - **Read-only execution**: queries pass a safety check and run in read-only transactions; connect with a database user that can only read (see [SECURITY.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/SECURITY.md#security-best-practices))
 - **Few-shot examples**: pass example lists directly or use an example repository implementation
 - **Large schema support**: FAISS plus TF-IDF hybrid retrieval, schema filters, and disk-backed caches
 - **Multiple providers**: OpenAI, Anthropic, and Gemini built in; OpenAI-compatible servers such as Ollama and vLLM through `base_url`; or your own `AIProviderPort` passed to `connect()`
 - **Database support**: PostgreSQL, Amazon Redshift, MySQL and MariaDB built in; register a `SchemaRepositoryPort` implementation with `RepositoryFactory.register()` and pass `database_type=` to `connect()` to add another database
+- **CLI and MCP server**: the `nlp2sql` command, and `nlp2sql-mcp` for Claude Code, Claude Desktop and other MCP clients
 - **Async by default**: built for services, APIs, notebooks, and workers
 
 ## Documentation
@@ -42,15 +37,19 @@ The library is designed for both simple schemas and large warehouses, but all pu
 | Document | Description |
 |----------|-------------|
 | [Architecture](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ARCHITECTURE.md) | Runtime flow, services, ports, and diagrams |
-| [API Reference](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md) | Python API, CLI, hooks, and metadata reference |
+| [API Reference](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md) | Python API, CLI, hooks, metadata, and which names are public |
 | [Configuration](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/CONFIGURATION.md) | Environment variables, examples, semantic context, cache behavior |
 | [Enterprise Guide](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ENTERPRISE.md) | Governed usage, scale, and deployment patterns |
 | [Redshift Support](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/Redshift.md) | Redshift-specific notes using public examples |
 | [MySQL and MariaDB Support](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/MySQL.md) | Install, connection URLs, read-only execution and dialect notes |
 | [Examples](https://github.com/luiscarbonel1991/nlp2sql/blob/main/examples/README.md) | Safe public examples based on the local e-commerce domain |
+| [Security](https://github.com/luiscarbonel1991/nlp2sql/blob/main/SECURITY.md) | How queries are kept read-only, and how to report a vulnerability |
+| [Changelog](https://github.com/luiscarbonel1991/nlp2sql/blob/main/CHANGELOG.md) | What changed in each release |
 | [Contributing](https://github.com/luiscarbonel1991/nlp2sql/blob/main/CONTRIBUTING.md) | Contribution guidelines |
 
 ## Installation
+
+nlp2sql needs Python 3.11 or later.
 
 ```bash
 # PostgreSQL and Amazon Redshift: the driver comes with the package
@@ -80,7 +79,7 @@ export OPENAI_API_KEY="your-openai-key"
 # or ANTHROPIC_API_KEY / GOOGLE_API_KEY
 ```
 
-### 2. Use the DSL
+### 2. Ask a Question
 
 ```python
 import asyncio
@@ -95,16 +94,18 @@ async def main():
         provider=ProviderConfig(provider="openai"),  # the key comes from OPENAI_API_KEY
     )
 
-    result = await nlp.ask("Show active users by region")
-    print(result.sql)
-    print(result.confidence)
-    print(result.metadata["sql_intent_plan"])
+    result = await nlp.ask("How many active users are there in each region?", validate=True)
+    print(result.sql)       # the SQL the model wrote
+    print(result.is_valid)  # True when the checks passed and the query ran
+    print(result.rows)      # the rows as a list of dicts, at most 100
 
 
 asyncio.run(main())
 ```
 
-`connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`.
+`connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`. Without `validate=True` it returns the SQL and does not run it.
+
+The scheme of the URL picks the database: `postgresql://`, `redshift://`, `mysql://` or `mariadb://`.
 
 Without `api_key`, the provider reads its key from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GOOGLE_API_KEY`). Pass `api_key=` only when the key comes from somewhere else, such as a secret manager.
 
@@ -184,8 +185,6 @@ result = await nlp.ask(
 
 ### 5. Validate and Repair
 
-`ask()` supports execution-aware modes directly.
-
 ```python
 result = await nlp.ask(
     "Show revenue by source category for the flagship store",
@@ -194,13 +193,26 @@ result = await nlp.ask(
 )
 ```
 
-- `generate_only`: generate SQL only
-- `generate_and_validate`: execute readonly validation when execution is wired
-- `generate_validate_repair`: retry on semantic or execution failures when repair hooks are available
+- `validate=True` runs the query in a read-only transaction and fills `rows` and `columns`.
+- `repair=True` does the same and, when the query fails or breaks a rule of the semantic context, sends the error back to the model for a corrected query.
 
-### 6. CLI Parity
+[Execution Modes](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#execution-modes) has the names of the three modes.
 
-The CLI exposes the same concepts:
+### 6. Check, Explain and Suggest
+
+The client has three more methods:
+
+```python
+sql = "SELECT region, COUNT(*) FROM users GROUP BY region"
+
+check = await nlp.validate(sql)       # column and dialect checks, and a review by the model
+answer = await nlp.explain(sql)       # answer["explanation"]: what the query does, in plain language
+ideas = await nlp.suggest("revenue")  # questions to ask, from the tables that match the text
+```
+
+### 7. The CLI
+
+`nlp2sql query` takes the same options as `ask()`:
 
 ```bash
 nlp2sql query \
@@ -217,21 +229,17 @@ nlp2sql query \
 
 Both files are in this repository; the paths are relative to its root.
 
-## How It Works
+| Command | What it does |
+|---------|--------------|
+| `nlp2sql setup` | Interactive setup and configuration |
+| `nlp2sql inspect` | Tables and columns of a database, with filters |
+| `nlp2sql validate` | Test the provider keys and the database connection |
+| `nlp2sql benchmark` | Compare providers on the same questions |
+| `nlp2sql cache` | Show or clear the caches nlp2sql keeps on disk |
 
-```mermaid
-flowchart TD
-    userCode[UserCodeOrCLI] --> dsl[connectAndAskDSL]
-    dsl --> analysis[QueryAnalysisService]
-    analysis --> semantic[SemanticResolutionService]
-    semantic --> retrieval[SchemaRetrievalAndExampleSelection]
-    retrieval --> intent[SqlIntentPlanningService]
-    intent --> prompt[PromptAssemblyAndAdapters]
-    prompt --> llm[LLMGeneration]
-    llm --> semval[SemanticValidation]
-    semval --> exec[OptionalExecutionAndRepair]
-    exec --> result[QueryResultMetadata]
-```
+`nlp2sql --help` lists every command, and the [CLI Reference](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#cli-reference) has their options.
+
+## How It Works
 
 At runtime the library:
 
@@ -244,23 +252,11 @@ At runtime the library:
 7. optionally validates, executes, and repairs
 8. returns a `QueryResult` with debug metadata
 
-See [Architecture](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ARCHITECTURE.md) for the full breakdown.
+See [Architecture](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/ARCHITECTURE.md) for the diagrams and the full breakdown.
 
 ## Public Example Domain
 
-This repository ships a local e-commerce integration domain used in tests and docs. It includes:
-
-- `stores`
-- `marketing_channels`
-- `users`
-- `categories`
-- `products`
-- `orders`
-- `order_items`
-- `reviews`
-- `daily_channel_metrics`
-
-The public examples intentionally stay inside that domain to avoid leaking any private warehouse schema.
+Every example in this repository uses the e-commerce database that ships with it for tests and docs. It has nine tables: `stores`, `marketing_channels`, `users`, `categories`, `products`, `orders`, `order_items`, `reviews` and `daily_channel_metrics`.
 
 To start it locally:
 
@@ -363,6 +359,16 @@ uv run pytest -m "integration and llm"
   }
 }
 ```
+
+The server gives the assistant five tools:
+
+| Tool | What it does |
+|------|--------------|
+| `ask_database` | Answers a question in natural language with SQL and, when asked, the rows |
+| `explore_schema` | Lists the tables and columns of a database |
+| `run_sql` | Runs a SQL query, read-only |
+| `list_databases` | Lists the configured database connections |
+| `explain_sql` | Explains a SQL query in plain language |
 
 See [mcp_server/README.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/mcp_server/README.md) for details.
 
