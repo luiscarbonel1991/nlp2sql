@@ -31,7 +31,7 @@ The server is part of the `nlp2sql` package. The `mcp` extra installs the MCP SD
 pip install 'nlp2sql[mcp]'
 ```
 
-With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches the package and runs the command, which is what the configuration below does.
+With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches the package and runs the command, which is what the configuration below does. Its `--python ">=3.11"` makes `uvx` run the server on a Python that nlp2sql supports; without it `uvx` takes uv's default Python, and fails with "No solution found" if that one is older than 3.11.
 
 For MySQL or MariaDB, add the driver: `nlp2sql[mcp,mysql]`.
 
@@ -52,7 +52,7 @@ Add to your configuration file:
   "mcpServers": {
     "nlp2sql": {
       "command": "uvx",
-      "args": ["--from", "nlp2sql[mcp]", "nlp2sql-mcp"],
+      "args": ["--python", ">=3.11", "--from", "nlp2sql[mcp]", "nlp2sql-mcp"],
       "env": {
         "OPENAI_API_KEY": "${OPENAI_API_KEY}",
         "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}",
