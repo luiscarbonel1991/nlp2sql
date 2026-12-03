@@ -25,6 +25,8 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 The first stable release. Every version before it was a release candidate (`0.2.0rc1` to `0.2.0rc23`), and their sections below hold the detail. What 0.2.0 is, in short:
 
 - **One entry point.** `await nlp2sql.connect(url, provider=...)` returns a client, and `await nlp.ask(question)` returns a `QueryResult` with the SQL, its validation and, when asked for, the rows.
