@@ -13,7 +13,7 @@ from ..ports.semantic_resolver import SemanticResolverPort
 from ..ports.semantic_validator import SemanticValidatorPort
 
 
-class ExecutionMode(str, Enum):
+class ExecutionMode(str, Enum):  # noqa: UP042 — StrEnum would change what str() returns
     """Execution modes exposed by the public DSL."""
 
     GENERATE_ONLY = "generate_only"

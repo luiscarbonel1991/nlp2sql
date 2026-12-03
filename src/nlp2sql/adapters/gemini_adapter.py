@@ -2,8 +2,8 @@
 
 Uses the ``google-genai`` SDK and the stateless ``generateContent`` endpoint, pinned to
 the stable ``v1`` API version. The SDK's own default depends on its release (``v1beta``
-up to 2.x, ``v1`` from 3.0), and pip picks the release by Python version, so without the
-pin the same nlp2sql would call different API versions on Python 3.10 and 3.12.
+up to 2.x, ``v1`` from 3.0), and the dependency accepts both, so without the pin the same
+nlp2sql would call different API versions depending on the SDK release installed.
 
 Requests run on the SDK's synchronous client in a worker thread. The asynchronous
 client keeps pooled keep-alive connections bound to the event loop that opened them:

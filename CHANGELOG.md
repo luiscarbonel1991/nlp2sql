@@ -22,6 +22,10 @@ pre-1.0.
 
 ## [Unreleased]
 
+### Removed
+
+- **Python 3.10 (behavior change).** nlp2sql now requires Python 3.11 or later. Python 3.10 reached end of life in October 2026, and a dependency of the `embeddings-local` extra can no longer be patched on it: `filelock` fixed two advisories ([GHSA-69hj-f68j-2879](https://github.com/advisories/GHSA-69hj-f68j-2879) and [GHSA-8mx5-7m5m-r77g](https://github.com/advisories/GHSA-8mx5-7m5m-r77g)) in releases that need Python 3.11. On Python 3.10, `pip install nlp2sql` keeps installing 0.2.0rc23, the last release that supports it. CI runs the unit tests on 3.11, 3.12, 3.13 and 3.14.
+
 ## [0.2.0rc23] - 2026-12-03
 
 ### Added

@@ -7,7 +7,7 @@ from pydantic import ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings
 
 
-class LogLevel(str, Enum):
+class LogLevel(str, Enum):  # noqa: UP042 — StrEnum would change what str() returns
     """Log levels."""
 
     DEBUG = "DEBUG"

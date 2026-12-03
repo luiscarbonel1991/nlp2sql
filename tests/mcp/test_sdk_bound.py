@@ -6,11 +6,10 @@ people to install that extra instead of the SDK by hand.
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
-
-tomllib = pytest.importorskip("tomllib")
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "src" / "nlp2sql" / "mcp_server" / "server.py"

@@ -13,7 +13,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -22,7 +21,7 @@ classifiers = [
     "Topic :: Database",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.5.0",
     "pydantic-settings>=2.0.0",
@@ -81,12 +80,6 @@ nlp2sql = "nlp2sql.cli:main"
 nlp2sql-mcp = "nlp2sql.mcp_server:main"
 
 [tool.uv]
-# Dev lock only; not part of the published package. The filelock fixes (4.2.1 and later)
-# need Python 3.11, and 4.1.0, the last release for 3.10, is affected by more advisories
-# than 3.20.3. Remove this with Python 3.10.
-constraint-dependencies = [
-    "filelock<3.20.4; python_full_version < '3.11'",
-]
 dev-dependencies = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.0",
@@ -107,7 +100,7 @@ build-backend = "hatchling.build"
 packages = ["src/nlp2sql"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 indent-width = 4
 exclude = [
@@ -135,7 +128,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
