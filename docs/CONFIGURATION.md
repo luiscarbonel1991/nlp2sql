@@ -81,11 +81,13 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `NLP2SQL_TEMPERATURE` | `0.1` | Sampling temperature of each question, for the models that take one |
-| `NLP2SQL_MAX_TOKENS` | `2000` | Most tokens the model may use for the answer to a question |
+| `NLP2SQL_TEMPERATURE` | `0.1` | Sampling temperature, for the models that take one, when neither the question nor `ProviderConfig` gives one |
+| `NLP2SQL_MAX_TOKENS` | `2000` | Most tokens the model may use for an answer, when neither the question nor `ProviderConfig` gives a limit |
 | `NLP2SQL_MAX_EXAMPLES` | `5` | Few-shot examples selected for a question |
 | `NLP2SQL_MAX_PROMPT_EXAMPLES` | `3` | How many of the selected examples are written into the prompt |
 | `NLP2SQL_RETRY_ATTEMPTS` | `3` | Attempts of the repair loop (`repair=True`) |
+
+`NLP2SQL_TEMPERATURE` and `NLP2SQL_MAX_TOKENS` are the last of three places these two values come from. A value given for one question comes first, as in `service.generate_sql(..., max_tokens=1000)`; then the `temperature` and `max_tokens` of [`ProviderConfig`](API.md#providerconfig); then these variables. `nlp2sql query` gives both with every question (`--temperature`, default 0.1, and `--max-tokens`, default 1000), so the variables do not change that command.
 
 ### General Settings
 
