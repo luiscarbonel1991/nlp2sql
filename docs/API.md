@@ -565,7 +565,7 @@ A change that breaks one of these is listed as **Breaking** in the [CHANGELOG](.
 
 - `connect()` and `NLP2SQL`: `ask()`, `validate()`, `explain()`, `suggest()`, `get_stats()` and `stats`, with the parameters documented in this file.
 - `QueryResult` and its fields, `ProviderConfig`, `ExecutionMode`, `ExecutionHooks`, `SemanticHooks`, `DatabaseType`, and `SemanticContext` with the classes it is built from.
-- The ports in `nlp2sql.ports`, for code that implements one. A new abstract method is a breaking change; a new method with a default implementation is not.
+- The ports in `nlp2sql.ports`, for code that implements one. Each of them imports from `nlp2sql.ports` and from `nlp2sql`. A new abstract method is a breaking change; a new method with a default implementation is not.
 - The exceptions exported from `nlp2sql`.
 - The `nlp2sql` commands and options documented in this file, and the tools of the MCP server (`nlp2sql-mcp`) with their parameters.
 - The environment variables in [Configuration](CONFIGURATION.md) and the names of the extras.

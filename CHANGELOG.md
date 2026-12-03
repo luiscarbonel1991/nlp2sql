@@ -39,6 +39,7 @@ Since `0.2.0rc23`:
 ### Added
 
 - **A statement of the public API.** [Public API and Versioning](docs/API.md#public-api-and-versioning) says which names semantic versioning covers from this release on, which are supported with a weaker promise, and which are internal. The package is classified as `Production/Stable`.
+- **Every port imports from `nlp2sql.ports` and from `nlp2sql`.** Seven ports, `QueryExecutionPort` and `SemanticValidatorPort` among them, imported only from `nlp2sql` or from their own module, and three (`CachePort`, `QueryOptimizerPort`, `SchemaStrategyPort`) only from `nlp2sql.ports`. Both paths now hold the thirteen, and every import that worked keeps working.
 
 ### Removed
 

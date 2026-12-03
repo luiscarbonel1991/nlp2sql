@@ -35,6 +35,7 @@ from .core.runtime import ExecutionHooks, ExecutionMode, SemanticHooks
 from .exceptions import *
 from .factories import RepositoryFactory
 from .ports.ai_provider import AIProviderPort
+from .ports.cache import CachePort
 from .ports.embedding_provider import EmbeddingProviderPort
 from .ports.example_repository import ExampleRepositoryPort
 from .ports.error_classifier import ErrorClassifierPort
@@ -44,6 +45,8 @@ from .ports.repair_policy import RepairPolicyPort
 from .ports.schema_repository import SchemaRepositoryPort
 from .ports.semantic_resolver import SemanticResolverPort
 from .ports.semantic_validator import SemanticValidatorPort
+from .ports.query_optimizer import QueryOptimizerPort
+from .ports.schema_strategy import SchemaStrategyPort
 from .schema.example_store import ExampleStore
 from .services.query_service import QueryGenerationService
 from .utils.logger import get_logger
@@ -92,6 +95,12 @@ __all__ = [
     "SqlIntentPlan",
     "SemanticIssue",
     "SemanticValidationResult",
+    # Ports (all of them are also in nlp2sql.ports)
+    "AIProviderPort",
+    "SchemaRepositoryPort",
+    "SchemaStrategyPort",
+    "CachePort",
+    "QueryOptimizerPort",
     # Embedding Provider
     "EmbeddingProviderPort",
     # Example Repository
