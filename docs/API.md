@@ -1,6 +1,6 @@
 # API Reference
 
-This document covers the public Python API and the CLI surface. The recommended path is the DSL:
+This document covers the public Python API and the CLI surface. Which names are covered by the versioning promise is in [Public API and Versioning](#public-api-and-versioning). The recommended path is the DSL:
 
 - `await connect(...)`
 - `await nlp.ask(...)`
@@ -554,6 +554,42 @@ async def query(payload: dict[str, str]):
     result = await client.ask(payload["question"], validate=True, repair=True)
     return {"sql": result.sql, "metadata": result.metadata}
 ```
+
+## Public API and Versioning
+
+From 0.2.0, nlp2sql follows [Semantic Versioning](https://semver.org/). This section says which names that promise covers.
+
+### Covered
+
+A change that breaks one of these is listed as **Breaking** in the [CHANGELOG](../CHANGELOG.md) and never ships in a patch release:
+
+- `connect()` and `NLP2SQL`: `ask()`, `validate()`, `explain()`, `suggest()`, `get_stats()` and `stats`, with the parameters documented in this file.
+- `QueryResult` and its fields, `ProviderConfig`, `ExecutionMode`, `ExecutionHooks`, `SemanticHooks`, `DatabaseType`, and `SemanticContext` with the classes it is built from.
+- The ports in `nlp2sql.ports`, for code that implements one. A new abstract method is a breaking change; a new method with a default implementation is not.
+- The exceptions exported from `nlp2sql`.
+- The `nlp2sql` commands and options documented in this file, and the tools of the MCP server (`nlp2sql-mcp`) with their parameters.
+- The environment variables in [Configuration](CONFIGURATION.md) and the names of the extras.
+
+### Supported, with a weaker promise
+
+`QueryGenerationService`, the helper functions (`create_and_initialize_service`, `create_query_service`, `create_ai_provider`, `create_embedding_provider`, `create_repository`, `generate_sql_from_db`), `RepositoryFactory` and the adapter classes exported from `nlp2sql`.
+
+They keep their signatures within a minor series (0.2.x). A minor release (0.3.0) can change them, and the CHANGELOG says so when it does.
+
+### Not public
+
+Everything else can change in any release. In particular:
+
+- names that start with an underscore, and anything imported from a submodule that `nlp2sql` does not export;
+- the text of the prompts and the exact SQL a model returns for a question;
+- the format of the cache files;
+- the text of log messages and error messages.
+
+### While the version is 0.x
+
+- A patch release (0.2.1) holds fixes only.
+- A minor release (0.3.0) adds features. It can also hold a breaking change to the covered API, listed as **Breaking** in the CHANGELOG.
+- A Python version is dropped in a minor release, after it reaches end of life.
 
 ## Related Docs
 

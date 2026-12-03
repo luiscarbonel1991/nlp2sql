@@ -13,14 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameters, new optional extras).
 - **PATCH** — backward-compatible bug fixes.
 
-Pre-1.0 the project ships release candidates (e.g. `0.2.0rcN`). Public surface
-changes — moving/renaming exported symbols, or adding methods to a published
-port such as `ExampleRepositoryPort` — MUST be recorded under `Unreleased`
-before release and called out as **Breaking** if they affect external
-implementers. Backward-compatible shims are preferred over hard breaks while
-pre-1.0.
+Until 1.0 an incompatible change can ship in a MINOR release (`0.3.0`), never in a
+PATCH release (`0.2.1`). Public surface changes — moving/renaming exported symbols,
+or adding abstract methods to a published port such as `ExampleRepositoryPort` —
+MUST be recorded under `Unreleased` before release and called out as **Breaking**
+if they affect external implementers. Backward-compatible shims are preferred over
+hard breaks. Which names are public is stated in
+[Public API and Versioning](docs/API.md#public-api-and-versioning).
+
+Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
+
+The first stable release. Every version before it was a release candidate (`0.2.0rc1` to `0.2.0rc23`), and their sections below hold the detail. What 0.2.0 is, in short:
+
+- **One entry point.** `await nlp2sql.connect(url, provider=...)` returns a client, and `await nlp.ask(question)` returns a `QueryResult` with the SQL, its validation and, when asked for, the rows.
+- **Four databases:** PostgreSQL, Redshift, MySQL and MariaDB. The SQL is written in the dialect of each.
+- **Three providers:** OpenAI, Anthropic and Gemini, and local or self-hosted models through servers that speak OpenAI's API, such as Ollama and vLLM.
+- **Read-only execution.** A query is checked before it runs, and it runs in a read-only transaction with a timeout.
+- **Few-shot examples, semantic context and a repair loop** to raise accuracy on a real schema.
+- **A CLI and an MCP server** in the same package: `nlp2sql` and `nlp2sql-mcp`.
+
+Since `0.2.0rc23`:
+
+### Added
+
+- **A statement of the public API.** [Public API and Versioning](docs/API.md#public-api-and-versioning) says which names semantic versioning covers from this release on, which are supported with a weaker promise, and which are internal. The package is classified as `Production/Stable`.
 
 ### Removed
 
