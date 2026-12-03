@@ -16,6 +16,9 @@ SCHEMA_CONTEXT = "Table: users\nColumns:\n  - id integer NOT NULL\n  - is_active
 
 def _service(sql: str = "SELECT COUNT(*) FROM users") -> QueryGenerationService:
     ai_provider = MagicMock()
+    # A provider with no max_tokens or temperature of its own: Settings decide
+    ai_provider.default_max_tokens = None
+    ai_provider.default_temperature = None
     ai_provider.generate_query = AsyncMock(
         return_value=QueryResponse(sql=sql, explanation="", confidence=0.9, tokens_used=10, provider="fake")
     )

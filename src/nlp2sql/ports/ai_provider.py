@@ -142,3 +142,22 @@ class AIProviderPort(ABC):
     def provider_type(self) -> AIProviderType:
         """Get the provider type."""
         pass
+
+    @property
+    def default_max_tokens(self) -> int | None:
+        """The response budget this provider was configured with, or None.
+
+        The query service uses it for a question asked without ``max_tokens``; with None
+        it uses ``NLP2SQL_MAX_TOKENS``. Not abstract: a provider that does not define it
+        has no value of its own.
+        """
+        return None
+
+    @property
+    def default_temperature(self) -> float | None:
+        """The temperature this provider was configured with, or None.
+
+        The query service uses it for a question asked without ``temperature``; with None
+        it uses ``NLP2SQL_TEMPERATURE``.
+        """
+        return None

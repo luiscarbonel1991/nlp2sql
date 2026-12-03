@@ -16,8 +16,10 @@ class ProviderConfig:
         provider: Provider name ("openai", "anthropic", "gemini").
         api_key: API key. None = adapter falls back to env vars / settings.
         model: Model identifier. None = use DEFAULT_MODELS[provider].
-        temperature: Sampling temperature. None = adapter default (0.1).
-        max_tokens: Maximum tokens in response. None = adapter default (2000).
+        temperature: Sampling temperature of every question asked through this provider.
+            None = ``NLP2SQL_TEMPERATURE`` (0.1).
+        max_tokens: Maximum tokens in the response to every question asked through this
+            provider. None = ``NLP2SQL_MAX_TOKENS`` (2000).
         base_url: Another server that speaks OpenAI's Chat Completions API, such as Ollama,
             vLLM or a gateway. Only for provider "openai". None = OpenAI itself. With it,
             ``api_key`` is the key of that server, and the environment's OpenAI key is not

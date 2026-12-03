@@ -110,6 +110,9 @@ class OpenAIAdapter(AIProviderPort):
         self.model = model or self.DEFAULT_MODEL
         self.max_tokens = first_not_none(max_tokens, self.DEFAULT_MAX_TOKENS)
         self.temperature = first_not_none(temperature, self.DEFAULT_TEMPERATURE)
+        # What the caller configured, apart from the defaults: the query service asks for it
+        self._given_max_tokens = max_tokens
+        self._given_temperature = temperature
         self.reasoning_effort = first_not_none(reasoning_effort, self.DEFAULT_REASONING_EFFORT)
 
         self.encoding = self._resolve_encoding(self.model, on_openai=not self._other_endpoint)
@@ -131,6 +134,16 @@ class OpenAIAdapter(AIProviderPort):
     @property
     def provider_type(self) -> AIProviderType:
         return AIProviderType.OPENAI
+
+    @property
+    def default_max_tokens(self) -> int | None:
+        """The ``max_tokens`` given to the constructor; None when the default was taken."""
+        return self._given_max_tokens
+
+    @property
+    def default_temperature(self) -> float | None:
+        """The ``temperature`` given to the constructor; None when the default was taken."""
+        return self._given_temperature
 
     @staticmethod
     def _resolve_client(api_key: str | None, base_url: str | None, client: OpenAI | None) -> tuple[OpenAI, str | None]:

@@ -39,6 +39,7 @@ from ..ports.schema_repository import SchemaRepositoryPort
 from ..ports.semantic_resolver import SemanticResolverPort
 from ..ports.semantic_validator import SemanticValidatorPort
 from ..schema.manager import SchemaManager
+from ..utils.helpers import first_not_none
 from ..utils.logger import get_logger
 from .example_selection_service import ExampleSelectionService
 from .prompt_assembly_service import PromptAssemblyService
@@ -157,6 +158,18 @@ class QueryGenerationService:
             logger.error("Failed to initialize query service", error=str(e))
             raise QueryGenerationException(f"Service initialization failed: {e!s}") from e
 
+    def _generation_parameters(self, max_tokens: int | None, temperature: float | None) -> tuple[int, float]:
+        """``max_tokens`` and ``temperature`` of one question.
+
+        The value given for the question, then the one the provider was configured with
+        (``ProviderConfig``, or the adapter's constructor), then Settings
+        (``NLP2SQL_MAX_TOKENS``, ``NLP2SQL_TEMPERATURE``).
+        """
+        return (
+            max_tokens or self.ai_provider.default_max_tokens or settings.default_max_tokens,
+            first_not_none(temperature, self.ai_provider.default_temperature, settings.default_temperature),
+        )
+
     async def generate_sql(
         self,
         question: str,
@@ -171,8 +184,7 @@ class QueryGenerationService:
         """Generate SQL query from natural language question."""
         try:
             start_time = datetime.now()
-            resolved_max_tokens = max_tokens or settings.default_max_tokens
-            resolved_temperature = temperature if temperature is not None else settings.default_temperature
+            resolved_max_tokens, resolved_temperature = self._generation_parameters(max_tokens, temperature)
 
             retrieval_plan = self.query_analysis_service.analyze(question)
             semantic_context, retrieval_plan = await self.semantic_resolution_service.resolve(
