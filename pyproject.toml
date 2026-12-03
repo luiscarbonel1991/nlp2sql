@@ -9,7 +9,7 @@ authors = [
 ]
 keywords = ["sql", "text-to-sql", "nl2sql", "nlp", "natural-language", "llm", "ai", "database", "query-generation", "postgresql", "redshift", "mysql", "mariadb", "mcp", "openai", "anthropic", "gemini"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

@@ -276,7 +276,7 @@ The PyPI workflow stops before building if the run is not on a tag, if the tag h
 
 ## Development Priorities
 
-The work towards the first stable release is tracked in [issue #99](https://github.com/luiscarbonel1991/nlp2sql/issues/99).
+What is planned after 0.2.0 is in the [v0.3.0 milestone](https://github.com/luiscarbonel1991/nlp2sql/milestone/9). Which names are public, and what a release can change, is in [Public API and Versioning](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#public-api-and-versioning).
 
 ### Current Focus Areas
 
