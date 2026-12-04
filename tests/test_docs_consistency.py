@@ -1,9 +1,10 @@
 """What the documentation tells a reader to type has to exist.
 
-Four things drifted before: install lines named extras that install nothing, commands
+Five things drifted before: install lines named extras that install nothing, commands
 pointed at example files that were not in the repository, the configuration reference
-listed environment variables that no code reads, and the architecture document described
-a port that nothing implemented or received.
+listed environment variables that no code reads, the architecture document described
+a port that nothing implemented or received, and the uvx command of the MCP server
+failed on a Python older than the one the package requires.
 """
 
 import re
@@ -34,6 +35,7 @@ FILE_OPTION = re.compile(r"--(?:examples-file|semantic-context-file|questions)\s
 VARIABLE = re.compile(r"`(NLP2SQL_[A-Z0-9_]+)`")
 PORT_NAME = re.compile(r"\b[A-Z][A-Za-z]+Port\b")
 PORT_CLASS = re.compile(r"^class ([A-Za-z]+Port)\b", re.MULTILINE)
+UVX_FROM_NLP2SQL = re.compile(r"uvx.*--from|--from.*nlp2sql\[")
 
 
 def lines_of(document: Path) -> list[tuple[int, str]]:
@@ -162,3 +164,26 @@ def test_every_port_has_a_user(port: str) -> None:
     ]
 
     assert users, f"{port} is defined in nlp2sql.ports, but no adapter implements it and no service receives it"
+
+
+def test_uvx_commands_ask_for_a_supported_python() -> None:
+    """uvx resolves the package for uv's default Python and fails if it is older than requires-python.
+
+    The request is compared with pyproject.toml, so raising the floor there fails here until
+    the documents follow.
+    """
+    with (ROOT / "pyproject.toml").open("rb") as file:
+        floor = tomllib.load(file)["project"]["requires-python"]
+
+    commands = [
+        (f"{document.relative_to(ROOT)}:{number}", line.strip())
+        for document in DOCUMENTS
+        for number, line in lines_of(document)
+        if UVX_FROM_NLP2SQL.search(line)
+    ]
+    request = re.compile(rf"""--python["',\s]+{re.escape(floor)}["'\s,]""")
+
+    assert commands, "no document shows a uvx command for nlp2sql: the pattern stopped matching"
+    assert [where for where, line in commands if not request.search(line)] == [], (
+        f'these uvx commands do not pass --python "{floor}"'
+    )
