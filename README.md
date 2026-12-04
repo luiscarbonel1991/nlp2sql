@@ -343,7 +343,7 @@ uv run pytest -m "integration and llm"
 
 ## MCP Server
 
-`nlp2sql` includes a Model Context Protocol server, so an assistant such as Claude Code or Claude Desktop can ask your database questions. It installs with the `mcp` extra (`pip install 'nlp2sql[mcp]'`) and starts with the `nlp2sql-mcp` command. With `uvx` the configuration needs no install step. `--python ">=3.11"` makes `uvx` run the server on a Python that nlp2sql supports; without it `uvx` takes uv's default Python, and fails if that one is older:
+`nlp2sql` includes a Model Context Protocol server, so an assistant such as Claude Code or Claude Desktop can ask your database questions. It installs with the `mcp` extra (`pip install 'nlp2sql[mcp]'`) and starts with the `nlp2sql-mcp` command. With `uvx` the configuration needs no install step. `--python ">=3.11"` makes `uvx` run the server on a Python that nlp2sql supports. Without it `uvx` takes uv's default Python, and when that one is older than 3.11 it does not run the current release: uv 0.7.12 stops with "No solution found", and uv 0.13.12 starts `0.2.0rc23`, the last release for Python 3.10, without a warning:
 
 ```json
 {
