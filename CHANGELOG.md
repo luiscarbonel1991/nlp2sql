@@ -25,6 +25,8 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-03
+
 ### Fixed
 
 - **The `uvx` configuration of the MCP server names the Python it needs.** The documented command is now `uvx --python ">=3.11" --from "nlp2sql[mcp]" nlp2sql-mcp`. Without `--python`, `uvx` resolves the package for uv's default Python, and since 0.2.0 requires Python 3.11 it fails with "No solution found" when that Python is older. The same applies to `uv pip install nlp2sql` in a Python 3.10 environment: uv does not fall back to `0.2.0rc23` the way pip does, unless it is given `--prerelease=allow`. Only the documentation changes.
