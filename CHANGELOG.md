@@ -25,11 +25,15 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **What `uvx` does without `--python` is described for a current uv too.** The READMEs and the 0.2.1 entry below said that the command without `--python` fails when uv's default Python is older than 3.11. That is what uv 0.7.12 does. uv 0.13.12 does not fail: it runs `0.2.0rc23`, the last release that supports Python 3.10, without a warning. The documented command, with `--python ">=3.11"`, runs the current release with both. `mcp_server/README.md` now also says which Python uv downloads when the machine has none that nlp2sql supports. Only the documentation changes; the 0.2.1 entry is corrected in place.
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed
 
-- **The `uvx` configuration of the MCP server names the Python it needs.** The documented command is now `uvx --python ">=3.11" --from "nlp2sql[mcp]" nlp2sql-mcp`. Without `--python`, `uvx` resolves the package for uv's default Python, and since 0.2.0 requires Python 3.11 it fails with "No solution found" when that Python is older. The same applies to `uv pip install nlp2sql` in a Python 3.10 environment: uv does not fall back to `0.2.0rc23` the way pip does, unless it is given `--prerelease=allow`. Only the documentation changes.
+- **The `uvx` configuration of the MCP server names the Python it needs.** The documented command is now `uvx --python ">=3.11" --from "nlp2sql[mcp]" nlp2sql-mcp`. Without `--python`, `uvx` resolves the package for uv's default Python, and since 0.2.0 requires Python 3.11 it does not run the current release when that Python is older: uv 0.7.12 fails with "No solution found", and uv 0.13.12 runs `0.2.0rc23`. `uv pip install nlp2sql` in a Python 3.10 environment follows the same split: uv 0.7.12 fails unless it is given `--prerelease=allow`, and uv 0.13.12 installs `0.2.0rc23` the way pip does. Only the documentation changes.
 
 ## [0.2.0] - 2026-12-03
 
