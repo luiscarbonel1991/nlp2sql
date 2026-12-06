@@ -25,6 +25,10 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Added
+
+- **Python 3.15.** It is declared in the package metadata and the unit tests run on it in CI, next to 3.11 to 3.14. It is the version that uv 0.13.12 downloads for the documented `uvx` command when the machine has no Python 3.11 or later.
+
 ## [0.2.3] - 2026-12-07
 
 ### Fixed
