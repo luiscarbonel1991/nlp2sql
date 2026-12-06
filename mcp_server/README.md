@@ -33,7 +33,9 @@ pip install 'nlp2sql[mcp]'
 
 With [uv](https://docs.astral.sh/uv/) there is nothing to install first: `uvx` fetches the package and runs the command, which is what the configuration below does. Its `--python ">=3.11"` makes `uvx` run the server on a Python that nlp2sql supports. Without it `uvx` takes uv's default Python, and when that one is older than 3.11 the result depends on the uv version: uv 0.7.12 stops with "No solution found", and uv 0.13.12 starts `0.2.0rc23`, the last release that supports Python 3.10, without a warning.
 
-If the machine has no Python 3.11 or later, uv downloads one and takes the newest it knows: Python 3.13 with uv 0.7.12 and Python 3.15 with uv 0.13.12. The CI of nlp2sql covers Python 3.11 to 3.14. To choose the version, write it in place of `>=3.11`, for example `3.14`.
+If the machine has no Python 3.11 or later, uv downloads one and takes the newest it knows: Python 3.13 with uv 0.7.12 and Python 3.15 with uv 0.13.12. CI covers Python 3.11 to 3.15 on Linux. To choose the version, write it in place of `>=3.11`, for example `3.14`.
+
+**Windows:** write `3.14` in place of `>=3.11`, so the arguments are `["--python", "3.14", "--from", "nlp2sql[mcp]", "nlp2sql-mcp"]`. faiss-cpu, a dependency of nlp2sql, has no Windows wheel for Python 3.15 (none up to faiss-cpu 1.16.1), and `--python ">=3.11"` can pick Python 3.15 there. The install would then have to build faiss-cpu from source, which needs a native toolchain. This was not verified on Windows: it follows from the files faiss-cpu publishes on PyPI.
 
 For MySQL or MariaDB, add the driver: `nlp2sql[mcp,mysql]`.
 

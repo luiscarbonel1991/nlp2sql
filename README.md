@@ -362,6 +362,8 @@ uv run pytest -m "integration and llm"
 }
 ```
 
+On Windows, write `3.14` in place of `>=3.11`. There the command can pick Python 3.15, and faiss-cpu, a dependency of nlp2sql, has no Windows wheel for Python 3.15 (none up to faiss-cpu 1.16.1), so the install would have to build it from source. This was not verified on Windows; see [mcp_server/README.md](https://github.com/luiscarbonel1991/nlp2sql/blob/main/mcp_server/README.md#installation) for details.
+
 The server gives the assistant five tools:
 
 | Tool | What it does |
