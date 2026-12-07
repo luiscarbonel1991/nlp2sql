@@ -72,7 +72,7 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 
 ### Practical Notes
 
-- `NLP2SQL_MAX_SCHEMA_TOKENS` controls how much schema detail can fit into the prompt after retrieval and compression.
+- `NLP2SQL_MAX_SCHEMA_TOKENS` controls how much schema detail can fit into the prompt. A schema that fits in it is sent whole, with the tables most relevant to the question first; a larger one is cut by relevance and compressed. Lower it to send fewer tables.
 - `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` and `NLP2SQL_SCHEMA_REFRESH_HOURS` both end with the tables being read from the database again, and the shorter one decides. Lower both to pick up schema changes sooner, or run `nlp2sql cache clear --tables`.
 - `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments.
 - changing the embedding provider or model for an existing cache usually requires `nlp2sql cache clear --embeddings`
@@ -229,6 +229,15 @@ nlp2sql query \
 ```
 
 [`examples/ecommerce_semantic_context.json`](../examples/ecommerce_semantic_context.json) is a file for the local e-commerce database. Both approaches end up producing the same runtime `SemanticContext`.
+
+### Which Tables Reach the Model
+
+The schema sent with a question depends on the size of the schema.
+
+- A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole. Nothing has to be configured for the model to see every table. Semantic context is then for what the schema cannot say: how a metric is computed, which filter always applies, which of two similar tables is the right one.
+- A larger schema is cut by relevance to the question, and a question often needs a table it does not name. The names in `canonical_tables`, and the first three of `supporting_tables`, are added to the search for relevant tables. Put the tables a domain cannot be answered without in `canonical_tables`, and use `schema_filters` to leave out the tables that are never queried.
+
+A metric with its expression, such as `"expression": "SUM(order_items.line_total)"`, tells the model where the value is. The name of the metric alone does not.
 
 ## Few-Shot Example Guidance
 
