@@ -1,6 +1,6 @@
 [project]
 name = "nlp2sql"
-version = "0.2.2"
+version = "0.2.3"
 description = "Natural language to SQL for Python, with pluggable databases and LLM providers (OpenAI, Anthropic, Gemini). PostgreSQL, Redshift, MySQL and MariaDB built in."
 readme = "README.md"
 license = {text = "MIT"}

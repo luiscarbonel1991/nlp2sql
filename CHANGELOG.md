@@ -25,6 +25,8 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-07
+
 ### Fixed
 
 - **A table the question does not name is no longer left out of the prompt when the schema fits.** The schema sent to the model held only the tables whose relevance score passed a threshold, whether or not the others fit. On a database with eight tables, "What was the total revenue from completed orders?" reached the model with the table `orders` alone: the amounts are in `order_items`, which shares no word with the question, and the answer was `NULL AS revenue`. With the default install there are no embeddings, so the score comes from shared words only. Now a schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` (8000 by default) is sent whole, with the relevant tables first. A schema that does not fit is cut as before. A prompt for a small or medium schema carries more schema tokens than in 0.2.2; lower `NLP2SQL_MAX_SCHEMA_TOKENS` to send less. ([#120](https://github.com/luiscarbonel1991/nlp2sql/issues/120))
