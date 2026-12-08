@@ -14,11 +14,15 @@ from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.schema_repository import SchemaRepositoryPort, TableInfo
 from ..ports.schema_strategy import SchemaContext
 from ..utils.logger import get_logger
-from .analyzer import SchemaAnalyzer
+from .analyzer import RELEVANCE_THRESHOLD, SchemaAnalyzer
 from .embedding_manager import SchemaEmbeddingManager
 from .filters import filter_tables
 
 logger = get_logger(__name__)
+
+# No table is written in fewer tokens than this ("Table: t" and one column). A schema with
+# more tables than the budget divided by it cannot fit, so it is not worth measuring.
+_MIN_TABLE_TOKENS = 10
 
 
 class SchemaManager:
@@ -188,6 +192,8 @@ class SchemaManager:
             except Exception as e:
                 logger.warning("Failed to get table info", table=table_name, error=str(e))
 
+        table_details = self._with_the_rest_if_it_fits(context, table_details, cached_tables)
+
         schema_context = await self.analyzer.build_context(context, table_details)
 
         estimated_tokens = len(schema_context) // 4  # Rough estimation
@@ -199,6 +205,34 @@ class SchemaManager:
             await self.cache.set(cache_key, schema_context)
 
         return schema_context
+
+    def _with_the_rest_if_it_fits(
+        self,
+        context: SchemaContext,
+        relevant: list[dict[str, Any]],
+        all_tables: dict[str, TableInfo],
+    ) -> list[dict[str, Any]]:
+        """Add the tables that scored too low, when the whole schema fits in the budget.
+
+        Relevance decides what to leave out when something has to be left out. A question
+        often needs a table it does not name ("revenue" lives in order_items), and the score
+        of that table is low; on a schema that fits whole, dropping it only hides from the
+        model what it needs. The relevant tables stay first.
+        """
+        if len(all_tables) * _MIN_TABLE_TOKENS > context.max_tokens:
+            return relevant
+
+        already = {table["name"] for table in relevant}
+        rest = []
+        for name, table_info in all_tables.items():
+            if name not in already:
+                table_dict = self._table_info_to_dict(table_info)
+                table_dict["relevance_score"] = RELEVANCE_THRESHOLD
+                rest.append(table_dict)
+
+        if rest and self.analyzer.fits_token_budget(context, relevant + rest):
+            return relevant + rest
+        return relevant
 
     async def find_relevant_tables(
         self, query: str, database_type: DatabaseType, max_tables: int = 10
@@ -400,7 +434,7 @@ class SchemaManager:
 
         relevant_tables = []
         for table_name, score in sorted_tables:
-            if score >= 0.2 and len(relevant_tables) < max_tables:
+            if score >= RELEVANCE_THRESHOLD and len(relevant_tables) < max_tables:
                 relevant_tables.append((table_name, score))
 
         # Store in memory cache (always enabled, for repeated queries in same session)

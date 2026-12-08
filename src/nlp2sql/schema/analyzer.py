@@ -12,6 +12,9 @@ from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# A table scored under this is left out of the schema context when the schema has to be cut
+RELEVANCE_THRESHOLD = 0.2
+
 
 def _cosine_similarity(a: Any, b: Any) -> np.ndarray:
     # scikit-learn takes about a second to import, so it loads on first use instead of
@@ -305,7 +308,7 @@ class SchemaAnalyzer(SchemaStrategyPort):
 
         # Add relevant tables
         for table, score in table_scores:
-            if score < 0.2:  # Relevance threshold
+            if score < RELEVANCE_THRESHOLD:
                 continue
 
             table_context = self._build_table_context(table, context)
@@ -325,6 +328,19 @@ class SchemaAnalyzer(SchemaStrategyPort):
                     break
 
         return "\n\n".join(context_parts)
+
+    def fits_token_budget(self, context: SchemaContext, tables: list[dict[str, Any]]) -> bool:
+        """Whether build_context() can write every one of these tables in full.
+
+        It counts tokens the way build_context() does, so a True here means that
+        build_context() leaves no table out and compresses none.
+        """
+        tokens = 10  # the database type line
+        for table in tables:
+            tokens += self._estimate_tokens({"text": self._build_table_context(table, context)})
+            if tokens > context.max_tokens:
+                return False
+        return True
 
     def _estimate_tokens(self, element: Dict[str, Any]) -> int:
         """Estimate token count for an element."""

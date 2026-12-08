@@ -195,7 +195,7 @@ This step is what lets business meaning steer the rest of the pipeline without b
 - sparse retrieval with TF-IDF
 - score reuse during context compression
 
-This is the main defense against very large schemas.
+A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole, with the relevant tables first: a question often needs a table it does not name, and leaving it out only hides it from the model. Retrieval decides what to leave out when the schema does not fit, so it is the main defense against very large schemas.
 
 ### 4. Example Selection
 
