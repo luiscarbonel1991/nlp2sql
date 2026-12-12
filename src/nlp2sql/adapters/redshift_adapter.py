@@ -35,7 +35,6 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
     """
 
     tables_cache_version = SCHEMA_CACHE_VERSION
-    cache_empty_table_list = False
 
     def __init__(self, connection_string: str, schema_name: str = "public"):
         self.connection_string = connection_string

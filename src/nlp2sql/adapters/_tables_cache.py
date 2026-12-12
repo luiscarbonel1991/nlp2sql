@@ -31,28 +31,43 @@ class TablesCacheMixin:
     """
 
     tables_cache_version: ClassVar[str]
-    # A schema that looks empty is often one the user cannot see yet: an adapter can
-    # choose not to remember that answer for the whole TTL
-    cache_empty_table_list: ClassVar[bool] = True
+    # An empty table list is neither saved nor read back: nlp2sql refuses to ask about a
+    # schema with no tables, and a remembered empty list would keep refusing for the whole
+    # TTL after the tables are created (or, on Redshift, after the user may see them)
+    cache_empty_table_list: ClassVar[bool] = False
 
     connection_string: str
     schema_name: str
     _cache_dir: Path | None
 
     def _get_cache_dir(self) -> Path:
-        """Directory of this connection's cache: same base as the schema index, with its /tmp fallback."""
+        """Directory of this connection's cache, created if it does not exist."""
+        cache_dir = self._cache_directory()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir
+
+    def _cache_directory(self) -> Path:
+        """Directory of this connection's cache: same base as the schema index, with its /tmp fallback.
+
+        Not created here: reading the tables of a schema that does not exist writes no cache
+        (without NLP2SQL_EMBEDDINGS_DIR, get_data_directory() creates ./embeddings, or its /tmp
+        fallback, if it is missing).
+        """
         if self._cache_dir is None:
             base_dir = get_data_directory(*EMBEDDINGS_LOCATION)
             self._cache_dir = base_dir / tables_cache_directory_name(self.connection_string)
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
         return self._cache_dir
 
     def _get_tables_cache_path(self, schema: str) -> Path:
         return self._get_cache_dir() / f"tables_cache_{schema}.pkl"
 
+    def _tables_cache_file(self, schema: str) -> Path:
+        """The cache file of ``schema``, its directory not created."""
+        return self._cache_directory() / f"tables_cache_{schema}.pkl"
+
     def _read_tables_cache(self, schema: str) -> dict[str, Any] | None:
         """The cache file of ``schema`` if it exists, is current and is not expired."""
-        cache_path = self._get_tables_cache_path(schema)
+        cache_path = self._tables_cache_file(schema)
         if not cache_path.exists():
             return None
 
@@ -79,6 +94,9 @@ class TablesCacheMixin:
             return "expired"
         if cache_data.get("schema_name") != schema:
             return "written for another schema"
+        if not cache_data.get("tables") and not self.cache_empty_table_list:
+            # Written by 0.2.3 or earlier, which saved empty lists
+            return "an empty table list"
         return None
 
     def _is_cache_valid(self, schema: str) -> bool:
@@ -126,9 +144,9 @@ class TablesCacheMixin:
     async def refresh_schema(self) -> None:
         """Drop the cached table list so the next get_tables() reads the database again.
 
-        Runs nothing against the database.
+        Runs nothing against the database, and creates nothing.
         """
-        cache_path = self._get_tables_cache_path(self.schema_name)
+        cache_path = self._tables_cache_file(self.schema_name)
         try:
             cache_path.unlink()
         except FileNotFoundError:

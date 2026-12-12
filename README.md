@@ -105,6 +105,8 @@ asyncio.run(main())
 
 `connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`. Without `validate=True` it returns the SQL and does not run it.
 
+A `schema=` that does not exist raises `SchemaNotFoundException`, a `SchemaException`, with the schemas that do exist in the message. With the built-in adapters it is raised before the AI provider is called and before anything is embedded, indexed or cached. A schema with no tables raises `SchemaException`: there is nothing to ask about. Redshift does not check that the schema exists, and reports a missing one as having no tables ([Common Parameters](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#common-parameters)).
+
 The scheme of the URL picks the database: `postgresql://`, `redshift://`, `mysql://` or `mariadb://`.
 
 Without `api_key`, the provider reads its key from the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GOOGLE_API_KEY`). Pass `api_key=` only when the key comes from somewhere else, such as a secret manager.

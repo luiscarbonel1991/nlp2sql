@@ -129,12 +129,14 @@ class TestCacheValidation:
             cache_path = repo._get_tables_cache_path("public")
             cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # Write valid cache
+            # Write valid cache (an empty table list is never used, see test_tables_cache.py)
             cache_data = {
                 "version": SCHEMA_CACHE_VERSION,
                 "created_at": datetime.now(),
                 "schema_name": "public",
-                "tables": [],
+                "tables": [
+                    TableInfo(name="users", schema="public", columns=[], primary_keys=[], foreign_keys=[], indexes=[])
+                ],
             }
             with open(cache_path, "wb") as f:
                 pickle.dump(cache_data, f)

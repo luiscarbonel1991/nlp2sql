@@ -41,6 +41,10 @@ MYSQL_SERVERS = [
     for server in os.getenv("NLP2SQL_TEST_MYSQL_SERVERS", "mysql,mariadb").split(",")
     if server.strip() in MYSQL_PORTS
 ]
+# testuser may use testdb only. Tests that need a database of their own create it, and
+# remove it, as root: the root password of docker/docker-compose.yml and of CI.
+MYSQL_ROOT_USER = os.getenv("NLP2SQL_TEST_MYSQL_ROOT_USER", "root")
+MYSQL_ROOT_PASS = os.getenv("NLP2SQL_TEST_MYSQL_ROOT_PASS", "rootpass")
 
 # Expected tables from docker/init-schema.sql
 EXPECTED_TABLES = {

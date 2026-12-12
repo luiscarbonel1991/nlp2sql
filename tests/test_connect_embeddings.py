@@ -88,7 +88,11 @@ class TestConnectEmbeddingDefaults:
 
     @pytest.mark.asyncio
     async def test_examples_and_schema_share_one_embedding_provider(self):
-        with patch("nlp2sql.schema.example_store.ExampleStore") as store_cls:
+        # connect() checks the schema before it embeds the examples
+        with (
+            patch("nlp2sql.schema.example_store.ExampleStore") as store_cls,
+            patch("nlp2sql._check_schema", new=AsyncMock()),
+        ):
             store_cls.return_value.add_examples = AsyncMock()
             service_kwargs, calls = await _connect(
                 provider=ProviderConfig(provider="openai", api_key="sk-config"),

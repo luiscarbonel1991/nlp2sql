@@ -449,6 +449,10 @@ Add the database URL to your config:
 }
 ```
 
+### "Schema '...' does not exist" or "has no tables"
+
+The `schema` argument names a schema that does not exist. `ask_database`, `explain_sql` and `explore_schema` without `table` or `search` return an error with `"error_type": "SchemaNotFoundException"` that lists the schemas that do exist (for MySQL and MariaDB, the databases the user can see), and no provider is called. `run_sql` runs the SQL as it did in 0.2.3: on a PostgreSQL database without the schema, name the schema of each table in the SQL (`SELECT ... FROM sales.orders`). On PostgreSQL, `explore_schema` with `search` or `table` also answers as in 0.2.3: it finds no tables, or does not find the table. In MySQL and MariaDB every connection opens the schema's database, so `run_sql` and `explore_schema` with any arguments return the same error there. A schema that exists but has no tables is listed by `explore_schema` with no tables, and `ask_database` and `explain_sql` return an error for it with `"error_type": "SchemaException"`: there is nothing to ask about. On Redshift the schema is not checked, so a missing one is reported as having no tables.
+
 ### "Query rejected: Only SELECT, WITH, or EXPLAIN queries are allowed"
 
 The `run_sql` tool only allows read-only queries for security. Use your database client directly for write operations.

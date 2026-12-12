@@ -2,18 +2,20 @@
 
 import pickle
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ..config.settings import settings
 from ..core.entities import DatabaseType
-from ..exceptions import SchemaException
+from ..exceptions import SchemaException, SchemaNotFoundException
 from ..ports.cache import CachePort
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.schema_repository import SchemaRepositoryPort, TableInfo
 from ..ports.schema_strategy import SchemaContext
 from ..utils.logger import get_logger
+from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_directory_name
 from .analyzer import RELEVANCE_THRESHOLD, SchemaAnalyzer
 from .embedding_manager import SchemaEmbeddingManager
 from .filters import filter_tables
@@ -23,6 +25,74 @@ logger = get_logger(__name__)
 # No table is written in fewer tokens than this ("Table: t" and one column). A schema with
 # more tables than the budget divided by it cannot fit, so it is not worth measuring.
 _MIN_TABLE_TOKENS = 10
+
+# Next to the schema index: the last refresh of the repository's tables is recorded in it
+_METADATA_FILE = "schema_metadata.pkl"
+
+
+def tables_refresh_due(database_url: str, schema_name: str) -> bool:
+    """Whether SchemaManager.initialize() would refresh the repository's tables first.
+
+    It does when no refresh is recorded with the schema index of this database and schema
+    (where SchemaEmbeddingManager keeps it by default), or the last one is older than
+    NLP2SQL_SCHEMA_REFRESH_HOURS. Leaves no file behind (without NLP2SQL_EMBEDDINGS_DIR,
+    get_data_directory() creates ./embeddings if it is missing and probes it with a file it
+    removes, or creates its /tmp fallback when ./embeddings is not writable).
+    """
+    last_refresh = _read_last_refresh(_schema_metadata_file(database_url, schema_name))
+    return last_refresh is None or datetime.now() - last_refresh > _refresh_interval()
+
+
+def record_tables_refresh(database_url: str, schema_name: str) -> None:
+    """Record a refresh of the repository's tables done just now, as SchemaManager records its own.
+
+    For a caller that refreshes and reads the tables before it builds the service: the
+    service's SchemaManager then finds them in the repository's cache instead of refreshing
+    them again.
+    """
+    _write_last_refresh(_schema_metadata_file(database_url, schema_name), datetime.now(), _refresh_interval())
+
+
+def _schema_metadata_file(database_url: str, schema_name: str) -> Path:
+    return get_data_directory(*EMBEDDINGS_LOCATION) / index_directory_name(database_url, schema_name) / _METADATA_FILE
+
+
+def _refresh_interval() -> timedelta:
+    return timedelta(hours=settings.schema_refresh_interval_hours)
+
+
+def _read_last_refresh(metadata_file: Path) -> datetime | None:
+    """Last refresh time from a metadata file."""
+    if not metadata_file.exists():
+        return None
+
+    try:
+        with open(metadata_file, "rb") as f:
+            metadata = pickle.load(f)
+            last_refresh_str = metadata.get("last_refresh")
+            if last_refresh_str:
+                return datetime.fromisoformat(last_refresh_str)
+    except Exception as e:
+        logger.warning("Failed to load refresh state", error=str(e))
+    return None
+
+
+def _write_last_refresh(metadata_file: Path, last_refresh: datetime, refresh_interval: timedelta) -> None:
+    """Save the refresh time in a metadata file, keeping what else it holds."""
+    try:
+        metadata = {}
+        if metadata_file.exists():
+            with open(metadata_file, "rb") as f:
+                metadata = pickle.load(f)
+
+        metadata["last_refresh"] = last_refresh.isoformat()
+        metadata["refresh_interval_hours"] = refresh_interval.total_seconds() / 3600
+
+        metadata_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(metadata_file, "wb") as f:
+            pickle.dump(metadata, f)
+    except Exception as e:
+        logger.warning("Failed to save refresh state", error=str(e))
 
 
 class SchemaManager:
@@ -82,6 +152,8 @@ class SchemaManager:
         self.exclude_system_tables = self.schema_filters.get("exclude_system_tables", True)
 
         self._last_refresh = None
+        # Set when the caller refreshed the repository's tables just before initialize()
+        self._refreshed_before_initialize = False
         self._schema_cache = {}
         self._table_relevance_cache = {}
 
@@ -151,6 +223,8 @@ class SchemaManager:
 
             logger.info("Schema manager initialized", tables=len(tables), elements=len(schema_elements))
 
+        except SchemaNotFoundException:
+            raise
         except Exception as e:
             logger.error("Failed to initialize schema manager", error=str(e))
             raise SchemaException(f"Schema initialization failed: {e!s}")
@@ -297,8 +371,7 @@ class SchemaManager:
     async def refresh_schema(self) -> None:
         """Manually refresh schema cache."""
         await self.repository.refresh_schema()
-        self._last_refresh = datetime.now()
-        self._save_refresh_state()
+        self._record_refresh()
 
         if self.cache:
             # Clear schema-related cache keys
@@ -447,6 +520,11 @@ class SchemaManager:
 
     async def _refresh_schema_if_needed(self) -> None:
         """Refresh schema if the refresh interval has passed."""
+        if self._refreshed_before_initialize:
+            # Once is enough, even with NLP2SQL_SCHEMA_REFRESH_HOURS=0
+            self._refreshed_before_initialize = False
+            return
+
         if self._last_refresh is None:
             self._last_refresh = self._load_refresh_state()
 
@@ -461,39 +539,30 @@ class SchemaManager:
 
     def _load_refresh_state(self) -> Optional[datetime]:
         """Load last refresh time from metadata file."""
-        metadata_file = self.embedding_manager.index_path / "schema_metadata.pkl"
-        if not metadata_file.exists():
-            return None
-
-        try:
-            with open(metadata_file, "rb") as f:
-                metadata = pickle.load(f)
-                last_refresh_str = metadata.get("last_refresh")
-                if last_refresh_str:
-                    return datetime.fromisoformat(last_refresh_str)
-        except Exception as e:
-            logger.warning("Failed to load refresh state", error=str(e))
-        return None
+        return _read_last_refresh(self.embedding_manager.index_path / _METADATA_FILE)
 
     def _save_refresh_state(self) -> None:
         """Save refresh state to metadata file."""
         if self._last_refresh is None:
             return
+        _write_last_refresh(
+            self.embedding_manager.index_path / _METADATA_FILE, self._last_refresh, self.refresh_interval
+        )
 
-        metadata_file = self.embedding_manager.index_path / "schema_metadata.pkl"
-        try:
-            metadata = {}
-            if metadata_file.exists():
-                with open(metadata_file, "rb") as f:
-                    metadata = pickle.load(f)
+    def _record_refresh(self) -> None:
+        """Record a refresh of the repository's tables done just now."""
+        self._last_refresh = datetime.now()
+        self._save_refresh_state()
 
-            metadata["last_refresh"] = self._last_refresh.isoformat()
-            metadata["refresh_interval_hours"] = self.refresh_interval.total_seconds() / 3600
+    def _record_refresh_before_initialize(self) -> None:
+        """Record a refresh of the repository's tables that the caller has just done.
 
-            with open(metadata_file, "wb") as f:
-                pickle.dump(metadata, f)
-        except Exception as e:
-            logger.warning("Failed to save refresh state", error=str(e))
+        create_and_initialize_service() refreshes them, when initialize() would, before it
+        reads them to check the schema: initialize() then skips its own refresh and reads
+        them from the repository's cache.
+        """
+        self._record_refresh()
+        self._refreshed_before_initialize = True
 
     def _table_info_to_dict(self, table_info: TableInfo) -> Dict[str, Any]:
         """Convert TableInfo to dictionary."""

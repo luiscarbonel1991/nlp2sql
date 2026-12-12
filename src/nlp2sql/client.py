@@ -226,6 +226,20 @@ async def connect(
 
     Raises:
         TypeError: If ``provider`` is neither a ``ProviderConfig`` nor an AI provider.
+        SchemaNotFoundException: If ``schema`` does not exist; the message names the
+            schemas that do. Raised before the AI provider is called and, with the
+            built-in adapters, before anything is embedded, indexed or cached (with a
+            registered repository class, few-shot ``examples`` are embedded first). It is
+            a SchemaException and a QueryGenerationException.
+        SchemaException: If ``schema`` leaves no table to ask about: it has none, or
+            ``schema_filters`` remove them all.
+        QueryGenerationException: If the database cannot be reached ("Service
+            initialization failed: ..."), with the repository's SchemaException as its
+            cause.
+
+        The configuration is read before the database is reached, as in 0.2.3: a
+        database URL that cannot be read, a missing key or an SDK that is not installed
+        raises what it raised then.
 
     Example::
 
@@ -240,7 +254,7 @@ async def connect(
         result = await nlp.ask("Total sales by store last month")
         print(result.sql)
     """
-    from . import create_and_initialize_service
+    from . import _check_schema, _resolve_ai_provider, create_and_initialize_service
     from .schema.example_store import ExampleStore
 
     if provider is not None and not isinstance(provider, (ProviderConfig, AIProviderPort)):
@@ -254,10 +268,27 @@ async def connect(
     # One embedding provider serves both schema search and few-shot examples
     embedding_provider = _resolve_embedding_provider(provider, embedding_provider, embedding_provider_type)
 
+    # A ready provider goes in as it is; a ProviderConfig, or None, is built by the factory
+    provider_args: dict[str, Any] = (
+        {"ai_provider": provider} if isinstance(provider, AIProviderPort) else {"provider_config": provider}
+    )
+
     # Auto-create ExampleStore from a plain list of dicts
     example_store: Optional[ExampleRepositoryPort] = None
     if isinstance(examples, list):
         if embedding_provider is not None:
+            # The examples are embedded and indexed on disk here, maybe by a paid provider.
+            # First, in create_and_initialize_service()'s order: a database URL that cannot
+            # be read, then a provider that cannot be built, fail before the database is
+            # reached, as in 0.2.3 (building them calls nothing); then, with the built-in
+            # adapters, a schema with no table to ask about
+            ai_provider = provider_args.get("ai_provider", "openai")
+            await _check_schema(
+                database_url,
+                schema,
+                database_type,
+                lambda: _resolve_ai_provider(ai_provider, None, None, provider_args.get("provider_config")),
+            )
             example_store = ExampleStore(
                 embedding_provider=embedding_provider,
                 database_url=database_url,
@@ -284,10 +315,6 @@ async def connect(
         semantic_validator = semantic_validator or semantic_hooks.semantic_validator
         semantic_context = semantic_context or semantic_hooks.semantic_context
 
-    # A ready provider goes in as it is; a ProviderConfig, or None, is built by the factory
-    provider_args: dict[str, Any] = (
-        {"ai_provider": provider} if isinstance(provider, AIProviderPort) else {"provider_config": provider}
-    )
     service = await create_and_initialize_service(
         database_url=database_url,
         database_type=database_type,

@@ -143,6 +143,12 @@ class RepositoryFactory:
         return database_type in cls._registry
 
     @classmethod
+    def _registered_class(cls, database_type: DatabaseType) -> type[SchemaRepositoryPort] | None:
+        """The class create() builds for ``database_type``, None if there is none."""
+        cls._register_default_repositories()
+        return cls._registry.get(database_type)
+
+    @classmethod
     def detect_database_type(cls, database_url: str) -> DatabaseType:
         """Detect the database type from the scheme of a connection URL.
 

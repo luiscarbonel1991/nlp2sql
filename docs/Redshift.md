@@ -136,6 +136,10 @@ Check:
 - schema permissions
 - readonly access for validation flows
 
+### "Schema ... has no tables that this user can see, or does not exist"
+
+`connect()` and `nlp2sql query` refuse a schema with no tables with `SchemaException`: there is nothing to ask about. Few-shot examples are embedded before the tables are read, as in 0.2.3. On Redshift the schema is not checked for existence, because a datashare schema need not be listed in `pg_namespace`, so a misspelled schema gets this message too, not the `SchemaNotFoundException` that PostgreSQL raises. Check the name, and that the user may read the schema's tables. `nlp2sql inspect` lists such a schema as empty, with a warning on stderr.
+
 ### Empty or Wrong Results
 
 If SQL executes but the answer is semantically wrong:

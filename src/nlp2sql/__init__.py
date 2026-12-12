@@ -1,7 +1,7 @@
 """nlp2sql - Natural Language to SQL converter with multiple AI providers."""
 
 import logging as _logging
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from .adapters.openai_adapter import OpenAIAdapter
 from .adapters.postgres_repository import PostgreSQLRepository
@@ -33,6 +33,7 @@ from .core.provider_config import ProviderConfig
 from .core.result import QueryResult
 from .core.runtime import ExecutionHooks, ExecutionMode, SemanticHooks
 from .exceptions import *
+from .exceptions import QueryGenerationException, SchemaException, SchemaNotFoundException
 from .factories import RepositoryFactory
 from .ports.ai_provider import AIProviderPort
 from .ports.cache import CachePort
@@ -48,8 +49,14 @@ from .ports.semantic_validator import SemanticValidatorPort
 from .ports.query_optimizer import QueryOptimizerPort
 from .ports.schema_strategy import SchemaStrategyPort
 from .schema.example_store import ExampleStore
+from .schema.manager import record_tables_refresh, tables_refresh_due
 from .services.query_service import QueryGenerationService
 from .utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .ports.schema_repository import TableInfo
 
 __version__ = "0.2.3"
 
@@ -125,6 +132,7 @@ __all__ = [
     # Exceptions
     "NLP2SQLException",
     "SchemaException",
+    "SchemaNotFoundException",
     "ProviderException",
     "ProviderAuthenticationError",
     "ProviderRequestError",
@@ -259,6 +267,45 @@ def _resolve_ai_provider(
     return create_ai_provider(provider_config), provider_config
 
 
+def _service_embedding_provider(
+    embedding_provider: EmbeddingProviderPort | None,
+    embedding_provider_type: str | None,
+    provider_config: ProviderConfig | None,
+) -> EmbeddingProviderPort | None:
+    """The embedding provider of a new service; creating it calls nothing.
+
+    The one given, else one of ``embedding_provider_type`` (raises if it cannot be created),
+    else the local one when it is installed, else None. ``provider_config`` is the AI
+    provider's config, None for a ready provider.
+    """
+    if embedding_provider is not None:
+        return embedding_provider
+    if embedding_provider_type is not None:
+        # Explicit provider requested - raise error if dependencies missing
+        # Reuse the chat key only when it is a key for OpenAI itself: one given for another
+        # endpoint (base_url), or held by a ready provider, is never sent to OpenAI
+        reuse_chat_key = (
+            embedding_provider_type == "openai" and provider_config is not None and provider_config.targets_openai
+        )
+        return create_embedding_provider(
+            provider=embedding_provider_type,
+            api_key=provider_config.api_key if reuse_chat_key else None,
+        )
+    # No explicit provider - try local silently, fallback to None if deps missing
+    try:
+        from .adapters.local_embedding_adapter import LocalEmbeddingAdapter
+
+        return LocalEmbeddingAdapter()
+    except ImportError:
+        # sentence-transformers not installed - continue without embeddings
+        get_logger(__name__).info(
+            "Local embedding provider not available (sentence-transformers not installed). "
+            "Table matching will use text-based methods only. For better accuracy, install with: "
+            "pip install nlp2sql[embeddings-local]"
+        )
+        return None
+
+
 async def create_repository(
     database_url: str,
     schema_name: str = "public",
@@ -348,44 +395,60 @@ def create_query_service(
     Raises:
         ValueError: If a ready provider is combined with api_key, model or provider_config.
     """
-    _logger = get_logger(__name__)
-
     # Create repository using factory
     repository = RepositoryFactory.create(database_url, schema_name, database_type)
+    return _build_query_service(
+        repository,
+        ai_provider,
+        api_key,
+        model,
+        schema_filters,
+        embedding_provider,
+        embedding_provider_type,
+        schema_name,
+        example_store,
+        execution_port,
+        error_classifier,
+        repair_policy,
+        semantic_resolver,
+        semantic_validator,
+        provider_config=provider_config,
+        llm_validation=llm_validation,
+    )
 
-    # A ready provider, a ProviderConfig, or a name with api_key and model
-    provider, provider_config = _resolve_ai_provider(ai_provider, api_key, model, provider_config)
 
-    # Create embedding provider
-    # If embedding_provider_type is explicitly set, create that provider (raises if deps missing)
-    # If embedding_provider_type is None, try to create local provider (graceful fallback if deps missing)
-    if embedding_provider is None:
-        if embedding_provider_type is not None:
-            # Explicit provider requested - raise error if dependencies missing
-            # Reuse the chat key only when it is a key for OpenAI itself: one given for another
-            # endpoint (base_url), or held by a ready provider, is never sent to OpenAI
-            reuse_chat_key = (
-                embedding_provider_type == "openai" and provider_config is not None and provider_config.targets_openai
-            )
-            embedding_provider = create_embedding_provider(
-                provider=embedding_provider_type,
-                api_key=provider_config.api_key if reuse_chat_key else None,
-            )
-        else:
-            # No explicit provider - try local silently, fallback to None if deps missing
-            try:
-                from .adapters.local_embedding_adapter import LocalEmbeddingAdapter
+def _build_query_service(  # noqa: PLR0913, PLR0917 — the arguments of create_query_service()
+    repository: SchemaRepositoryPort,
+    ai_provider: str | AIProviderPort,
+    api_key: str | None,
+    model: str | None,
+    schema_filters: dict[str, Any] | None,
+    embedding_provider: EmbeddingProviderPort | None,
+    embedding_provider_type: str | None,
+    schema_name: str,
+    example_store: ExampleRepositoryPort | None,
+    execution_port: QueryExecutionPort | None,
+    error_classifier: ErrorClassifierPort | None,
+    repair_policy: RepairPolicyPort | None,
+    semantic_resolver: SemanticResolverPort | None,
+    semantic_validator: SemanticValidatorPort | None,
+    *,
+    provider_config: ProviderConfig | None,
+    llm_validation: bool | None,
+    resolved: tuple[AIProviderPort, ProviderConfig | None, EmbeddingProviderPort | None] | None = None,
+) -> QueryGenerationService:
+    """The service of create_query_service(), on a repository the caller built.
 
-                embedding_provider = LocalEmbeddingAdapter()
-            except ImportError:
-                # sentence-transformers not installed - continue without embeddings
-                _logger = get_logger(__name__)
-                _logger.info(
-                    "Local embedding provider not available (sentence-transformers not installed). "
-                    "Table matching will use text-based methods only. For better accuracy, install with: "
-                    "pip install nlp2sql[embeddings-local]"
-                )
-                embedding_provider = None
+    create_and_initialize_service() passes one it has already initialized, with the AI
+    provider, its config and the embedding provider it resolved before it reached the
+    database (``resolved``).
+    """
+    if resolved is None:
+        # A ready provider, a ProviderConfig, or a name with api_key and model
+        provider, provider_config = _resolve_ai_provider(ai_provider, api_key, model, provider_config)
+        embedding_provider = _service_embedding_provider(embedding_provider, embedding_provider_type, provider_config)
+    else:
+        provider, provider_config, embedding_provider = resolved
 
     # Create query validator (default: regex-based column validation)
     from .adapters.regex_query_validator import RegexQueryValidator
@@ -463,6 +526,21 @@ async def create_and_initialize_service(
     Returns:
         Initialized QueryGenerationService ready for queries
 
+    Raises:
+        SchemaNotFoundException: If the schema does not exist; the message names the
+            schemas that do. Raised before the AI provider is called, and before anything
+            is indexed or cached. It is a SchemaException and a QueryGenerationException.
+        SchemaException: If the schema leaves no table to ask about: it has none, or
+            ``schema_filters`` remove them all.
+        QueryGenerationException: If the database cannot be reached ("Service
+            initialization failed: ..."), with the repository's SchemaException as its
+            cause.
+
+        The configuration is read before the database is reached, in 0.2.3's order: a
+        database URL that cannot be read, a missing key or SDK, an unknown provider, a
+        misused argument or an embedding provider that cannot be created raises what it
+        raised then, with no connection opened.
+
     Example:
         service = await create_and_initialize_service(
             "postgresql://user:pass@localhost/db",
@@ -473,12 +551,22 @@ async def create_and_initialize_service(
         result = await service.generate_sql("Show all users")
     """
     database_type = database_type or RepositoryFactory.detect_database_type(database_url)
-    service = create_query_service(
-        database_url,
+    # What create_query_service() built in 0.2.3 before the service reached the database,
+    # in its order: the repository (its URL read, not connected), the AI provider and the
+    # embedding provider. None of them calls anything, and a configuration error fails here,
+    # as it did then, with no connection opened.
+    repository = RepositoryFactory.create(database_url, schema_name, database_type)
+    provider, resolved_config = _resolve_ai_provider(ai_provider, api_key, model, provider_config)
+    embedding_provider = _service_embedding_provider(embedding_provider, embedding_provider_type, resolved_config)
+    # Then the repository is initialized and the tables of its schema are read: a schema
+    # that does not exist, or has no tables, fails here, before the service writes its
+    # schema index and before any provider is called
+    tables, refreshed = await _initialize_repository(repository, database_url, schema_name, database_type)
+    service = _build_query_service(
+        repository,
         ai_provider,
         api_key,
         model,
-        database_type,
         schema_filters,
         embedding_provider,
         embedding_provider_type,
@@ -491,9 +579,188 @@ async def create_and_initialize_service(
         semantic_validator,
         provider_config=provider_config,
         llm_validation=llm_validation,
+        resolved=(provider, resolved_config, embedding_provider),
     )
+    _require_tables(service, tables)
+    if refreshed:
+        # The tables were refreshed above, where initialize() would refresh them: it reads
+        # them from the repository's cache instead, as 0.2.3 read them once
+        service.schema_manager._record_refresh_before_initialize()
+    # Initialized once, as in 0.2.3: the service's initialize() does not run it again
+    service._repository_initialized = True
     await service.initialize(database_type)
     return service
+
+
+async def _initialize_repository(
+    repository: SchemaRepositoryPort, database_url: str, schema_name: str, database_type: DatabaseType
+) -> tuple[list["TableInfo"], bool]:
+    """Initialize the repository of a new service and read the tables of its schema (see _read_tables()).
+
+    The tables are refreshed first when the service's SchemaManager.initialize() would
+    refresh them; the second value says whether they were.
+    """
+    refresh = tables_refresh_due(getattr(repository, "database_url", database_url), schema_name)
+    tables = await _read_tables(repository, schema_name, database_type, refresh=refresh)
+    return tables, refresh
+
+
+async def _check_schema(
+    database_url: str,
+    schema_name: str,
+    database_type: DatabaseType | None,
+    check_configuration: "Callable[[], object]" = lambda: None,
+) -> None:
+    """Raise for a schema with nothing to ask about, before few-shot examples are embedded.
+
+    connect(examples=[...]) and the CLI's --examples embed the examples, maybe with a paid
+    provider, and index them on disk before the service is built. With the built-in
+    PostgreSQL and MySQL adapters the schema's tables are read first, on a short-lived
+    repository: they hold no pool, and the tables stay in their disk cache, where the
+    service's own repository finds them. Any other registered repository, a subclass of
+    those included, is not built here: it may need its initialize(), say to open a pool,
+    before it can connect, and that runs once. The service builds and initializes it, as
+    in 0.2.3, and create_and_initialize_service() reads its tables before the AI provider
+    is called.
+    Redshift's repository, which does not check that the schema exists, is not built here
+    either: its examples are embedded first, as in 0.2.3.
+
+    ``check_configuration`` builds the caller's AI provider. It runs before the database is
+    reached and after the repository is built, in create_and_initialize_service()'s order:
+    a database URL that cannot be read, or a database type with no repository, fails first,
+    as in 0.2.3.
+    """
+    from .adapters.mysql_repository import MySQLRepository
+
+    database_type = database_type or RepositoryFactory.detect_database_type(database_url)
+    repository_class = RepositoryFactory._registered_class(database_type)
+    if repository_class not in (PostgreSQLRepository, MySQLRepository):
+        if repository_class is None:
+            # No repository for this database type: raises the NotImplementedError of 0.2.3
+            RepositoryFactory.create(database_url, schema_name, database_type)
+        check_configuration()
+        return
+    repository = RepositoryFactory.create(database_url, schema_name, database_type)
+    check_configuration()
+    refresh = tables_refresh_due(database_url, schema_name)
+    await _read_tables(repository, schema_name, database_type, refresh=refresh)
+    if refresh:
+        # Recorded where the service's SchemaManager looks for it: it reads the tables from
+        # the disk cache instead of refreshing them again
+        record_tables_refresh(database_url, schema_name)
+
+
+async def _read_tables(
+    repository: SchemaRepositoryPort, schema_name: str, database_type: DatabaseType, *, refresh: bool
+) -> list["TableInfo"]:
+    """Run the repository's initialize(), when it has one, and return its schema's tables.
+
+    The tables are read with get_tables(), the port method SchemaManager reads them with,
+    after refresh_schema() when ``refresh`` is true, as SchemaManager.initialize() refreshes
+    them: nothing else is asked of a registered repository. The built-in adapters keep the
+    table list in their disk cache, where SchemaManager reads it again without connecting.
+
+    PostgreSQLRepository.get_tables() raises SchemaNotFoundException for a schema that does
+    not exist, and MySQLRepository.initialize() for a database that does not exist: it is
+    raised as it is. A schema with no tables raises SchemaException. Any other failure is
+    raised as 0.2.3 raised it from QueryGenerationService.initialize(): a
+    QueryGenerationException ("Service initialization failed: ...") whose cause is the
+    SchemaException of initialize(), such as "Database initialization failed: ...", or of
+    reading the tables ("Schema initialization failed: ...").
+    """
+    try:
+        if hasattr(repository, "initialize"):
+            await repository.initialize()
+    except SchemaNotFoundException:
+        raise
+    except Exception as error:
+        raise _initialization_failed(error) from error
+
+    try:
+        if refresh:
+            await repository.refresh_schema()
+        tables = await repository.get_tables()
+    except SchemaNotFoundException:
+        raise
+    except Exception as error:
+        # SchemaManager.initialize() read the tables in 0.2.3, and wrapped its errors so
+        schema_error = SchemaException(f"Schema initialization failed: {error!s}")
+        schema_error.__cause__ = error
+        raise _initialization_failed(schema_error) from schema_error
+
+    if not tables:
+        # MySQL's "public" stands for the database of the URL
+        schema = getattr(repository, "schema_name", schema_name)
+        if database_type is DatabaseType.REDSHIFT:
+            # Redshift does not check that the schema exists: a datashare schema need not be in pg_namespace
+            message = f"Schema '{schema}' has no tables that this user can see, or does not exist"
+        else:
+            message = f"Schema '{schema}' has no tables"
+        raise SchemaException(f"{message}: there is nothing to ask about", {"schema": schema, "tables": 0})
+    return tables
+
+
+def _initialization_failed(error: Exception) -> QueryGenerationException:
+    get_logger(__name__).error("Failed to initialize query service", error=str(error))
+    return QueryGenerationException(f"Service initialization failed: {error!s}")
+
+
+def _require_tables(service: QueryGenerationService, tables: list["TableInfo"]) -> None:
+    """Raise SchemaException when the schema filters leave none of ``tables`` to ask about.
+
+    ``tables`` are the schema's tables, read before the service was built (a schema with
+    none was refused then). The service's SchemaManager filters them as it will filter the
+    ones it reads: checked before it indexes anything, with no other read.
+    """
+    from .schema.filters import SYSTEM_TABLE_PREFIXES, filter_tables
+
+    manager = service.schema_manager
+    try:
+        kept = manager._apply_schema_filters(tables)
+    except Exception as error:
+        # SchemaManager.initialize() applied the filters in 0.2.3, and wrapped its errors so
+        schema_error = SchemaException(f"Schema initialization failed: {error!s}")
+        schema_error.__cause__ = error
+        raise _initialization_failed(schema_error) from schema_error
+    if kept:
+        return
+
+    # MySQL's "public" stands for the database of the URL
+    schema = getattr(service.schema_repository, "schema_name", service.schema_name)
+    found = len(tables)
+    message = f"No table of schema '{schema}' is left after the schema filters ({found} before filtering)"
+    hint = ""
+    # SchemaManager excludes tables named like system tables unless exclude_system_tables is
+    # false: said when that exclusion is what leaves none, so that keeping them would keep a table
+    if manager.exclude_system_tables and filter_tables(
+        tables,
+        include_schemas=manager.included_schemas,
+        exclude_schemas=manager.excluded_schemas,
+        include_tables=manager.included_tables,
+        exclude_tables=manager.excluded_tables,
+    ):
+        prefixes = f"{', '.join(SYSTEM_TABLE_PREFIXES[:-1])} or {SYSTEM_TABLE_PREFIXES[-1]}"
+        if not manager.schema_filters:
+            # No filter of the user's: the default one excluded them all
+            message = f"No table of schema '{schema}' is left after system tables are excluded ({found} before)"
+            excluded = "by default"
+            keep = (
+                'schema_filters={"exclude_system_tables": False} keeps them '
+                "(CLI: --schema-filters '{\"exclude_system_tables\": false}')"
+            )
+        elif "exclude_system_tables" in manager.schema_filters:
+            # Set by the user, to a value that keeps the exclusion on
+            excluded = "by exclude_system_tables"
+            keep = 'setting "exclude_system_tables" to False in schema_filters keeps them (false in --schema-filters)'
+        else:
+            # The user's filters stay: the key is added to them, not put in their place
+            excluded = "by default"
+            keep = (
+                'adding "exclude_system_tables": False to schema_filters keeps them '
+                '(CLI: add "exclude_system_tables": false to the JSON of --schema-filters)'
+            )
+        hint = f". Tables whose names start with {prefixes} are excluded {excluded}; {keep}"
+    raise SchemaException(f"{message}: there is nothing to ask about{hint}", {"schema": schema, "tables": found})
 
 
 async def generate_sql_from_db(

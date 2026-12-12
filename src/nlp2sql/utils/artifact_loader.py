@@ -18,6 +18,7 @@ from ..core.entities import (
     SemanticContext,
     SemanticEntityMapping,
 )
+from ..core.provider_config import ProviderConfig
 from ..ports.example_repository import ExampleRepositoryPort
 from ..schema.example_store import ExampleStore
 
@@ -70,18 +71,28 @@ def load_examples_payload(
     return normalized_examples
 
 
-async def create_example_store_from_payload(
+async def create_example_store_from_payload(  # noqa: PLR0913 — keyword-only, one per option of the CLI
     *,
     examples: list[dict[str, Any]] | None,
     database_url: str,
     schema_name: str,
     embedding_provider_type: str | None,
     api_key: str | None = None,
+    provider_config: ProviderConfig | None = None,
 ) -> ExampleRepositoryPort | None:
-    """Instantiate an ExampleStore from parsed examples."""
+    """Instantiate an ExampleStore from parsed examples.
+
+    The examples are embedded and indexed on disk, maybe by a paid provider, so the
+    database is checked first, after the configuration, in 0.2.3's order: the embedding
+    provider is created, the database URL is read, then the AI provider of
+    ``provider_config`` is built (none of them calls anything), so that one that cannot be
+    created fails before the database is reached. Then, with the built-in adapters, the
+    schema's tables are read: a schema that does not exist raises SchemaNotFoundException,
+    and one with no tables SchemaException.
+    """
     if not examples:
         return None
-    from .. import create_embedding_provider
+    from .. import _check_schema, create_ai_provider, create_embedding_provider
 
     if embedding_provider_type is None:
         try:
@@ -98,6 +109,13 @@ async def create_example_store_from_payload(
             provider=embedding_provider_type,
             api_key=api_key if embedding_provider_type == "openai" else None,
         )
+    await _check_schema(
+        database_url,
+        schema_name,
+        None,
+        lambda: create_ai_provider(provider_config) if provider_config is not None else None,
+    )
+
     example_store = ExampleStore(
         embedding_provider=embedding_provider,
         database_url=database_url,

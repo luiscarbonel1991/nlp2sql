@@ -14,6 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from nlp2sql.cli import cli
+from nlp2sql.exceptions import SchemaNotFoundException
 from nlp2sql.ports.schema_repository import TableInfo
 from nlp2sql.schema.filters import filter_tables
 
@@ -43,9 +44,10 @@ TABLES = [
 ]
 
 
-def _inspect(*args: str, url: str = URL):
+def _inspect(*args: str, url: str = URL, tables: list[TableInfo] = TABLES):
     repository = MagicMock()
-    repository.get_tables = AsyncMock(return_value=TABLES)
+    repository.schema_name = "public"
+    repository.get_tables = AsyncMock(return_value=tables)
     with patch("nlp2sql.factories.RepositoryFactory.create_and_initialize", new=AsyncMock(return_value=repository)):
         return CliRunner().invoke(cli, ["inspect", "--database-url", url, *args])
 
@@ -116,6 +118,49 @@ def test_min_rows_on_redshift_warns_that_rows_are_unknown():
 
     assert result.exit_code == 0, result.output
     assert "Redshift tables report 0 rows" in result.stderr
+
+
+FORMATS = ["summary", "table", "json", "csv"]
+
+
+@pytest.mark.parametrize("output_format", FORMATS)
+def test_a_schema_with_no_tables_is_listed_with_a_warning(output_format: str) -> None:
+    # An empty list is a valid answer for inspect; query refuses such a schema (#131)
+    result = _inspect("--format", output_format, tables=[])
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == "[WARNING] Schema 'public' has no tables\n"
+    assert "Schema 'public'" not in result.stdout
+
+
+def test_on_redshift_a_schema_with_no_tables_may_not_exist() -> None:
+    result = _inspect(url="redshift://analyst:s3cret@c.x.redshift.amazonaws.com:5439/dev", tables=[])
+
+    assert result.exit_code == 0, result.output
+    assert "[WARNING] Schema 'public' has no tables, or does not exist" in result.stderr
+
+
+def test_a_schema_with_tables_has_no_warning() -> None:
+    result = _inspect()
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("output_format", FORMATS)
+def test_a_schema_that_does_not_exist_fails_in_every_format(output_format: str) -> None:
+    # The repository connects; reading the tables of a schema that does not exist raises
+    error = SchemaNotFoundException("Schema 'nope' does not exist in database 'warehouse'. Available schemas: public")
+    repository = MagicMock()
+    repository.get_tables = AsyncMock(side_effect=error)
+    with patch("nlp2sql.factories.RepositoryFactory.create_and_initialize", new=AsyncMock(return_value=repository)):
+        result = CliRunner().invoke(
+            cli, ["inspect", "--database-url", URL, "--schema", "nope", "--format", output_format]
+        )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert f"[ERROR] Application Error: {error}" in result.stderr
 
 
 def test_config_masks_the_database_password():

@@ -14,7 +14,13 @@ import pytest
 from nlp2sql.adapters import mysql_repository
 from nlp2sql.adapters.mysql_repository import MySQLRepository, parse_mysql_url
 from nlp2sql.core.entities import DatabaseType
-from nlp2sql.exceptions import ConfigurationException, SchemaException, SecurityException
+from nlp2sql.exceptions import (
+    ConfigurationException,
+    QueryGenerationException,
+    SchemaException,
+    SchemaNotFoundException,
+    SecurityException,
+)
 from nlp2sql.factories import RepositoryFactory
 
 URL = "mysql://reader:s3cret@db.example.com/shop"
@@ -34,7 +40,10 @@ class FakeCursor:
 
     def execute(self, query: str, args: object = None) -> None:
         self.driver.statements.append(query)
-        self._rows = [{"version": self.driver.version}] if "VERSION()" in query else [{"n": 1}]
+        if "SCHEMATA" in query:
+            self._rows = [{"name": name} for name in self.driver.schemata]
+        else:
+            self._rows = [{"version": self.driver.version}] if "VERSION()" in query else [{"n": 1}]
 
     def fetchall(self) -> list[dict[str, Any]]:
         return self._rows
@@ -47,6 +56,8 @@ class FakeDriver:
         self.version = version
         self.connections: list[dict[str, Any]] = []
         self.statements: list[str] = []
+        # The databases of information_schema.SCHEMATA
+        self.schemata: list[str] = []
         self.cursors = SimpleNamespace(DictCursor="DictCursor")
 
     def connect(self, **kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 - mirrors pymysql.connect
@@ -192,6 +203,119 @@ async def test_sign_in_that_needs_cryptography_says_which_extra_installs_it(driv
 
     with pytest.raises(SchemaException, match=r"pip install 'nlp2sql\[mysql\]'"):
         await MySQLRepository(URL).initialize()
+
+
+class ServerError(Exception):
+    """Raised like a PyMySQL error: the server's error number, then its message."""
+
+
+def _refuse_every_database(driver: FakeDriver, code: int) -> None:
+    """Connections that name a database fail with ``code``; the others work."""
+    connect = driver.connect
+
+    def refuse(**kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 - mirrors pymysql.connect
+        if "database" in kwargs:
+            raise ServerError(code, f"database '{kwargs['database']}' refused")
+        return connect(**kwargs)
+
+    driver.connect = refuse
+
+
+@pytest.mark.asyncio
+async def test_a_database_that_does_not_exist_is_named_with_the_ones_that_do(driver: FakeDriver) -> None:
+    # 1049, Unknown database: what a user with privileges on every database gets (#131)
+    driver.schemata = ["analytics", "information_schema", "mysql", "performance_schema", "shop", "sys"]
+    _refuse_every_database(driver, 1049)
+
+    with pytest.raises(SchemaNotFoundException) as raised:
+        await MySQLRepository(URL, schema_name="nope").initialize()
+
+    assert str(raised.value) == (
+        "Schema 'nope' does not exist on this server (in MySQL and MariaDB a schema is a database). "
+        "Available schemas: analytics, shop"
+    )
+    assert raised.value.details == {"schema": "nope", "available_schemas": ["analytics", "shop"]}
+    # Listed on a connection that names no database, read-only like the others
+    assert "database" not in driver.connections[-1]
+    assert driver.connections[-1]["init_command"] == "SET SESSION TRANSACTION READ ONLY"
+
+
+@pytest.mark.asyncio
+async def test_a_database_the_user_cannot_open_may_not_exist_either(driver: FakeDriver) -> None:
+    # 1044: the server does not tell a user without privileges whether the database exists
+    driver.schemata = ["shop"]
+    _refuse_every_database(driver, 1044)
+
+    with pytest.raises(SchemaNotFoundException) as raised:
+        await MySQLRepository(URL, schema_name="nope").initialize()
+
+    assert str(raised.value) == (
+        "Schema 'nope' does not exist, or user 'reader' has no access to it "
+        "(in MySQL and MariaDB a schema is a database). Available schemas: shop"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [1049, 1044])
+async def test_a_missing_database_is_caught_as_before(driver: FakeDriver, code: int) -> None:
+    # 0.2.3 raised SchemaException here, and connect() a QueryGenerationException
+    _refuse_every_database(driver, code)
+
+    with pytest.raises(SchemaNotFoundException) as raised:
+        await MySQLRepository(URL, schema_name="nope").initialize()
+
+    assert isinstance(raised.value, SchemaException)
+    assert isinstance(raised.value, QueryGenerationException)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_database_is_reported_when_the_list_cannot_be_read(driver: FakeDriver) -> None:
+    def refuse(**kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 - mirrors pymysql.connect
+        if "database" in kwargs:
+            raise ServerError(1049, f"Unknown database '{kwargs['database']}'")
+        raise ServerError(2013, "Lost connection to server")
+
+    driver.connect = refuse
+
+    with pytest.raises(SchemaNotFoundException) as raised:
+        await MySQLRepository(URL, schema_name="nope").initialize()
+
+    assert str(raised.value) == (
+        "Schema 'nope' does not exist on this server (in MySQL and MariaDB a schema is a database): "
+        "(1049, \"Unknown database 'nope'\")"
+    )
+    assert raised.value.details == {"schema": "nope"}
+
+
+@pytest.mark.asyncio
+async def test_initialize_connects_once(driver: FakeDriver) -> None:
+    repository = MySQLRepository(URL)
+
+    await repository.initialize()
+    await repository.initialize()
+
+    assert repository._initialized
+    assert driver.statements == ["SELECT VERSION() AS version"]
+
+
+@pytest.mark.asyncio
+async def test_get_tables_raises_for_a_missing_database(driver: FakeDriver) -> None:
+    # What connect() reads before any provider call: get_tables() initializes first
+    driver.schemata = ["shop"]
+    _refuse_every_database(driver, 1049)
+
+    with pytest.raises(SchemaNotFoundException, match=r"Available schemas: shop$"):
+        await MySQLRepository(URL, schema_name="nope").get_tables()
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_password_is_reported_as_before(driver: FakeDriver) -> None:
+    _refuse_every_database(driver, 1045)
+
+    with pytest.raises(SchemaException, match=r"^Database initialization failed: \(1045, "):
+        await MySQLRepository(URL, schema_name="nope").initialize()
+
+    assert not [statement for statement in driver.statements if "SCHEMATA" in statement]
 
 
 @pytest.mark.parametrize("scheme", ["mysql", "mysql+pymysql", "mariadb"])
