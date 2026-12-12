@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, TextIO
+from urllib.parse import quote
 
 import click
 
@@ -875,9 +876,20 @@ def setup(ctx):
 # The databases nlp2sql has adapters for, by URL scheme, with the port each one listens on
 SETUP_DEFAULT_PORTS = {"postgresql": "5432", "redshift": "5439", "mysql": "3306", "mariadb": "3306"}
 
+# Stands for the password in the URL that setup prints. Setup does not ask for the password:
+# it would only print it, and the terminal keeps what is printed.
+PASSWORD_PLACEHOLDER = "<password>"  # noqa: S105 (not a password)
+
+# What a password cannot hold as typed in the export line. urllib, which reads PostgreSQL and
+# MySQL URLs, ends the host at / ? or # and refuses a [ or ] that does not hold an IPv6 address;
+# every adapter decodes %XX; psql and SQLAlchemy end the password at the first @; a ' ends the
+# single quotes of the export line, which keep $ ` " \ and ! as typed. A : can stay: the user
+# name ends at the first one, and setup encodes the user name.
+PASSWORD_CHARACTERS_TO_ENCODE = "@/?#%[]'"  # noqa: S105 (not a password)
+
 
 def _setup_database():
-    """Interactive database setup."""
+    """Interactive database setup: prints a DATABASE_URL with a placeholder for the password."""
     click.echo("\n[STATS] Database Configuration")
     click.echo("-" * 30)
 
@@ -887,14 +899,16 @@ def _setup_database():
     host = click.prompt("Host", default="localhost")
     port = click.prompt("Port", default=default_port)
     username = click.prompt("Username")
-    password = click.prompt("Password", hide_input=True)
     database = click.prompt("Database name")
 
-    db_url = f"{db_type}://{username}:{password}@{host}:{port}/{database}"
+    db_url = f"{db_type}://{quote(username, safe='')}:{PASSWORD_PLACEHOLDER}@{host}:{port}/{database}"
+    encodings = ", ".join(f"{character} as {quote(character, safe='')}" for character in PASSWORD_CHARACTERS_TO_ENCODE)
 
     click.echo(f"\nNote: Connection string: {db_url}")
-    click.echo("Hint: Save this to your environment:")
-    click.echo(f'   export DATABASE_URL="{db_url}"')
+    click.echo(f"Hint: Save this to your environment, with your password in place of {PASSWORD_PLACEHOLDER}:")
+    click.echo(f"   export DATABASE_URL='{db_url}'")
+    click.echo("Hint: Percent-encode these characters in the password:")
+    click.echo(f"   {encodings}")
 
 
 @cli.command()

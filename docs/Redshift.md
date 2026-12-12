@@ -83,6 +83,8 @@ Compatible PostgreSQL-style URL:
 postgresql://username:password@cluster-id.region.redshift.amazonaws.com:5439/database
 ```
 
+The user name and the password are percent-decoded, as in PostgreSQL and MySQL URLs. A `%` in either is written `%25`, and a federated user such as `IAM:alice` is written `IAM%3Aalice`. The [Configuration](CONFIGURATION.md#database-connection) guide lists the characters to encode.
+
 ## Redshift Guidance
 
 ### 1. Keep Scope Small

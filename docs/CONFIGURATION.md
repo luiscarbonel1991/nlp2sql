@@ -46,6 +46,16 @@ export DATABASE_URL="mariadb://user:pass@localhost:3306/shop"
 
 `nlp2sql validate` and `nlp2sql config` read it. `connect()` and the other commands take the URL as an argument.
 
+Percent-encode these characters in the user name and the password: `@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `%` as `%25`, `[` as `%5B` and `]` as `%5D`, and in the user name `:` as `%3A`. The password `p@ss/word` is written `p%40ss%2Fword`. Every adapter decodes them.
+
+`nlp2sql setup` offers to configure a database connection only when at least one of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` is set. Without one, it lists them and stops. If you accept, it asks for the database type, host, port, user name and database name, and prints the `export DATABASE_URL=...` line with `<password>` in place of the password, which it does not ask for:
+
+```bash
+export DATABASE_URL='postgresql://analyst:<password>@localhost:5432/shop'
+```
+
+Put your password in place of `<password>`, encoded as above, with a `'` written `%27`. The single quotes keep `$`, `!`, `` ` ``, `"` and `\` as typed, where double quotes would let the shell change them. Setup encodes the user name itself.
+
 ### Retrieval and Cache Settings
 
 | Variable | Default | Description |

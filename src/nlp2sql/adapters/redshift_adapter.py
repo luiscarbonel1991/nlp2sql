@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 import psycopg2
 from psycopg2 import sql as psycopg2_sql
@@ -51,7 +52,11 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         self._db_filter_aliased: str = ""
 
     def _parse_connection_string(self, conn_str: str) -> Dict[str, Any]:
-        """Parse connection string into psycopg2 parameters."""
+        """Parse connection string into psycopg2 parameters.
+
+        The user name and the password are percent-decoded, as in PostgreSQL and MySQL
+        URLs: ``p%40ss`` is the password ``p@ss``, and a ``%`` is written ``%25``.
+        """
         # redshift://, postgresql:// or postgres://, in any case
         if "://" in conn_str:
             conn_str = conn_str.split("://", 1)[1]
@@ -72,8 +77,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             "host": host,
             "port": port,
             "database": database,
-            "user": user,
-            "password": password,
+            "user": unquote(user),
+            "password": unquote(password),
             "sslmode": "prefer",
         }
 
