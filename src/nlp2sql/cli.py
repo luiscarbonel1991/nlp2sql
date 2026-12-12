@@ -15,7 +15,7 @@ from typing import Any, Optional, TextIO
 import click
 
 from . import create_ai_provider, create_and_initialize_service
-from .config.settings import settings
+from .config.settings import Settings, settings
 from .core.entities import DatabaseType
 from .core.runtime import ExecutionMode
 from .core.provider_config import ProviderConfig
@@ -30,6 +30,7 @@ from .exceptions import (
 from .ports.ai_provider import QueryContext
 from .ports.schema_repository import TableInfo
 from .schema.filters import filter_tables
+from .services.query_service import GenerationParameters
 from .utils.artifact_loader import (
     create_example_store_from_payload,
     load_examples_payload,
@@ -100,6 +101,9 @@ def configured_providers() -> list[str]:
 ENDPOINT_NAME = "OpenAI-compatible endpoint"
 ENDPOINT_KEY = "openai-compatible"
 BASE_URL_HELP = "Use another server that speaks the OpenAI API, such as Ollama or vLLM (with --provider openai)"
+
+# The provider defaults, from the map the adapters read, so the help cannot name stale models
+DEFAULT_MODELS_HELP = ", ".join(f"{model} for {provider}" for provider, model in ProviderConfig.DEFAULT_MODELS.items())
 
 
 def resolve_api_key(provider: str, api_key: str | None, base_url: str | None) -> str | None:
@@ -413,6 +417,29 @@ def echo_runtime_metadata(
         click.echo(json.dumps(metadata["selected_examples"], indent=2))
 
 
+def describe_parameter_source(source: str, option: str, env_var: str, settings_field: str) -> str:
+    """Where ``query`` took max_tokens or temperature from: its option, the variable or the default.
+
+    ``source`` is the one GenerationParameters reports. ``query`` gives its options to
+    ProviderConfig, so a value of the provider is the option's.
+    """
+    if source != "settings":
+        return option
+    return env_var if settings_field in settings.model_fields_set else "default"
+
+
+def echo_generation_parameters(parameters: GenerationParameters) -> None:
+    """The --verbose lines for the temperature and the response budget of the question."""
+    temperature_source = describe_parameter_source(
+        parameters.temperature_source, "--temperature", "NLP2SQL_TEMPERATURE", "default_temperature"
+    )
+    max_tokens_source = describe_parameter_source(
+        parameters.max_tokens_source, "--max-tokens", "NLP2SQL_MAX_TOKENS", "default_max_tokens"
+    )
+    click.echo(f"🌡️  Temperature: {parameters.temperature} ({temperature_source})")
+    click.echo(f"📏 Max tokens: {parameters.max_tokens} ({max_tokens_source})")
+
+
 @click.group()
 @click.version_option()
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
@@ -601,15 +628,23 @@ def inspect(
     help="AI provider to use (default: openai)",
 )
 @click.option("--api-key", help="API key (or use environment variables)")
-@click.option(
-    "--model",
-    default=None,
-    help="AI model name (default depends on provider; e.g., gpt-5.6-terra, claude-sonnet-5, gemini-3.6-flash)",
-)
+@click.option("--model", default=None, help=f"AI model name (default: {DEFAULT_MODELS_HELP})")
 @click.option("--base-url", help=f"{BASE_URL_HELP}. Only --api-key is sent there, never OPENAI_API_KEY")
 @click.option("--explain", is_flag=True, help="Include detailed explanation")
-@click.option("--temperature", type=float, default=0.1, help="Model temperature (0.0-1.0)")
-@click.option("--max-tokens", type=int, default=1000, help="Maximum tokens for response")
+@click.option(
+    "--temperature",
+    type=float,
+    default=None,
+    help="Model temperature (0.0-1.0), for the models that take one "
+    f"(default: NLP2SQL_TEMPERATURE, else {Settings.model_fields['default_temperature'].default})",
+)
+@click.option(
+    "--max-tokens",
+    type=int,
+    default=None,
+    help="Maximum tokens for response "
+    f"(default: NLP2SQL_MAX_TOKENS, else {Settings.model_fields['default_max_tokens'].default})",
+)
 @click.option("--schema-filters", help="JSON string with schema filters")
 @click.option("--semantic-context-file", type=click.Path(exists=True), help="Path to semantic context JSON/YAML")
 @click.option("--semantic-context-json", help="Inline semantic context JSON")
@@ -642,8 +677,8 @@ def query(
     model: Optional[str],
     base_url: str | None,
     explain: bool,
-    temperature: float,
-    max_tokens: int,
+    temperature: float | None,
+    max_tokens: int | None,
     schema_filters: Optional[str],
     semantic_context_file: Optional[str],
     semantic_context_json: Optional[str],
@@ -668,8 +703,6 @@ def query(
                 if base_url:
                     click.echo(f"[CONFIG] Endpoint: {base_url}")
                 click.echo(f"[CONFIG] Embedding provider: {embedding_provider}")
-                click.echo(f"🌡️  Temperature: {temperature}")
-                click.echo(f"📏 Max tokens: {max_tokens}")
 
             filters = parse_schema_filters(schema_filters)
 
@@ -703,7 +736,8 @@ def query(
                 inline_json=examples_json,
                 database_type=database_type,
             )
-            # Build unified provider config
+            # Build unified provider config. Without --temperature and --max-tokens the two are
+            # None, and the service takes NLP2SQL_TEMPERATURE and NLP2SQL_MAX_TOKENS, as ask() does
             provider_config = ProviderConfig(
                 provider=provider,
                 api_key=final_api_key,
@@ -732,13 +766,14 @@ def query(
                 # Without the flag, NLP2SQL_LLM_VALIDATION decides
                 llm_validation=True if llm_validation else None,
             )
+            if verbose:
+                # The values the question is asked with, resolved where generate_sql resolves them
+                echo_generation_parameters(service._generation_parameters())
 
             # Generate SQL
             result = await service.generate_sql(
                 question=question,
                 database_type=database_type,
-                temperature=temperature,
-                max_tokens=max_tokens,
                 include_explanation=explain,
                 execution_mode=resolve_execution_mode(run_validation, repair),
                 semantic_context=semantic_context,

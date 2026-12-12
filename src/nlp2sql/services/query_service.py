@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -39,7 +39,6 @@ from ..ports.schema_repository import SchemaRepositoryPort
 from ..ports.semantic_resolver import SemanticResolverPort
 from ..ports.semantic_validator import SemanticValidatorPort
 from ..schema.manager import SchemaManager
-from ..utils.helpers import first_not_none
 from ..utils.logger import get_logger
 from .example_selection_service import ExampleSelectionService
 from .prompt_assembly_service import PromptAssemblyService
@@ -80,6 +79,26 @@ class _TokenUsage:
             "validation": self.validation,
             "llm_calls": self.llm_calls,
         }
+
+
+@dataclass(frozen=True)
+class GenerationParameters:
+    """The ``max_tokens`` and ``temperature`` a question is asked with, and where each came from.
+
+    A source is "question" (given to ``generate_sql``), "provider" (``ProviderConfig``, or
+    the adapter's constructor) or "settings" (``NLP2SQL_MAX_TOKENS``, ``NLP2SQL_TEMPERATURE``,
+    or their defaults).
+    """
+
+    max_tokens: int
+    temperature: float
+    max_tokens_source: str
+    temperature_source: str
+
+
+def _first_given(candidates: list[tuple[str, Any]], given: Callable[[Any], bool]) -> tuple[str, Any]:
+    """The first ``(source, value)`` whose value counts as given; the last one when none does."""
+    return next((candidate for candidate in candidates if given(candidate[1])), candidates[-1])
 
 
 class QueryGenerationService:
@@ -158,16 +177,37 @@ class QueryGenerationService:
             logger.error("Failed to initialize query service", error=str(e))
             raise QueryGenerationException(f"Service initialization failed: {e!s}") from e
 
-    def _generation_parameters(self, max_tokens: int | None, temperature: float | None) -> tuple[int, float]:
-        """``max_tokens`` and ``temperature`` of one question.
+    def _generation_parameters(
+        self, max_tokens: int | None = None, temperature: float | None = None
+    ) -> GenerationParameters:
+        """``max_tokens`` and ``temperature`` of one question, and where each came from.
 
         The value given for the question, then the one the provider was configured with
         (``ProviderConfig``, or the adapter's constructor), then Settings
-        (``NLP2SQL_MAX_TOKENS``, ``NLP2SQL_TEMPERATURE``).
+        (``NLP2SQL_MAX_TOKENS``, ``NLP2SQL_TEMPERATURE``). A ``max_tokens`` of 0 counts as
+        not given. ``nlp2sql --verbose query`` prints what this returns.
         """
-        return (
-            max_tokens or self.ai_provider.default_max_tokens or settings.default_max_tokens,
-            first_not_none(temperature, self.ai_provider.default_temperature, settings.default_temperature),
+        max_tokens_source, resolved_max_tokens = _first_given(
+            [
+                ("question", max_tokens),
+                ("provider", self.ai_provider.default_max_tokens),
+                ("settings", settings.default_max_tokens),
+            ],
+            given=bool,
+        )
+        temperature_source, resolved_temperature = _first_given(
+            [
+                ("question", temperature),
+                ("provider", self.ai_provider.default_temperature),
+                ("settings", settings.default_temperature),
+            ],
+            given=lambda value: value is not None,
+        )
+        return GenerationParameters(
+            max_tokens=resolved_max_tokens,
+            temperature=resolved_temperature,
+            max_tokens_source=max_tokens_source,
+            temperature_source=temperature_source,
         )
 
     async def generate_sql(
@@ -184,7 +224,8 @@ class QueryGenerationService:
         """Generate SQL query from natural language question."""
         try:
             start_time = datetime.now()
-            resolved_max_tokens, resolved_temperature = self._generation_parameters(max_tokens, temperature)
+            parameters = self._generation_parameters(max_tokens, temperature)
+            resolved_max_tokens, resolved_temperature = parameters.max_tokens, parameters.temperature
 
             retrieval_plan = self.query_analysis_service.analyze(question)
             semantic_context, retrieval_plan = await self.semantic_resolution_service.resolve(

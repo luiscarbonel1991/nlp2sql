@@ -87,7 +87,9 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 | `NLP2SQL_MAX_PROMPT_EXAMPLES` | `3` | How many of the selected examples are written into the prompt |
 | `NLP2SQL_RETRY_ATTEMPTS` | `3` | Attempts of the repair loop (`repair=True`) |
 
-`NLP2SQL_TEMPERATURE` and `NLP2SQL_MAX_TOKENS` are the last of three places these two values come from. A value given for one question comes first, as in `service.generate_sql(..., max_tokens=1000)`; then the `temperature` and `max_tokens` of [`ProviderConfig`](API.md#providerconfig); then these variables. `nlp2sql query` gives both with every question (`--temperature`, default 0.1, and `--max-tokens`, default 1000), so the variables do not change that command.
+`NLP2SQL_TEMPERATURE` and `NLP2SQL_MAX_TOKENS` are the last of three places these two values come from. A value given for one question comes first, as in `service.generate_sql(..., max_tokens=1000)`; then the `temperature` and `max_tokens` of [`ProviderConfig`](API.md#providerconfig); then these variables. `nlp2sql query` follows the same order: `--temperature` and `--max-tokens` go into its `ProviderConfig`, and without them the variables decide. `nlp2sql --verbose query` prints the two values resolved for the question and where each came from. The temperature is printed for every model, but a model that takes none is not sent it.
+
+Only some models are sent a temperature: OpenAI's older models (`gpt-4`, `gpt-4o`, `gpt-4.1`, `gpt-3.5`, `chatgpt-4o`) and open models behind an [OpenAI-compatible endpoint](#openai-compatible-endpoints). Anthropic, Gemini and OpenAI's reasoning models, which include the default `gpt-5.6-luna`, are never sent one. For Gemini, thinking tokens count against `max_tokens`.
 
 ### General Settings
 

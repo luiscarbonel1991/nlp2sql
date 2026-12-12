@@ -3,6 +3,8 @@
 Measured on 0.2.0rc17: `inspect` reported row_count 0 for every table of the docker
 database (users has 8 rows) because it summed write counters since the last statistics
 reset, and `cache info` found none of the files connect() had just written.
+
+`query` sent max_tokens 1000 whatever NLP2SQL_MAX_TOKENS said (#125).
 """
 
 import json
@@ -12,7 +14,9 @@ from collections.abc import Iterator
 import psycopg2
 import pytest
 from click.testing import CliRunner
+from fakes.fake_gemini import FakeGemini
 from fakes.fake_openai import FakeOpenAI
+from test_cli_generation_parameters import CASES, SetEnvironment, check_endpoint_request, check_gemini_request
 
 import nlp2sql
 from nlp2sql import ProviderConfig
@@ -105,3 +109,19 @@ def test_query_with_base_url_asks_that_endpoint_and_not_openai(
     assert request["body"]["model"] == "llama3.2"
     assert "sk-key-from-the-environment" not in request["authorization"]
     assert fake_openai.requests == []
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_query_asks_gemini_for_the_budget_of_the_options_or_the_variables(
+    postgres_available: str, fake_gemini: FakeGemini, generation_environment: SetEnvironment, case: str
+) -> None:
+    """2000 without options, NLP2SQL_MAX_TOKENS when it is set, and --max-tokens over both (#125)."""
+    check_gemini_request(postgres_available, fake_gemini, generation_environment, case)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_query_asks_an_endpoint_with_the_options_or_the_variables(
+    postgres_available: str, other_endpoint: FakeOpenAI, generation_environment: SetEnvironment, case: str
+) -> None:
+    """max_tokens and temperature as for Gemini, with NLP2SQL_TEMPERATURE and --temperature (#125)."""
+    check_endpoint_request(postgres_available, other_endpoint, generation_environment, case)

@@ -25,6 +25,11 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`nlp2sql query` asks for 2000 tokens by default instead of 1000, and follows `NLP2SQL_MAX_TOKENS` and `NLP2SQL_TEMPERATURE` (behavior change).** `--max-tokens` defaulted to 1000 and `--temperature` to 0.1, and the command gave both with every question, so the two variables, which `ask()`, the MCP tool `ask_database` and `nlp2sql benchmark` follow, did not change it. Gemini counts its thinking tokens against that budget: in three runs of 33 questions with `gemini-3.8-flash`, 7 of the 99 answers were cut at 1000 tokens and the command exited 1. In three runs at 2000, none of the 99 was cut, and the tokens spent per question stayed about the same. Now `query` without the options takes `NLP2SQL_MAX_TOKENS` (2000 by default) and `NLP2SQL_TEMPERATURE` (0.1 by default), and an option that is given still wins. `--max-tokens 1000` keeps the old budget and `--temperature 0.1` the old temperature. The default temperature stays 0.1, and `NLP2SQL_TEMPERATURE` now changes it for the models that are sent one: OpenAI's older models (`gpt-4`, `gpt-4o`, `gpt-4.1`, `gpt-3.5`, `chatgpt-4o`) and open models behind `--base-url`. Anthropic, Gemini and OpenAI's reasoning models, among them the default `gpt-5.6-luna`, are never sent a temperature. `nlp2sql --verbose query` now prints the two values resolved for the question and where each came from (the option, the variable or the default); before, it printed the two options, 1000 and 0.1 when they were not given. The temperature is printed for every model, also for those that are never sent one. ([#125](https://github.com/luiscarbonel1991/nlp2sql/issues/125))
+- **The `--model` help of `nlp2sql query` names the default models.** It named `gpt-5.6-terra` and `gemini-3.6-flash`, which are not the defaults; the help now reads them from `ProviderConfig.DEFAULT_MODELS` (`gpt-5.6-luna`, `claude-sonnet-5` and `gemini-3.8-flash`). ([#125](https://github.com/luiscarbonel1991/nlp2sql/issues/125))
+
 ## [0.2.3] - 2026-12-07
 
 ### Fixed

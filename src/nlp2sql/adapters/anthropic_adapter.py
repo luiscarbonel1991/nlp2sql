@@ -71,7 +71,7 @@ class AnthropicAdapter(AIProviderPort):
         self._max_context_size = self._resolve_context_limit(self.model)
 
         if temperature is not None:
-            # INFO, not WARNING: the CLI always forwards its --temperature default.
+            # INFO, not WARNING: one temperature may be set for every provider (--temperature).
             logger.info(
                 "Anthropic adapter does not forward temperature (rejected by Claude 4.7+ models)",
                 model=self.model,

@@ -100,9 +100,10 @@ jobs:
     # README Quick Start per provider, the false-invalid gold set, the cost of one
     # question (LLM calls, tokens, database connections) and what an application gets
     # back (no output, rows, validation reasons), the CLI against the database (row
-    # counts, caches), SQL that hides code in literals never reaching the database, and
-    # the database refusing writes the check misses, with the OpenAI SDK pointed at
-    # tests/fakes/fake_openai.py (no keys, no cost).
+    # counts, caches, the max_tokens and temperature of query), SQL that hides code in
+    # literals never reaching the database, and the database refusing writes the check
+    # misses, with the OpenAI and Gemini SDKs pointed at the fakes of tests/fakes (no
+    # keys, no cost).
     - name: First-run regression tests
       env:
         PYTHONPATH: src
@@ -171,7 +172,7 @@ jobs:
         NLP2SQL_TEST_MYSQL_SERVERS: ${{ matrix.server }}
         NLP2SQL_TEST_MYSQL_PORT: "3306"
         NLP2SQL_TEST_MARIADB_PORT: "3306"
-      run: pytest tests/test_mysql_test_database.py tests/test_mysql_repository_against_servers.py tests/test_mysql_dialect_against_servers.py -m integration -q
+      run: pytest tests/test_mysql_test_database.py tests/test_mysql_repository_against_servers.py tests/test_mysql_dialect_against_servers.py tests/test_cli_against_mysql_servers.py -m integration -q
 
   # Installs the built wheel the way a user does: fresh environment, no lock
   # file, latest dependency versions. Catches undeclared dependencies (rc13-rc15

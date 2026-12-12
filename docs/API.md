@@ -410,6 +410,8 @@ The two files are in the repository, for the local e-commerce database; the path
 | `--api-key`                | Explicit provider key                    |
 | `--model`                  | Model name; the provider's default if omitted |
 | `--base-url`               | Another server that speaks the OpenAI API, such as Ollama or vLLM. With it, only `--api-key` is sent as the key |
+| `--max-tokens`             | Response budget; without it, `NLP2SQL_MAX_TOKENS` (2000) |
+| `--temperature`            | Temperature, for the models that take one; without it, `NLP2SQL_TEMPERATURE` (0.1) |
 | `--embedding-provider`     | Example and schema embedding provider    |
 | `--schema-filters`         | JSON schema filters                      |
 | `--examples-file`          | Load few-shot examples from JSON or YAML |
@@ -423,7 +425,11 @@ The two files are in the repository, for the local e-commerce database; the path
 | `--show-selected-examples` | Print selected few-shot examples         |
 
 
-These flags are the CLI equivalents of the Python DSL features.
+These flags are the CLI equivalents of the Python DSL features. `--max-tokens` and
+`--temperature` are the `ProviderConfig` fields of the same name. `nlp2sql --verbose query`
+prints the two values resolved for the question and where each came from. The temperature is
+printed for every model, but a model that takes none is not sent it; the models that take one
+are listed under [Generation Settings](CONFIGURATION.md#generation-settings).
 
 ### `nlp2sql benchmark`
 

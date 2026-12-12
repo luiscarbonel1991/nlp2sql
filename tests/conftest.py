@@ -2,6 +2,8 @@
 
 import logging
 import os
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -241,6 +243,35 @@ def isolated_caches(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setenv("NLP2SQL_EXAMPLES_DIR", str(tmp_path / "examples"))
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+GENERATION_VARIABLES = ("NLP2SQL_MAX_TOKENS", "NLP2SQL_TEMPERATURE")
+
+
+@pytest.fixture
+def generation_environment(
+    monkeypatch: pytest.MonkeyPatch, isolated_caches: Path
+) -> Callable[[dict[str, str] | None], None]:
+    """Set NLP2SQL_MAX_TOKENS and NLP2SQL_TEMPERATURE as a shell does before a command starts.
+
+    Settings reads the environment once, when nlp2sql is imported, so the CLI and the query
+    service are given Settings read again. Both variables start unset, whatever the shell
+    running the tests exports, and ``isolated_caches`` moves to a directory without a ``.env``.
+    Call the fixture's value with the variables to set.
+    """
+    from nlp2sql.config.settings import Settings
+
+    def set_environment(variables: dict[str, str] | None = None) -> None:
+        for name in GENERATION_VARIABLES:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in (variables or {}).items():
+            monkeypatch.setenv(name, value)
+        settings = Settings()
+        monkeypatch.setattr("nlp2sql.cli.settings", settings)
+        monkeypatch.setattr("nlp2sql.services.query_service.settings", settings)
+
+    set_environment()
+    return set_environment
 
 
 @pytest.fixture(autouse=True)
