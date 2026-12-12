@@ -13,6 +13,7 @@ import pytest
 
 from nlp2sql.adapters.mysql_repository import parse_mysql_url
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
+from nlp2sql.adapters.redshift_adapter import RedshiftRepository
 from nlp2sql.exceptions import ConfigurationException
 
 # Stands for the password: no error may hold it
@@ -51,3 +52,21 @@ def test_an_encoded_password_is_read(scheme: str, read: Callable[[str], object])
     params = built if isinstance(built, dict) else built._connection_params
     assert params["password"] == "pa/ss?w#rd"  # noqa: S105 (the test value)
     assert params["host"] == "db.example.com"
+
+
+@pytest.mark.parametrize("scheme", ["redshift", "postgresql"])
+def test_redshift_decodes_an_encoded_user_and_password(scheme: str) -> None:
+    # Measured on 0.2.3: the Redshift adapter signed in with the password "pa%40ss%2Fw%25rd"
+    url = f"{scheme}://ana%40corp:pa%40ss%2Fw%25rd@cluster.example.com:5439/dev"
+    params = RedshiftRepository(url)._connection_params
+
+    assert params["user"] == "ana@corp"
+    assert params["password"] == "pa@ss/w%rd"  # noqa: S105 (the test value)
+    assert (params["host"], params["port"], params["database"]) == ("cluster.example.com", 5439, "dev")
+
+
+def test_redshift_still_reads_an_unencoded_at_and_slash() -> None:
+    params = RedshiftRepository("redshift://reader:pa@ss/word@cluster.example.com:5439/dev")._connection_params
+
+    assert params["password"] == "pa@ss/word"  # noqa: S105 (the test value)
+    assert (params["host"], params["port"], params["database"]) == ("cluster.example.com", 5439, "dev")
