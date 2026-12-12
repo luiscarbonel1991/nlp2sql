@@ -22,7 +22,7 @@ from nlp2sql.client import NLP2SQL
 from nlp2sql.config.settings import settings
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.ports.ai_provider import AIProviderPort
-from nlp2sql.services.query_service import QueryGenerationService
+from nlp2sql.services.query_service import GenerationParameters, QueryGenerationService
 
 SCHEMA_CONTEXT = "Table: users\nColumns:\n  - id integer NOT NULL\n  - is_active boolean NULL"
 QUESTION = "How many users are there?"
@@ -202,3 +202,49 @@ class TestWhatTheAdaptersReport:
         # The attributes keep the adapter's defaults, as before
         assert adapter.max_tokens == adapter_class.DEFAULT_MAX_TOKENS
         assert adapter.temperature == adapter_class.DEFAULT_TEMPERATURE
+
+
+class TestWhereTheValuesCameFrom:
+    """``_generation_parameters()`` resolves both values once and says where each came from.
+
+    ``generate_sql`` asks with what it returns, and ``nlp2sql --verbose query`` prints it.
+    """
+
+    @pytest.mark.usefixtures("settings_values")
+    def test_settings(self, mock_ai_provider: AIProviderPort) -> None:
+        parameters = _service(mock_ai_provider)._generation_parameters()
+
+        assert parameters == GenerationParameters(SETTINGS_MAX_TOKENS, SETTINGS_TEMPERATURE, "settings", "settings")
+
+    @pytest.mark.usefixtures("settings_values")
+    def test_the_provider(self) -> None:
+        provider = create_ai_provider(
+            ProviderConfig(
+                provider="openai",
+                api_key="sk-test",
+                max_tokens=CONFIGURED_MAX_TOKENS,
+                temperature=CONFIGURED_TEMPERATURE,
+            )
+        )
+
+        parameters = _service(provider)._generation_parameters()
+
+        assert parameters == GenerationParameters(CONFIGURED_MAX_TOKENS, CONFIGURED_TEMPERATURE, "provider", "provider")
+
+    @pytest.mark.usefixtures("settings_values")
+    def test_the_question(self) -> None:
+        provider = create_ai_provider(ProviderConfig(provider="openai", api_key="sk-test", max_tokens=4000))
+
+        parameters = _service(provider)._generation_parameters(QUESTION_MAX_TOKENS, QUESTION_TEMPERATURE)
+
+        assert parameters == GenerationParameters(QUESTION_MAX_TOKENS, QUESTION_TEMPERATURE, "question", "question")
+
+    @pytest.mark.usefixtures("settings_values")
+    def test_a_temperature_of_zero_is_given_and_max_tokens_zero_is_not(self) -> None:
+        provider = create_ai_provider(
+            ProviderConfig(provider="openai", api_key="sk-test", max_tokens=0, temperature=0.0)
+        )
+
+        parameters = _service(provider)._generation_parameters()
+
+        assert parameters == GenerationParameters(SETTINGS_MAX_TOKENS, 0.0, "settings", "provider")

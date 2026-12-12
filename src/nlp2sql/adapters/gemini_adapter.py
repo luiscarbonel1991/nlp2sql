@@ -115,7 +115,7 @@ class GeminiAdapter(AIProviderPort):
         self._thinking_level = THINKING_LEVELS.get(self._normalize_model_name(self.model_name))
 
         if temperature is not None:
-            # INFO, not WARNING: the CLI always forwards its --temperature default.
+            # INFO, not WARNING: one temperature may be set for every provider (--temperature).
             logger.info(
                 "Gemini adapter does not forward temperature (ignored by Gemini 3.6+ models)",
                 model=self.model_name,
