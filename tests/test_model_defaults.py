@@ -249,14 +249,15 @@ class TestAnthropicRequestKwargs:
         adapter = AnthropicAdapter(api_key="sk-test", temperature=0.0)
 
         generation = MagicMock()
-        generation.content = [MagicMock(text='{"sql": "SELECT COUNT(*) FROM users", "confidence": 0.9}')]
+        generation.content = [MagicMock(type="text", text='{"sql": "SELECT COUNT(*) FROM users", "confidence": 0.9}')]
         generation.usage.input_tokens = 10
         generation.usage.output_tokens = 5
         adapter.client.messages.create = MagicMock(return_value=generation)
 
         response = await adapter.generate_query(_context())
         kwargs = adapter.client.messages.create.call_args.kwargs
-        for forbidden in ("temperature", "top_p", "top_k"):
+        # No thinking field either: the request is the same with or without thinking blocks
+        for forbidden in ("temperature", "top_p", "top_k", "thinking"):
             assert forbidden not in kwargs
         assert kwargs["model"] == ProviderConfig.DEFAULT_MODELS["anthropic"]
         assert kwargs["max_tokens"] == _context().max_tokens
@@ -264,7 +265,7 @@ class TestAnthropicRequestKwargs:
         assert response.sql == "SELECT COUNT(*) FROM users"
 
         validation = MagicMock()
-        validation.content = [MagicMock(text='{"is_valid": true, "issues": []}')]
+        validation.content = [MagicMock(type="text", text='{"is_valid": true, "issues": []}')]
         adapter.client.messages.create = MagicMock(return_value=validation)
 
         result = await adapter.validate_query("SELECT 1", SCHEMA)

@@ -175,16 +175,17 @@ class TestAnthropicCompat:
 
     @pytest.mark.asyncio
     async def test_a2_baseline_without_temperature(self, client):
+        # claude-sonnet-5 may think before answering: the response then starts with a thinking
+        # block, and the thinking tokens count against max_tokens
         response = await client.messages.create(
             model=ANTHROPIC_MODEL,
-            max_tokens=64,
+            max_tokens=1024,
             system="You are a JSON-only responder.",
             messages=[{"role": "user", "content": JSON_ONLY}],
         )
-        text = response.content[0].text
-        assert text
+        assert response.stop_reason == "end_turn"
+        text = "".join(block.text for block in response.content if block.type == "text")
         assert json.loads(text) == {"ok": True}
-        assert response.usage.output_tokens < 64
 
     @pytest.mark.asyncio
     async def test_a5_adapter_generates_sql(self):

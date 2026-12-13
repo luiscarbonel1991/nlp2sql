@@ -291,19 +291,36 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
         return f"{base_prompt} {specific_prompt}"
 
+    @staticmethod
+    def _extract_text(response: anthropic.types.Message) -> str:
+        """Return the answer text of a Messages API response, or raise an actionable error.
+
+        Only ``text`` blocks are read, joined in order. A model that thinks when the request
+        has no ``thinking`` field (claude-sonnet-5, the default) can put a ``thinking`` or
+        ``redacted_thinking`` block before the answer; those and any other block type are
+        skipped. Types are compared as strings: old SDKs lack the thinking block classes.
+        """
+        stop_reason = getattr(response, "stop_reason", None)
+        if stop_reason == "max_tokens":
+            # An answer cut at max_tokens would be cut again, so it is not retried.
+            raise ProviderException("Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens")
+        if stop_reason == "refusal":
+            raise ProviderRequestError("Claude declined to answer (stop_reason=refusal)")
+        blocks = getattr(response, "content", None) or []
+        if not blocks:
+            raise ProviderResponseFormatError(f"Empty response (stop_reason={stop_reason})")
+        text = "".join(getattr(block, "text", None) or "" for block in blocks if getattr(block, "type", None) == "text")
+        if not text.strip():
+            block_types = ", ".join(str(getattr(block, "type", type(block).__name__)) for block in blocks)
+            raise ProviderResponseFormatError(
+                f"Response has no text (stop_reason={stop_reason}, block types: {block_types})"
+            )
+        return text.strip()
+
     def _parse_response(self, response) -> Dict[str, Any]:
         """Parse Anthropic response."""
         try:
-            stop_reason = getattr(response, "stop_reason", None)
-            if stop_reason == "max_tokens":
-                # An answer cut at max_tokens would be cut again, so it is not retried.
-                raise ProviderException("Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens")
-            if stop_reason == "refusal":
-                raise ProviderRequestError("Claude declined to answer (stop_reason=refusal)")
-            if not response.content:
-                raise ProviderResponseFormatError(f"Empty response (stop_reason={stop_reason})")
-
-            raw_content = response.content[0].text.strip()
+            raw_content = self._extract_text(response)
             content = raw_content
 
             # Log the raw response for debugging
@@ -386,6 +403,7 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
     async def validate_query(self, sql: str, schema_context: str) -> Dict[str, Any]:
         """Validate generated SQL query using Claude."""
+        tokens_used = 0
         try:
             validation_prompt = f"""Validate this SQL query against the provided schema.
 
@@ -416,8 +434,13 @@ Check for:
                 messages=[{"role": "user", "content": validation_prompt}],
             )
 
+            # The tokens are reported so the service can account for every LLM call of a question,
+            # also when the answer cannot be read
+            usage = getattr(message, "usage", None)
+            tokens_used = (getattr(usage, "input_tokens", 0) or 0) + (getattr(usage, "output_tokens", 0) or 0)
+
             # Parse response
-            content = message.content[0].text.strip()
+            content = self._extract_text(message)
             if content.startswith("```json"):
                 content = content.replace("```json", "").replace("```", "").strip()
             elif content.startswith("```"):
@@ -430,12 +453,11 @@ Check for:
             content = re.sub(r"\n\s+", " ", content)  # Replace actual newlines
             content = re.sub(r"\s+", " ", content)  # Normalize multiple spaces
 
-            # The tokens are reported so the service can account for every LLM call of a question
-            usage = getattr(message, "usage", None)
-            input_tokens = getattr(usage, "input_tokens", 0) or 0
-            output_tokens = getattr(usage, "output_tokens", 0) or 0
-            return validation_from_json(content, input_tokens + output_tokens)
+            return validation_from_json(content, tokens_used)
 
         except Exception as e:
             logger.error("Query validation failed", error=str(e))
-            return validation_unavailable(str(e))
+            result = validation_unavailable(str(e))
+            if tokens_used:
+                result["_tokens_used"] = tokens_used
+            return result
