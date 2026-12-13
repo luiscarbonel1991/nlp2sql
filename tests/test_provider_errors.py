@@ -200,7 +200,7 @@ async def test_output_truncated_at_max_tokens_is_not_asked_for_again(fake_openai
 
 def _anthropic_message(text: str, stop_reason: str = "end_turn") -> MagicMock:
     message = MagicMock()
-    message.content = [MagicMock(text=text)]
+    message.content = [MagicMock(type="text", text=text)]
     message.stop_reason = stop_reason
     message.usage.input_tokens = 10
     message.usage.output_tokens = 5

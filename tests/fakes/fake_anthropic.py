@@ -7,6 +7,8 @@ inspect every request the library sends.
 - ``POST /v1/messages`` answers SQL generation with ``{"sql": fake.sql, ...}`` and SQL
   validation with ``{"is_valid": true, ...}``. ``validation_content`` replaces the answer
   to validation calls, and ``status`` makes every call fail with that code.
+  ``leading_blocks`` go before the answer's text block, as the ``thinking`` block of a
+  model that thinks when the request has no ``thinking`` field.
 """
 
 import json
@@ -30,6 +32,7 @@ class FakeAnthropic:
     sql: str = "SELECT COUNT(*) AS user_count FROM users;"
     status: int | None = None
     validation_content: str | None = None
+    leading_blocks: list[dict[str, Any]] = field(default_factory=list)
     requests: list[dict[str, Any]] = field(default_factory=list)
     _server: ThreadingHTTPServer | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -87,7 +90,7 @@ class FakeAnthropic:
                         "type": "message",
                         "role": "assistant",
                         "model": body.get("model"),
-                        "content": [{"type": "text", "text": text}],
+                        "content": [*fake.leading_blocks, {"type": "text", "text": text}],
                         "stop_reason": "end_turn",
                         "stop_sequence": None,
                         "usage": {"input_tokens": len(json.dumps(body)) // 4, "output_tokens": len(text) // 4},
