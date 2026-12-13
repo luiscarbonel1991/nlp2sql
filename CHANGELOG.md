@@ -25,6 +25,8 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-12
+
 ### Added
 
 - **`SchemaNotFoundException`**, exported from `nlp2sql` and `nlp2sql.exceptions`, for a schema that does not exist; its message names the schemas that do. It is a `SchemaException`, and also a `QueryGenerationException`. ([#131](https://github.com/luiscarbonel1991/nlp2sql/issues/131))
