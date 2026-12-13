@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
-from ..exceptions import ConfigurationException, SchemaException, SecurityException
+from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
@@ -46,6 +46,14 @@ CLIENT_TIMEOUT_MARGIN_SECONDS = 5
 # Above this many names, the keys and columns of the whole schema are read and filtered
 # here instead of sending the names in an IN (...) list
 MAX_NAMES_IN_QUERY = 100
+
+# What the server answers a connection to a database it does not have. A user without
+# privileges on a database of that name gets 1044 instead, so that a database it may not
+# use does not show whether it exists.
+UNKNOWN_DATABASE = 1049  # ER_BAD_DB_ERROR
+DATABASE_ACCESS_DENIED = 1044  # ER_DBACCESS_DENIED_ERROR
+# The server's own databases, not offered when a schema name is wrong
+SYSTEM_DATABASES = frozenset({"information_schema", "mysql", "performance_schema", "sys"})
 
 
 def _flag(value: str) -> bool:
@@ -123,6 +131,12 @@ def _quote_name(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
 
 
+def _error_code(error: BaseException) -> int | None:
+    """The server's error number of a PyMySQL error, None for any other exception."""
+    code = error.args[0] if error.args else None
+    return code if isinstance(code, int) else None
+
+
 class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
     """MySQL 8 and MariaDB implementation of the schema repository.
 
@@ -148,9 +162,15 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
     # ── Connections ────────────────────────────────────────────────────
 
-    def _get_connection(self, read_timeout: int | None = None) -> Connection:
-        """A new connection to the schema's database whose transactions are all read-only."""
-        params = {**self._connection_params, "database": self.schema_name}
+    def _get_connection(self, read_timeout: int | None = None, *, name_database: bool = True) -> Connection:
+        """A new connection to the schema's database whose transactions are all read-only.
+
+        With ``name_database=False`` the connection names no database: it can list the
+        databases when the schema's own does not exist.
+        """
+        params = dict(self._connection_params)
+        if name_database:
+            params["database"] = self.schema_name
         if read_timeout is not None:
             params["read_timeout"] = read_timeout
         return self._driver.connect(
@@ -179,13 +199,26 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             return list(cursor.fetchall())
 
     async def initialize(self) -> None:
-        """Check the connection and learn whether the server is MySQL or MariaDB."""
+        """Check the connection and learn whether the server is MySQL or MariaDB.
+
+        Every connection names the schema's database, so a schema that does not exist
+        fails here, before the tables are read or cached.
+
+        Raises:
+            SchemaNotFoundException: The schema's database does not exist, or this user may
+                not open it (the message names the databases this user can see).
+            SchemaException: The server cannot be reached.
+        """
         if self._initialized:
             return
 
         try:
             rows = await asyncio.to_thread(self._execute_query, "SELECT VERSION() AS version")
         except Exception as e:
+            if _error_code(e) in (UNKNOWN_DATABASE, DATABASE_ACCESS_DENIED):
+                # Reported by the exception, as PostgreSQL's missing schema is: the
+                # server's own message would only repeat it, with less in it
+                raise await self._missing_schema(e) from e
             logger.error("Failed to initialize MySQL repository", error=str(e))
             hint = " (pip install 'nlp2sql[mysql]' installs it)" if "cryptography" in str(e) else ""
             raise SchemaException(f"Database initialization failed: {e!s}{hint}") from e
@@ -194,6 +227,36 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         self._is_mariadb = "mariadb" in self._server_version.lower()
         self._initialized = True
         logger.info("MySQL repository initialized", server="mariadb" if self._is_mariadb else "mysql")
+
+    async def _missing_schema(self, error: Exception) -> SchemaNotFoundException:
+        """The error for a schema whose database the connection could not open."""
+        schema, user = self.schema_name, self._connection_params["user"]
+        if _error_code(error) == UNKNOWN_DATABASE:
+            problem = f"Schema '{schema}' does not exist on this server"
+        else:
+            problem = f"Schema '{schema}' does not exist, or user '{user}' has no access to it"
+        problem += " (in MySQL and MariaDB a schema is a database)"
+
+        try:
+            available = await asyncio.to_thread(self._available_schemas)
+        except Exception as e:
+            # The server's answer still says the schema cannot be opened
+            logger.warning("Failed to list the databases", error=str(e))
+            return SchemaNotFoundException(f"{problem}: {error!s}", {"schema": schema})
+
+        return SchemaNotFoundException(
+            f"{problem}. Available schemas: {', '.join(available) or 'none'}",
+            {"schema": schema, "available_schemas": available},
+        )
+
+    def _available_schemas(self) -> list[str]:
+        """The databases this user can see, but the server's own, on a connection that names none."""
+        conn = self._get_connection(name_database=False)
+        try:
+            rows = self._fetch(conn, "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
+        finally:
+            conn.close()
+        return [row["name"] for row in rows if row["name"].lower() not in SYSTEM_DATABASES]
 
     # ── Schema discovery ───────────────────────────────────────────────
 

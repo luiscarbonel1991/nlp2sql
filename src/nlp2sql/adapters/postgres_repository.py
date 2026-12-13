@@ -16,7 +16,7 @@ from psycopg2 import sql as psycopg2_sql
 from psycopg2.extras import RealDictCursor
 
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
-from ..exceptions import ConfigurationException, SchemaException, SecurityException
+from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
@@ -32,6 +32,15 @@ SCHEMA_CACHE_VERSION = "2.1"  # v2: pg_catalog queries (Issue #32); v2.1: row_co
 # PostgreSQL 14, 0 before), so it falls back to the live-row counter of pg_stat_user_tables,
 # which a replica or a crash recovery resets to 0. It used to be n_tup_ins + n_tup_upd +
 # n_tup_del: writes since the last statistics reset, not rows.
+
+# The schemas a user can name: PostgreSQL's own (pg_catalog, pg_toast, pg_temp_N, ...)
+# and information_schema are left out
+USER_SCHEMAS_QUERY = """
+SELECT nspname
+FROM pg_namespace
+WHERE left(nspname, 3) <> 'pg_' AND nspname <> 'information_schema'
+ORDER BY nspname
+"""
 
 
 class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
@@ -50,6 +59,8 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         self.schema_name = schema_name
         self._connection_params = self._parse_connection_string(connection_string)
         self._initialized = False
+        # Schemas pg_namespace has: each is looked up once
+        self._schemas_found: set[str] = set()
         self._cache_dir: Optional[Path] = None
 
     def _parse_connection_string(self, conn_str: str) -> Dict[str, Any]:
@@ -138,6 +149,56 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             logger.error("Failed to initialize PostgreSQL repository", error=str(e))
             raise SchemaException(f"Database initialization failed: {e!s}")
 
+    # ── Schema existence ───────────────────────────────────────────────
+
+    async def _ensure_schema(self, schema: str) -> None:
+        """Raise SchemaNotFoundException if ``schema`` is not in pg_namespace.
+
+        get_tables() calls this when it finds no tables: a schema that does not exist has
+        none either. A schema with tables is never looked up, and one that exists is looked
+        up once. initialize() does not check the schema, so that SQL that names its schemas
+        still runs on a database without the repository's schema (by default "public"), as
+        in 0.2.3.
+
+        Raises:
+            SchemaNotFoundException: The schema does not exist; the message names the
+                schemas that do.
+            SchemaException: The lookup failed.
+        """
+        if schema in self._schemas_found:
+            return
+
+        try:
+            database, available = await asyncio.to_thread(self._find_schema, schema)
+        except Exception as e:
+            logger.error("Failed to look the schema up", schema=schema, error=str(e))
+            raise SchemaException(f"Failed to check that schema '{schema}' exists: {e!s}") from e
+
+        if available is not None:
+            raise SchemaNotFoundException(
+                f"Schema '{schema}' does not exist in database '{database}'. "
+                f"Available schemas: {', '.join(available) or 'none'}",
+                {"schema": schema, "database": database, "available_schemas": available},
+            )
+        self._schemas_found.add(schema)
+
+    def _find_schema(self, schema: str) -> tuple[str, list[str] | None]:
+        """The database's name, and None if the schema exists, else the schemas that do."""
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT current_database(), EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
+                (schema,),
+            )
+            database, exists = cursor.fetchone()
+            if exists:
+                return database, None
+            cursor.execute(USER_SCHEMAS_QUERY)
+            return database, [row[0] for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
     # ── Schema discovery ───────────────────────────────────────────────
 
     async def get_tables(self, schema_name: Optional[str] = None, force_refresh: bool = False) -> List[TableInfo]:
@@ -149,6 +210,10 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         Returns:
             List of TableInfo objects
+
+        Raises:
+            SchemaNotFoundException: The schema read has no tables because it does not
+                exist. One that exists and has none gives an empty list.
         """
         if not self._initialized:
             await self.initialize()
@@ -164,6 +229,9 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         # Step 2: Execute bulk query
         logger.info("Fetching tables with bulk query...", schema=schema)
         tables = await self._get_tables_bulk(schema)
+        if not tables:
+            # A schema that does not exist has no tables either: say which one it is
+            await self._ensure_schema(schema)
 
         # Step 3: Save to cache
         self._save_tables_to_cache(tables, schema)

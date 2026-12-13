@@ -297,6 +297,17 @@ def select_tables(  # noqa: PLR0913 — one keyword per inspect option
     return selected[:max_tables] if max_tables is not None else selected
 
 
+def warn_about_tables(tables: list[TableInfo], schema: str, database_type: DatabaseType, min_rows: int | None) -> None:
+    """Warn on stderr when inspect's answer may not be the one the user expects."""
+    if not tables:
+        # A valid answer here; query refuses such a schema. get_tables() raised for a
+        # schema that does not exist, except on Redshift, which does not check it
+        maybe_missing = ", or does not exist" if database_type == DatabaseType.REDSHIFT else ""
+        click.echo(f"[WARNING] Schema '{schema}' has no tables{maybe_missing}", err=True)
+    if min_rows and database_type == DatabaseType.REDSHIFT:
+        click.echo("[WARNING] Redshift tables report 0 rows, so --min-rows leaves no tables", err=True)
+
+
 def table_as_dict(table: TableInfo) -> dict:
     return {
         "name": table.name,
@@ -581,8 +592,9 @@ def inspect(
                 sys.exit(1)
 
             all_tables = await repo.get_tables()
-            if min_rows and database_type == DatabaseType.REDSHIFT:
-                click.echo("[WARNING] Redshift tables report 0 rows, so --min-rows leaves no tables", err=True)
+            # MySQL reads the database of the URL, whatever --schema defaults to
+            schema_name = getattr(repo, "schema_name", schema)
+            warn_about_tables(all_tables, schema_name, database_type, min_rows)
             tables = select_tables(
                 all_tables,
                 include_tables=split_names(include_tables),
@@ -594,10 +606,7 @@ def inspect(
             )
 
             if output_format == "summary":
-                # MySQL reads the database of the URL, whatever --schema defaults to
-                write_schema_summary(
-                    tables, len(all_tables), database_url, getattr(repo, "schema_name", schema), output
-                )
+                write_schema_summary(tables, len(all_tables), database_url, schema_name, output)
             else:
                 write_tables(tables, output_format, output)
 
@@ -753,6 +762,7 @@ def query(
                 schema_name=schema,
                 embedding_provider_type=embedding_provider_type,
                 api_key=embedding_api_key(provider_config),
+                provider_config=provider_config,
             )
 
             # Create service
@@ -1164,6 +1174,7 @@ def benchmark(
                     schema_name=schema,
                     embedding_provider_type=embedding_provider_type,
                     api_key=embedding_api_key(provider_config),
+                    provider_config=provider_config,
                 )
                 service = await create_and_initialize_service(
                     database_url=database_url,

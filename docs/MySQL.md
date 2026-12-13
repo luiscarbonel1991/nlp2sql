@@ -53,6 +53,14 @@ nlp = await nlp2sql.connect("mysql://reader:password@localhost:3306/shop", provi
 
 Views are not listed, as with PostgreSQL. The row count of a table is the storage engine's estimate (`information_schema.TABLES.TABLE_ROWS`).
 
+A database that does not exist raises `SchemaNotFoundException`, with the databases the user can see (the server's own `information_schema`, `mysql`, `performance_schema` and `sys` left out). Every connection opens the schema's database, so this happens as soon as the repository connects, for `nlp2sql validate`, `create_repository()` and the MCP tool `run_sql` too:
+
+```text
+Schema 'nope' does not exist, or user 'reader' has no access to it (in MySQL and MariaDB a schema is a database). Available schemas: analytics, shop
+```
+
+A user whose privileges cover some databases only gets this "or has no access" form: the server answers that user with error 1044 (access denied) whether or not the database exists. A user with privileges on every database gets error 1049 (unknown database) and the message `Schema 'nope' does not exist on this server`. The same goes for a misspelled database name in the URL. `SchemaNotFoundException` is a `SchemaException`, and also the `QueryGenerationException` that `connect()` raised for it in 0.2.3, so code that catches either keeps working. A database with no tables is an error for `connect()` and `nlp2sql query`, as in PostgreSQL.
+
 ## URL parameters
 
 Only these query parameters are accepted. They are passed to PyMySQL by the same names:

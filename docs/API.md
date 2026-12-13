@@ -62,6 +62,15 @@ nlp = await nlp2sql.connect(
 | `llm_validation`          | `bool | None`                               | Also ask the LLM to review each query (a second call). Default: `NLP2SQL_LLM_VALIDATION`, off |
 
 
+`connect()` checks the schema before it calls a provider:
+
+- A schema that does not exist raises `SchemaNotFoundException`, and the message names the schemas that do, for example `Schema 'nope' does not exist in database 'shop'. Available schemas: public, sales`. For MySQL and MariaDB they are the databases the user can see. With the built-in adapters it is raised before anything is embedded, indexed or cached. `SchemaNotFoundException` is a `SchemaException`, and also a `QueryGenerationException`: 0.2.3 raised that for a MySQL URL whose database does not exist.
+- A schema with no tables raises `SchemaException`, and so do `schema_filters` that leave no table: there is nothing to ask about. With the built-in PostgreSQL and MySQL adapters a schema with no tables is found before few-shot `examples` are embedded (on Redshift the examples are embedded first); filters that leave no table are found after that, before the schema index is written. `create_and_initialize_service()` and `generate_sql_from_db()` do the same.
+- The schema is checked where its tables are read: `connect()` reads them with the repository's `get_tables()`, after its `initialize()` and before the service is built. The repository's `initialize()` does not check it, so on PostgreSQL `create_repository()` and `nlp2sql validate` work on a database that does not have the schema (by default `public`), and so does SQL that names the schema of each table, as the MCP tool `run_sql` may run. PostgreSQL's `get_tables()` raises `SchemaNotFoundException` for a schema that does not exist, and returns an empty list for one with no tables. In MySQL and MariaDB every connection opens the schema's database, so a missing one fails as soon as the repository connects, as in 0.2.3.
+- A repository class registered with `RepositoryFactory.register()`, a subclass of a built-in one included, is checked the same way, through its `get_tables()`: a schema for which it raises `SchemaNotFoundException` is reported as missing, and one for which it returns an empty list as a schema with no tables. Only the methods of the port are called, and its `initialize()`, if it has one, which runs once. With few-shot `examples` the examples are embedded before its tables are read, as in 0.2.3.
+- Redshift is not checked for existence, because a datashare schema need not be listed in `pg_namespace`: a schema that does not exist is reported there as one with no tables.
+- A configuration error, such as a database URL that cannot be read, a missing API key or provider SDK, or an embedding provider that cannot be created, is raised as in 0.2.3, before the database is reached. `connect()` opens the connections it opened in 0.2.3 (when the table list is due to be read again, after `NLP2SQL_SCHEMA_REFRESH_HOURS` or `NLP2SQL_SCHEMA_CACHE_TTL_HOURS`, it reads it at once instead of at the first question); with few-shot `examples`, the built-in PostgreSQL and MySQL adapters read the tables on a short-lived repository first, which takes one more connection.
+
 ### `hooks`
 
 `hooks` is where execution-related behavior lives. Typical uses:
@@ -348,6 +357,7 @@ from nlp2sql.exceptions import (
     ProviderUnavailableError,
     QueryGenerationException,
     SchemaException,
+    SchemaNotFoundException,
     TokenLimitException,
 )
 
@@ -370,6 +380,23 @@ except QueryGenerationException as error:
 except SchemaException:
     print("Database connection or schema discovery failed.")
 ```
+
+`connect()` raises `SchemaNotFoundException` when the schema does not exist, and
+`SchemaException` when it has no tables (see [Common Parameters](#common-parameters)).
+`SchemaNotFoundException` is both a `SchemaException` and a `QueryGenerationException`, so
+`except SchemaException` catches it, and so does code written for 0.2.3 that catches
+`QueryGenerationException` around `connect()`:
+
+```python
+try:
+    nlp = await nlp2sql.connect(database_url, schema="sales")
+except SchemaNotFoundException as error:
+    print(error)  # Schema 'sales' does not exist in database 'shop'. Available schemas: public
+```
+
+When the database cannot be reached, `connect()` raises `QueryGenerationException`
+("Service initialization failed: ..."). Its `__cause__` is the repository's `SchemaException`,
+such as "Database initialization failed: ..." followed by the driver's message.
 
 Only rate-limit and unavailable errors are retried with backoff; authentication and request
 errors fail on the first attempt. An answer that is not the expected JSON is asked for again
@@ -405,7 +432,7 @@ The two files are in the repository, for the local e-commerce database; the path
 | Option                     | Meaning                                  |
 | -------------------------- | ---------------------------------------- |
 | `--database-url`           | Database connection URL                  |
-| `--schema`                 | Schema name                              |
+| `--schema`                 | Schema name. One that does not exist, or has no tables, is an error (exit 1) |
 | `--provider`               | `openai`, `anthropic`, or `gemini`       |
 | `--api-key`                | Explicit provider key                    |
 | `--model`                  | Model name; the provider's default if omitted |
@@ -485,6 +512,11 @@ nlp2sql inspect \
 Rows are PostgreSQL's estimate (`pg_class.reltuples`, kept current by autovacuum); Redshift
 reports 0 rows, so `--min-rows` leaves no Redshift tables. The summary shows the connection
 string with the password replaced by `***`.
+
+A `--schema` that does not exist is an error (exit 1) that names the schemas that do, in
+every format. A schema with no tables is listed as empty, with a warning on stderr, and the
+command exits 0. On Redshift, which is not checked for existence, the warning says the schema
+has no tables or does not exist.
 
 ### `nlp2sql providers test` and `nlp2sql validate`
 

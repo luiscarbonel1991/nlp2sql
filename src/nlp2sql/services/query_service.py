@@ -19,7 +19,7 @@ from ..core.entities import (
     SqlIntentPlan,
 )
 from ..core.sql_safety import is_safe_query
-from ..exceptions import QueryGenerationException, ValidationException
+from ..exceptions import QueryGenerationException, SchemaNotFoundException, ValidationException
 from ..ports.ai_provider import (
     AIProviderPort,
     QueryContext,
@@ -124,6 +124,9 @@ class QueryGenerationService:
     ):
         self.ai_provider = ai_provider
         self.schema_repository = schema_repository
+        # Set by create_and_initialize_service(), which initializes the repository and
+        # reads its tables before it builds the service: initialize() skips the repository's
+        self._repository_initialized = False
         # Off by default: execution and the deterministic checks give a stronger signal
         # than asking the same model to review its own SQL, at no extra latency or cost.
         self.llm_validation = settings.llm_validation if llm_validation is None else llm_validation
@@ -162,7 +165,7 @@ class QueryGenerationService:
     async def initialize(self, database_type: DatabaseType) -> None:
         """Initialize the service."""
         try:
-            if hasattr(self.schema_repository, "initialize"):
+            if not self._repository_initialized and hasattr(self.schema_repository, "initialize"):
                 await self.schema_repository.initialize()
 
             await self.schema_manager.initialize(database_type)
@@ -173,6 +176,9 @@ class QueryGenerationService:
                 database_type=database_type.value,
             )
 
+        except SchemaNotFoundException:
+            # Already a QueryGenerationException, with a message of its own
+            raise
         except Exception as e:
             logger.error("Failed to initialize query service", error=str(e))
             raise QueryGenerationException(f"Service initialization failed: {e!s}") from e

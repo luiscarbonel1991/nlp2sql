@@ -71,6 +71,18 @@ class QueryGenerationException(NLP2SQLException):
     pass
 
 
+class SchemaNotFoundException(SchemaException, QueryGenerationException):
+    """The schema does not exist, or the user may not open it (MySQL and MariaDB).
+
+    The message names the schemas that do exist, listed in ``details["available_schemas"]``
+    when they could be read. It is also a QueryGenerationException: in 0.2.3, ``connect()``
+    raised that for a MySQL URL whose database does not exist, and code that catches it
+    keeps working.
+    """
+
+    pass
+
+
 class OptimizationException(NLP2SQLException):
     """Exception during query optimization."""
 

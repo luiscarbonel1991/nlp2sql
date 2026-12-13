@@ -41,19 +41,29 @@ def test_tables_saved_by_one_repository_are_loaded_by_the_next(repository: type,
     assert [table.name for table in loaded] == ["users"]
 
 
-def test_postgres_remembers_an_empty_schema() -> None:
-    PostgreSQLRepository(POSTGRES_URL)._save_tables_to_cache([], "public")
+@pytest.mark.parametrize(
+    ("repository", "url"), [(PostgreSQLRepository, POSTGRES_URL), (RedshiftRepository, REDSHIFT_URL)]
+)
+def test_an_empty_schema_is_not_remembered(repository: type, url: str) -> None:
+    # nlp2sql refuses to ask about a schema with no tables (#131): a remembered empty list
+    # would keep refusing for the whole TTL after the tables are created
+    instance = repository(url)
 
-    assert PostgreSQLRepository(POSTGRES_URL)._load_tables_from_cache("public") == []
+    instance._save_tables_to_cache([], "public")
+
+    assert not instance._get_tables_cache_path("public").exists()
+    assert instance._load_tables_from_cache("public") is None
 
 
-def test_redshift_does_not_remember_an_empty_schema() -> None:
-    repository = RedshiftRepository(REDSHIFT_URL)
+def test_an_empty_list_saved_by_an_older_release_is_not_used() -> None:
+    # 0.2.3 saved the empty list of a PostgreSQL schema, and of a schema that did not exist
+    repository = PostgreSQLRepository(POSTGRES_URL)
+    repository._save_tables_to_cache([_table("users")], "nope")
+    path = repository._get_tables_cache_path("nope")
+    data = pickle.loads(path.read_bytes())  # noqa: S301 - written two lines above
+    path.write_bytes(pickle.dumps({**data, "tables": [], "table_count": 0}))
 
-    repository._save_tables_to_cache([], "public")
-
-    assert not repository._get_tables_cache_path("public").exists()
-    assert repository._load_tables_from_cache("public") is None
+    assert repository._load_tables_from_cache("nope") is None
 
 
 def test_a_file_written_for_another_cache_version_is_ignored() -> None:
