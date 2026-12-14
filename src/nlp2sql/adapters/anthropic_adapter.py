@@ -61,6 +61,12 @@ CONTEXT_LIMITS: Dict[str, int] = {
 # least a 200K window.
 DEFAULT_CONTEXT_LIMIT = 200_000
 
+# Stop reasons that nlp2sql's requests cannot get back: they carry no tools and no stop
+# sequences. Such a turn is not an answer, and the same request would not change it.
+_UNEXPECTED_STOP_REASONS = frozenset({"pause_turn", "tool_use", "stop_sequence"})
+# What the validation request asks for
+_VALIDATION_MAX_TOKENS = 1000
+
 
 class AnthropicAdapter(AIProviderPort):
     """Anthropic Claude adapter for natural language to SQL generation.
@@ -93,7 +99,7 @@ class AnthropicAdapter(AIProviderPort):
         self._given_max_tokens = max_tokens
         self._given_temperature = temperature
         self._max_context_size = self._resolve_context_limit(self.model)
-        # Named in the TokenLimitException, the one place where the assumed window changes a result
+        # Named in the TokenLimitExceptions, the places where the assumed window changes a result
         self._context_limit_assumed = not self._in_context_table(self.model)
 
         if temperature is not None:
@@ -205,7 +211,7 @@ class AnthropicAdapter(AIProviderPort):
                     system=system_prompt,
                     messages=messages,
                 ),
-                self._parse_response,
+                lambda response: self._parse_response(response, max_tokens=context.max_tokens),
                 self._total_tokens,
                 provider=self.provider_type.value,
             )
@@ -216,6 +222,7 @@ class AnthropicAdapter(AIProviderPort):
                 "model": self.model,
                 "input_tokens": response.usage.input_tokens,
                 "output_tokens": response.usage.output_tokens,
+                "stop_reason": getattr(response, "stop_reason", None),
                 "format_retries": generation.format_retries,
             }
 
@@ -324,21 +331,72 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
         return f"{base_prompt} {specific_prompt}"
 
+    def _check_stop_reason(self, response: anthropic.types.Message, max_tokens: int) -> None:
+        """Raise the final error of a turn that did not end with a complete answer.
+
+        None of these is asked for again: the same request would stop the same way. Stop
+        reasons are compared as strings, as old SDKs do not list the newer ones.
+        ``max_tokens`` is the request's.
+        """
+        stop_reason = getattr(response, "stop_reason", None)
+        if stop_reason == "max_tokens":
+            # An answer cut at max_tokens would be cut again, so it is not retried.
+            raise ProviderException("Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens")
+        if stop_reason == "model_context_window_exceeded":
+            # Claude 4.5+: the prompt and the answer filled the window (for generation, Anthropic
+            # counted more prompt tokens than _validate_token_count estimated). The same prompt
+            # leaves the same room, and raising max_tokens does not help. The numbers mean what
+            # they mean in the estimate's error: the prompt's tokens, and the window minus the
+            # answer's budget.
+            input_tokens = getattr(getattr(response, "usage", None), "input_tokens", 0) or 0
+            raise TokenLimitException(
+                "Claude reached the model's context window before finishing the answer "
+                f"(stop_reason=model_context_window_exceeded, {input_tokens} input tokens); "
+                "send a smaller prompt, for example with a lower NLP2SQL_MAX_SCHEMA_TOKENS, "
+                f"or use a model with a larger context window{self._assumed_window_note()}",
+                tokens_used=input_tokens,
+                max_tokens=self.get_max_context_size() - max_tokens,
+            )
+        if stop_reason == "refusal":
+            raise ProviderRequestError("Claude declined to answer (stop_reason=refusal)")
+        if stop_reason in _UNEXPECTED_STOP_REASONS:
+            raise ProviderException(
+                f"Claude stopped with stop_reason={stop_reason}, which nlp2sql does not expect: "
+                "it sends no tools and no stop sequences"
+            )
+
+    def _assumed_window_note(self) -> str:
+        """Say, after a TokenLimitException's text, that the window was assumed, if it was.
+
+        Both TokenLimitExceptions (the estimate before the call and the context-window stop)
+        compute their limit from the window, so both name the assumption for a model that is
+        not in CONTEXT_LIMITS. Empty for a listed model.
+        """
+        if not getattr(self, "_context_limit_assumed", False):
+            return ""
+        window = self.get_max_context_size()
+        return f" ({self.model} is not in nlp2sql's context table; a {window}-token window was assumed)"
+
     @staticmethod
-    def _extract_text(response: anthropic.types.Message) -> str:
+    def _stop_reason_note(response: anthropic.types.Message) -> str:
+        """`` (stop_reason=...)`` for a format error on a turn that did not end with end_turn."""
+        stop_reason = getattr(response, "stop_reason", None)
+        return "" if stop_reason in (None, "end_turn") else f" (stop_reason={stop_reason})"
+
+    def _extract_text(self, response: anthropic.types.Message, max_tokens: int | None = None) -> str:
         """Return the answer text of a Messages API response, or raise an actionable error.
 
         Only ``text`` blocks are read, joined in order. A model that thinks when the request
         has no ``thinking`` field (claude-sonnet-5, the default) can put a ``thinking`` or
         ``redacted_thinking`` block before the answer; those and any other block type are
         skipped. Types are compared as strings: old SDKs lack the thinking block classes.
+
+        The stop reason is checked first, so a turn cut while thinking gets its own error.
+        ``max_tokens`` is the request's (the adapter's when not given); with the context
+        limit, it fills in the error of a turn cut at the context window.
         """
+        self._check_stop_reason(response, first_not_none(max_tokens, self.max_tokens))
         stop_reason = getattr(response, "stop_reason", None)
-        if stop_reason == "max_tokens":
-            # An answer cut at max_tokens would be cut again, so it is not retried.
-            raise ProviderException("Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens")
-        if stop_reason == "refusal":
-            raise ProviderRequestError("Claude declined to answer (stop_reason=refusal)")
         blocks = getattr(response, "content", None) or []
         if not blocks:
             raise ProviderResponseFormatError(f"Empty response (stop_reason={stop_reason})")
@@ -350,10 +408,10 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
             )
         return text.strip()
 
-    def _parse_response(self, response) -> Dict[str, Any]:
-        """Parse Anthropic response."""
+    def _parse_response(self, response, max_tokens: int | None = None) -> Dict[str, Any]:
+        """Parse Anthropic response. ``max_tokens`` is the request's (the adapter's when not given)."""
         try:
-            raw_content = self._extract_text(response)
+            raw_content = self._extract_text(response, max_tokens)
             content = raw_content
 
             # Log the raw response for debugging
@@ -377,7 +435,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
             # Validate required fields
             if not isinstance(result, dict) or "sql" not in result:
-                raise ProviderResponseFormatError("Response missing required 'sql' field")
+                raise ProviderResponseFormatError(
+                    f"Response missing required 'sql' field{self._stop_reason_note(response)}"
+                )
 
             # Set defaults
             result.setdefault("explanation", "")
@@ -394,7 +454,7 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
             # Log the problematic content
             # The model output can quote user data: DEBUG only
             logger.debug("JSON parsing failed", content=content, error=str(e))
-            raise ProviderResponseFormatError(f"Invalid JSON response: {e!s}") from e
+            raise ProviderResponseFormatError(f"Invalid JSON response{self._stop_reason_note(response)}: {e!s}") from e
         except Exception as e:
             logger.error("Response parsing failed", error=str(e))
             raise ProviderException(f"Failed to parse response: {e!s}")
@@ -421,10 +481,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
         if total_tokens > available_tokens:
             message = f"Context too large: {total_tokens} tokens exceeds limit of {available_tokens}"
-            if self._context_limit_assumed:
-                assumption = f"a {max_context}-token window was assumed"
-                message += f" ({self.model} is not in nlp2sql's context table; {assumption})"
-            raise TokenLimitException(message, tokens_used=total_tokens, max_tokens=available_tokens)
+            raise TokenLimitException(
+                message + self._assumed_window_note(), tokens_used=total_tokens, max_tokens=available_tokens
+            )
 
         logger.debug(
             "Token validation passed",
@@ -462,7 +521,7 @@ Check for:
 5. Proper aggregate function usage"""
 
             message = await self._create_message(
-                max_tokens=1000,
+                max_tokens=_VALIDATION_MAX_TOKENS,
                 system="You are a SQL validation expert. Analyze the given SQL query and provide validation results in JSON format only.",
                 messages=[{"role": "user", "content": validation_prompt}],
             )
@@ -473,7 +532,7 @@ Check for:
             tokens_used = (getattr(usage, "input_tokens", 0) or 0) + (getattr(usage, "output_tokens", 0) or 0)
 
             # Parse response
-            content = self._extract_text(message)
+            content = self._extract_text(message, _VALIDATION_MAX_TOKENS)
             if content.startswith("```json"):
                 content = content.replace("```json", "").replace("```", "").strip()
             elif content.startswith("```"):
