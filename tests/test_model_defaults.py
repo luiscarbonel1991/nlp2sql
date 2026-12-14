@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from fakes.fake_anthropic import FakeAnthropic
 from google.genai import types
 
 from nlp2sql.adapters import anthropic_adapter as anthropic_module
@@ -21,7 +22,12 @@ from nlp2sql.adapters.gemini_adapter import GeminiAdapter
 from nlp2sql.adapters.openai_adapter import OpenAIAdapter
 from nlp2sql.config.settings import settings
 from nlp2sql.core.provider_config import ProviderConfig
-from nlp2sql.exceptions import ProviderException, ProviderRequestError, ProviderResponseFormatError
+from nlp2sql.exceptions import (
+    ProviderException,
+    ProviderRequestError,
+    ProviderResponseFormatError,
+    TokenLimitException,
+)
 from nlp2sql.ports.ai_provider import QueryContext
 
 EXPECTED_DEFAULTS = {
@@ -29,6 +35,33 @@ EXPECTED_DEFAULTS = {
     "anthropic": "claude-sonnet-5",
     "gemini": "gemini-3.8-flash",
 }
+
+# Every Claude model id that Anthropic's deprecations page lists as active or deprecated on the
+# Claude API, with its window from the context windows page, both read on 2026-12-13. Written
+# out rather than read from the SDK's model list, so that an SDK release that adds or drops a
+# model cannot fail unrelated pull requests.
+DOCUMENTED_CLAUDE_CONTEXT_WINDOWS = {
+    "claude-fable-5-2": 1_000_000,
+    "claude-fable-5-1": 1_000_000,
+    "claude-fable-5": 1_000_000,
+    "claude-mythos-5-2": 1_000_000,
+    "claude-mythos-5-1": 1_000_000,
+    "claude-mythos-5": 1_000_000,
+    "claude-mythos-preview": 1_000_000,  # deprecated
+    "claude-opus-5-5": 1_000_000,
+    "claude-opus-5": 1_000_000,
+    "claude-opus-4-8": 1_000_000,
+    "claude-opus-4-7": 1_000_000,
+    "claude-opus-4-6": 1_000_000,
+    "claude-sonnet-5-5": 1_000_000,
+    "claude-sonnet-5": 1_000_000,
+    "claude-sonnet-4-6": 1_000_000,
+    "claude-haiku-5-5": 1_000_000,
+    "claude-haiku-4-5": 200_000,
+    "claude-opus-4-5": 200_000,  # deprecated, retires 2027-01-22
+}
+
+CONTEXT_TABLE_MISS = "not in nlp2sql's context table"
 
 SCHEMA = "CREATE TABLE users (id INT PRIMARY KEY, email TEXT, is_active BOOLEAN);"
 
@@ -127,11 +160,50 @@ class TestContextLimits:
         assert adapter.get_max_context_size() == 128_000
         assert not _warnings(logs, "fallback context limit")
 
-    def test_anthropic_unknown_model_falls_back_and_warns(self):
+    def test_anthropic_unknown_model_falls_back_and_logs_at_info(self) -> None:
         with capture_logs() as logs:
             adapter = AnthropicAdapter(api_key="sk-test", model="claude-future-9")
         assert adapter.get_max_context_size() == anthropic_module.DEFAULT_CONTEXT_LIMIT == 200_000
-        assert len(_warnings(logs, "fallback context limit")) == 1
+        # A model that works is not warned about on every run: the line is at INFO
+        assert not [entry for entry in logs if entry["log_level"] == "warning"]
+        misses = [entry for entry in logs if CONTEXT_TABLE_MISS in entry["event"]]
+        assert [entry["log_level"] for entry in misses] == ["info"]
+        assert misses[0]["event"] == (
+            "Anthropic model is not in nlp2sql's context table; assuming a 200000-token context window "
+            "for the prompt size check model=claude-future-9 context_limit=200000"
+        )
+
+    @pytest.mark.parametrize("model, window", list(DOCUMENTED_CLAUDE_CONTEXT_WINDOWS.items()))
+    def test_anthropic_documented_model_has_its_window(self, model: str, window: int) -> None:
+        with capture_logs() as logs:
+            adapter = AnthropicAdapter(api_key="sk-test", model=model)
+        assert anthropic_module.CONTEXT_LIMITS[model] == window
+        assert adapter.get_max_context_size() == window
+        assert not [entry for entry in logs if CONTEXT_TABLE_MISS in entry["event"]]
+        assert not [entry for entry in logs if entry["log_level"] == "warning"]
+
+    # The dated ids under which Anthropic's deprecations page lists the two 200K models
+    @pytest.mark.parametrize(
+        "snapshot, alias",
+        [("claude-haiku-4-5-20251001", "claude-haiku-4-5"), ("claude-opus-4-5-20251101", "claude-opus-4-5")],
+    )
+    def test_anthropic_dated_snapshot_resolves_by_prefix(self, snapshot: str, alias: str) -> None:
+        with capture_logs() as logs:
+            adapter = AnthropicAdapter(api_key="sk-test", model=snapshot)
+        assert adapter.get_max_context_size() == DOCUMENTED_CLAUDE_CONTEXT_WINDOWS[alias]
+        assert not [entry for entry in logs if CONTEXT_TABLE_MISS in entry["event"]]
+        assert not [entry for entry in logs if entry["log_level"] == "warning"]
+
+    def test_anthropic_no_key_is_a_prefix_of_a_key_with_another_window(self) -> None:
+        """The prefix step gives a dated id the window of the longest key it starts with."""
+        limits = anthropic_module.CONTEXT_LIMITS
+        clashes = [
+            (short, long)
+            for short in limits
+            for long in limits
+            if short != long and long.startswith(short) and limits[short] != limits[long]
+        ]
+        assert clashes == []
 
     @patch("nlp2sql.adapters.gemini_adapter.genai")
     def test_gemini_family_resolves_without_warning(self, mock_genai):
@@ -282,6 +354,60 @@ class TestAnthropicRequestKwargs:
         with capture_logs() as logs:
             AnthropicAdapter(api_key="sk-test")
         assert not any("does not forward temperature" in e["event"] for e in logs)
+
+
+# ── Anthropic prompt size check (real SDK against a local fake API) ─────────
+
+# About 300,000 tokens by the adapter's len(text) // 4 estimate: more than a 200K window, well
+# under a 1M one
+LARGE_SCHEMA = "\n".join([SCHEMA] * 16_000)
+
+
+class TestAnthropicPromptSizeCheck:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-haiku-5-5", "claude-opus-4-8"])
+    async def test_large_prompt_is_sent_on_a_1m_model(self, fake_anthropic: FakeAnthropic, model: str) -> None:
+        adapter = AnthropicAdapter(api_key="test-key", model=model)
+        adapter.client = adapter.client.with_options(max_retries=0)
+
+        response = await adapter.generate_query(_context(schema_context=LARGE_SCHEMA))
+
+        assert response.sql == fake_anthropic.sql
+        assert fake_anthropic.calls("generate") == 1
+        assert LARGE_SCHEMA in fake_anthropic.requests[0]["body"]["messages"][0]["content"]
+
+    @pytest.mark.asyncio
+    async def test_refusal_on_an_unlisted_model_names_the_assumed_window(self, fake_anthropic: FakeAnthropic) -> None:
+        adapter = AnthropicAdapter(api_key="test-key", model="claude-future-9")
+        available = anthropic_module.DEFAULT_CONTEXT_LIMIT - _context().max_tokens
+
+        with pytest.raises(TokenLimitException) as raised:
+            await adapter.generate_query(_context(schema_context=LARGE_SCHEMA))
+
+        assert raised.value.max_tokens == available
+        assert str(raised.value) == (
+            f"Context too large: {raised.value.tokens_used} tokens exceeds limit of {available} "
+            "(claude-future-9 is not in nlp2sql's context table; a 200000-token window was assumed)"
+        )
+        assert fake_anthropic.calls("generate") == 0
+
+    @pytest.mark.asyncio
+    # The alias matches its row exactly; its dated id, as the deprecations page lists it, matches that row by prefix
+    @pytest.mark.parametrize("model", ["claude-opus-4-5", "claude-opus-4-5-20251101"])
+    async def test_refusal_on_a_listed_200k_model_assumes_nothing(
+        self, fake_anthropic: FakeAnthropic, model: str
+    ) -> None:
+        with capture_logs() as logs:
+            adapter = AnthropicAdapter(api_key="test-key", model=model)
+        available = DOCUMENTED_CLAUDE_CONTEXT_WINDOWS["claude-opus-4-5"] - _context().max_tokens
+
+        with pytest.raises(TokenLimitException) as raised:
+            await adapter.generate_query(_context(schema_context=LARGE_SCHEMA))
+
+        # No note in the exception, and no warning or assumed-window line when the adapter is built
+        assert str(raised.value) == f"Context too large: {raised.value.tokens_used} tokens exceeds limit of {available}"
+        assert not [entry for entry in logs if entry["log_level"] == "warning" or CONTEXT_TABLE_MISS in entry["event"]]
+        assert fake_anthropic.calls("generate") == 0
 
 
 # ── Gemini response guards ─────────────────────────────────────────────────
