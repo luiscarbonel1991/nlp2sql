@@ -536,6 +536,36 @@ nlp2sql benchmark \
   --base-url http://localhost:11434/v1 --model llama3.2
 ```
 
+Each answer has one of three outcomes. It is **valid** when it passes the checks behind
+`is_valid`: the read-only check, the column and semantic context checks, and the LLM review
+when `NLP2SQL_LLM_VALIDATION` is on. The SQL is not executed, so a valid answer can still fail
+on the database, for example one that names a column that does not exist, or return the wrong
+rows. It is **not valid** when it comes back with errors, and **failed** when the call raises.
+For each target the results print the three counts, the first error of the not valid answers,
+the average time over every call, failed ones included, the average confidence the model wrote
+in its answers (0 for a confidence that is missing or not a number), and the tokens of the
+answers that came back. With `-v`, each answer's line gives its outcome, its time and its first
+error. `[OK] <target> completed` is printed only for a target with a valid answer. When two or
+more targets were measured and one gave a valid answer, `[BEST]` names the one with the most
+valid answers, then the lowest average time; the confidence is not used. With the example
+semantic context above, as in `nlp2sql query`, an answer is valid only if it reads
+`daily_channel_metrics`, the canonical table, names `source_category`, the dimension a rule
+requires, and contains the text of the store filter,
+`s.code = 'na_flagship' AND s.region = 'North America'` (case and spacing aside, so with the
+alias `s`). These checks apply to every question, so of the four questions in
+`examples/benchmark_questions.txt` only the first, about the North America flagship store, can
+have a correct answer that is valid. A missing `--questions` file and no target (no
+`--providers`, no `--base-url` and no API key in the environment) are usage errors, with exit
+code 2. A run that completes exits with 0, whatever the outcomes.
+
+`--output-file` writes the results to a JSON file instead of printing them. For each target it
+keeps the keys of earlier releases with their meaning: `successful_queries` still counts every
+answer that came back, valid or not, `failed_queries` counts the calls that raised, and
+`total_time`, `total_tokens`, `confidences` and `avg_confidence` are those of the answers that
+came back. A confidence that is missing or not a number counts as 0, and one written as a
+number in a string, such as `"0.9"`, as that number. `outcomes` holds the three counts,
+`valid`, `not_valid` and `failed`, and `total_time_all_calls` the time of every call.
+
 ### `nlp2sql inspect`
 
 Inspect the schema available to the library:

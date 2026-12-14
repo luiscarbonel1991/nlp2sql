@@ -7,10 +7,12 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, Optional, TextIO
+from typing import Any, Optional, SupportsFloat, TextIO
 from urllib.parse import quote
 
 import click
@@ -228,6 +230,138 @@ def benchmark_targets(
     if base_url:
         targets[ENDPOINT_KEY] = {"provider": "openai", "api_key": api_key, "model": model, "base_url": base_url}
     return targets
+
+
+# What `benchmark -v` prints for each outcome of an answer
+_OUTCOME_LINES = {"valid": ("[OK]", "valid"), "not_valid": ("[WARNING]", "not valid"), "failed": ("[ERROR]", "failed")}
+
+
+def _benchmark_confidence(value: object) -> float:
+    """The confidence the model wrote, as a float: 0 when it is missing or does not convert ("high")."""
+    if isinstance(value, (str, SupportsFloat)):
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return 0.0
+
+
+@dataclass
+class _BenchmarkTarget:
+    """What the answers of one benchmark target came to, counted by outcome.
+
+    Valid: ``validation["is_valid"]`` is true, the answer passed the checks; the SQL is not
+    executed. Not valid: the answer came back with errors. Failed: the call raised.
+    """
+
+    valid: int = 0
+    not_valid: int = 0
+    failed: int = 0
+    # Every call, failed or not. total_time keeps its meaning in --output-file: the answers that came back
+    total_time_all_calls: float = 0
+    total_time: float = 0
+    total_tokens: int = 0
+    confidences: list[float] = field(default_factory=list)
+    first_not_valid_error: str | None = None
+
+    @property
+    def calls(self) -> int:
+        return self.valid + self.not_valid + self.failed
+
+    @property
+    def avg_time(self) -> float:
+        """Over every call, failed or not."""
+        return self.total_time_all_calls / self.calls if self.calls else 0
+
+    @property
+    def avg_confidence(self) -> float:
+        """The confidence the model wrote in the answers that came back, never used to rank."""
+        return sum(self.confidences) / len(self.confidences) if self.confidences else 0
+
+    def record(self, elapsed: float, result: dict[str, Any], failure: Exception | None) -> tuple[str, str | None]:
+        """Count one call; return its outcome and its first error."""
+        self.total_time_all_calls += elapsed
+        if failure is not None:
+            self.failed += 1
+            return "failed", str(failure) or type(failure).__name__
+        # An answer that came back, valid or not: what successful_queries counts
+        self.total_time += elapsed
+        self.total_tokens += result.get("tokens_used") or 0
+        self.confidences.append(_benchmark_confidence(result.get("confidence")))
+        validation = result.get("validation") or {}
+        if validation.get("is_valid"):
+            self.valid += 1
+            return "valid", None
+        self.not_valid += 1
+        errors = validation.get("errors") or []
+        error = str(errors[0]) if errors else None
+        self.first_not_valid_error = self.first_not_valid_error or error
+        return "not_valid", error
+
+    def completed_line(self, label: str) -> str:
+        if self.valid:
+            return f"   [OK] {label} completed"
+        if self.calls and self.failed == self.calls:
+            return f"   [ERROR] {label}: every call failed"
+        return f"   [WARNING] {label} completed with no valid answer"
+
+    def result_lines(self) -> list[str]:
+        rate = f" ({self.valid / self.calls * 100:.1f}%)" if self.calls else ""
+        first_error = f" - first error: {self.first_not_valid_error}" if self.first_not_valid_error else ""
+        return [
+            f"   Valid: {self.valid} of {self.calls}{rate}",
+            f"   Not valid: {self.not_valid}{first_error}",
+            f"   Failed: {self.failed}",
+            f"   ⏱️  Avg response time: {self.avg_time:.2f}s (all {self.calls} calls)",
+            f"   🎯 Avg confidence: {self.avg_confidence:.2f}",
+            f"   [PERF] Total tokens: {self.total_tokens:,}",
+        ]
+
+    def to_json(self) -> dict[str, Any]:
+        """The target's entry in --output-file: the keys of 0.2.4 with their meaning, then the outcomes."""
+        return {
+            "total_time": self.total_time,
+            "total_tokens": self.total_tokens,
+            "successful_queries": self.valid + self.not_valid,
+            "failed_queries": self.failed,
+            "avg_confidence": self.avg_confidence,
+            "confidences": self.confidences,
+            "outcomes": {"valid": self.valid, "not_valid": self.not_valid, "failed": self.failed},
+            "total_time_all_calls": self.total_time_all_calls,
+        }
+
+
+async def _measure_benchmark_target(
+    generate_sql: Callable[..., Awaitable[dict[str, Any]]], questions: list[str], iterations: int, *, verbose: bool
+) -> _BenchmarkTarget:
+    """Ask each question ``iterations`` times; time every call and count its outcome."""
+    target = _BenchmarkTarget()
+    for question in questions:
+        for _ in range(iterations):
+            result: dict[str, Any] = {}
+            failure: Exception | None = None
+            started = time.perf_counter()
+            try:
+                result = await generate_sql(question=question)
+            except Exception as e:
+                failure = e
+            elapsed = time.perf_counter() - started
+            outcome, error = target.record(elapsed, result, failure)
+            if verbose:
+                marker, outcome_text = _OUTCOME_LINES[outcome]
+                detail = f" - {error}" if error else ""
+                click.echo(f"   {marker} '{question}' - {outcome_text} - {elapsed:.2f}s{detail}")
+    return target
+
+
+def _best_benchmark_target(measured: dict[str, _BenchmarkTarget]) -> str | None:
+    """The target with the most valid answers, then the lowest average time.
+
+    None unless two or more targets were measured and one gave a valid answer.
+    """
+    if len(measured) <= 1 or not any(target.valid for target in measured.values()):
+        return None
+    return max(measured, key=lambda name: (measured[name].valid, -measured[name].avg_time))
 
 
 def detect_database_type(database_url: str) -> DatabaseType:
@@ -1111,7 +1245,9 @@ def providers_test(provider, base_url: str | None, model: str | None, api_key: s
 @cli.command()
 @click.option("--database-url", required=True, callback=validate_database_url, help="Database connection URL")
 @click.option("--schema", default="public", help="Database schema name")
-@click.option("--questions", help="File with test questions (one per line)")
+@click.option(
+    "--questions", type=click.Path(exists=True, dir_okay=False), help="File with test questions (one per line)"
+)
 @click.option("--providers", help="Comma-separated list of providers to test")
 @click.option("--base-url", help=f"Also measure that server; alone, only that server. {BASE_URL_HELP}")
 @click.option("--model", help="Model to ask for, with --base-url")
@@ -1153,6 +1289,12 @@ def benchmark(
     """Benchmark different AI providers performance."""
     verbose = ctx.obj.get("verbose", False)
     check_endpoint_options(None, base_url, model, api_key)
+    # The listed providers, else every provider with an API key set, and the --base-url endpoint
+    test_providers = benchmark_targets(providers, base_url, model, api_key)
+    if not test_providers:
+        env_vars = ", ".join(ProviderConfig.API_KEY_ENV_VARS.values())
+        raise click.UsageError(f"No providers configured. Give --providers or --base-url, or set one of: {env_vars}")
+    labels = {name: ENDPOINT_NAME if name == ENDPOINT_KEY else name.title() for name in test_providers}
 
     async def _benchmark():
         filters = parse_schema_filters(schema_filters)
@@ -1171,23 +1313,11 @@ def benchmark(
             "List top products",
         ]
 
-        # Load questions from file or use defaults
+        # Load questions from file (click has checked that it exists) or use defaults
         test_questions = default_questions
         if questions:
-            try:
-                with open(questions) as f:
-                    test_questions = [line.strip() for line in f if line.strip()]
-            except FileNotFoundError:
-                click.echo(f"[ERROR] Questions file not found: {questions}", err=True)
-                return
-
-        # The listed providers, else every provider with an API key set, and the --base-url endpoint
-        test_providers = benchmark_targets(providers, base_url, model, api_key)
-        labels = {name: ENDPOINT_NAME if name == ENDPOINT_KEY else name.title() for name in test_providers}
-
-        if not test_providers:
-            click.echo("[ERROR] No providers configured", err=True)
-            return
+            with open(questions) as f:
+                test_questions = [line.strip() for line in f if line.strip()]
 
         click.echo("🏁 nlp2sql Provider Benchmark")
         click.echo("=" * 35)
@@ -1196,18 +1326,10 @@ def benchmark(
         click.echo(f"🔄 {iterations} iterations each")
         click.echo()
 
-        results = {}
+        results: dict[str, _BenchmarkTarget] = {}
 
         for provider, config_arguments in test_providers.items():
             click.echo(f"🧪 Testing {labels[provider]}...")
-            provider_results = {
-                "total_time": 0,
-                "total_tokens": 0,
-                "successful_queries": 0,
-                "failed_queries": 0,
-                "avg_confidence": 0,
-                "confidences": [],
-            }
 
             try:
                 provider_config = ProviderConfig(**config_arguments)
@@ -1236,38 +1358,13 @@ def benchmark(
                     example_store=example_store,
                 )
 
-                for question in test_questions:
-                    for iteration in range(iterations):
-                        try:
-                            start_time = time.time()
-                            result = await service.generate_sql(
-                                question=question,
-                                database_type=database_type,
-                                semantic_context=semantic_context,
-                            )
-                            end_time = time.time()
-
-                            provider_results["total_time"] += end_time - start_time
-                            provider_results["total_tokens"] += result.get("tokens_used", 0)
-                            provider_results["successful_queries"] += 1
-                            provider_results["confidences"].append(result.get("confidence", 0))
-
-                            if verbose:
-                                click.echo(f"   [OK] '{question}' - {end_time - start_time:.2f}s")
-
-                        except Exception as e:
-                            provider_results["failed_queries"] += 1
-                            if verbose:
-                                click.echo(f"   [ERROR] '{question}' - {e!s}")
-
-                # Calculate averages
-                if provider_results["confidences"]:
-                    provider_results["avg_confidence"] = sum(provider_results["confidences"]) / len(
-                        provider_results["confidences"]
-                    )
-
-                results[provider] = provider_results
-                click.echo(f"   [OK] {labels[provider]} completed")
+                generate_sql = partial(
+                    service.generate_sql, database_type=database_type, semantic_context=semantic_context
+                )
+                results[provider] = await _measure_benchmark_target(
+                    generate_sql, test_questions, iterations, verbose=verbose
+                )
+                click.echo(results[provider].completed_line(labels[provider]))
 
             except Exception as e:
                 click.echo(f"   [ERROR] {labels[provider]} failed: {e!s}")
@@ -1276,28 +1373,23 @@ def benchmark(
         if output_file:
             try:
                 with open(output_file, "w") as f:
-                    json.dump(results, f, indent=2)
+                    json.dump({name: target.to_json() for name, target in results.items()}, f, indent=2)
                 click.echo(f"[OK] Benchmark results saved to {output_file}")
             except Exception as e:
                 click.echo(f"[ERROR] Failed to save results to {output_file}: {e!s}", err=True)
         else:
             click.echo("\n[STATS] Benchmark Results")
             click.echo("=" * 25)
+            click.echo("A valid answer passed the checks; the SQL is not executed.")
 
-            for provider, stats in results.items():
-                total_queries = stats["successful_queries"] + stats["failed_queries"]
-                success_rate = (stats["successful_queries"] / total_queries * 100) if total_queries > 0 else 0
-                avg_time = stats["total_time"] / stats["successful_queries"] if stats["successful_queries"] > 0 else 0
-
+            for provider, target in results.items():
                 click.echo(f"\nAI: {labels[provider]}:")
-                click.echo(f"   [OK] Success rate: {success_rate:.1f}%")
-                click.echo(f"   ⏱️  Avg response time: {avg_time:.2f}s")
-                click.echo(f"   🎯 Avg confidence: {stats['avg_confidence']:.2f}")
-                click.echo(f"   [PERF] Total tokens: {stats['total_tokens']:,}")
+                for line in target.result_lines():
+                    click.echo(line)
 
-            # Find the best performer
-            if results:
-                best_provider = max(results.keys(), key=lambda p: results[p]["avg_confidence"])
+            # Most valid answers, then the lowest average time; never the model's own confidence
+            best_provider = _best_benchmark_target(results)
+            if best_provider:
                 click.echo(f"\n[BEST] Best performer: {labels[best_provider]}")
 
     asyncio.run(_benchmark())
