@@ -287,6 +287,8 @@ result = await nlp.ask(
 )
 ```
 
+This context covers one subject: no question it is used for can be answered without `daily_channel_metrics`. That matters, because `canonical_tables` is also a validation rule: a query that uses none of them is not valid, with the error `Expected one of the canonical tables [...]`, in every execution mode, and with `repair=True` the question is asked again once. For a context that covers a whole database, leave `canonical_tables` empty; [Which Tables Reach the Model](CONFIGURATION.md#which-tables-reach-the-model) says when to use `supporting_tables` instead.
+
 ## Lower-Level Service API
 
 Use the service layer only when you need full control over dependency injection.
