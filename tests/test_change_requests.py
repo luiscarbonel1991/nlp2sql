@@ -16,6 +16,7 @@ from fakes.mcp_tools import call_tools
 from nlp2sql.adapters.default_error_classifier import DefaultErrorClassifier
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
 from nlp2sql.core.entities import DatabaseType
+from nlp2sql.core.sql_safety import is_safe_query
 from nlp2sql.exceptions import SecurityException
 from nlp2sql.services.query_analysis_service import QueryAnalysisService
 
@@ -165,6 +166,42 @@ def test_other_rejections_are_still_retryable(message: str, database_type: Datab
 
     assert info.category != "read_only"
     assert info.retryable is True
+
+
+# Reads that use a write keyword as a name. The read-only check refuses them, and a new
+# query can use another name.
+NAMES = [
+    # "Which store had the biggest drop in sales?"
+    "SELECT s.name, s.last_month - s.this_month AS drop FROM stores s ORDER BY drop DESC",
+    "SELECT 5 AS update",
+    "SELECT t.update FROM t",
+]
+
+
+@pytest.mark.parametrize("database_type", [DatabaseType.POSTGRES, DatabaseType.MYSQL, DatabaseType.REDSHIFT])
+@pytest.mark.parametrize("sql", NAMES)
+def test_a_refused_read_with_a_write_keyword_as_a_name_is_retryable(sql: str, database_type: DatabaseType) -> None:
+    is_safe, reason = is_safe_query(sql, dialect=database_type)
+    assert is_safe is False
+
+    info = DefaultErrorClassifier().classify(f"Query rejected: {reason}", database_type, sql)
+
+    assert info.category == "execution_error"
+    assert info.retryable is True
+
+
+@pytest.mark.parametrize("database_type", [DatabaseType.POSTGRES, DatabaseType.MYSQL, DatabaseType.REDSHIFT])
+@pytest.mark.parametrize(
+    "sql", ["DELETE FROM orders WHERE status = 'cancelled'", "SELECT 1 AS delete; DELETE FROM orders"]
+)
+def test_a_refused_delete_is_still_not_retryable_next_to_an_alias(sql: str, database_type: DatabaseType) -> None:
+    is_safe, reason = is_safe_query(sql, dialect=database_type)
+    assert is_safe is False
+
+    info = DefaultErrorClassifier().classify(f"Query rejected: {reason}", database_type, sql)
+
+    assert info.category == "read_only"
+    assert info.retryable is False
 
 
 def test_a_write_keyword_in_a_comment_counts_under_postgres_rules() -> None:

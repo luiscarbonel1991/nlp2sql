@@ -298,3 +298,98 @@ def test_reads_with_update_or_insert_have_no_write_keyword(sql: str, dialect: ob
 )
 def test_a_real_update_or_insert_still_has_a_write_keyword(sql: str, dialect: object) -> None:
     assert has_write_keyword(sql, dialect=dialect) is True
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        # A model answering "which store had the biggest drop?"
+        ("SELECT s.name, a - b AS drop FROM s ORDER BY drop DESC", None),
+        ("SELECT 5 AS update", None),
+        ("SELECT t.update FROM t", None),
+        ("SELECT drop.col FROM t AS drop", None),
+        ("SELECT name FROM drop.stores", None),
+        ("SELECT store, a - b AS drop FROM s ORDER BY store, drop DESC", None),
+        ("SELECT a - b AS Delete FROM s ORDER BY DELETE", None),
+        ('SELECT a - b AS "drop" FROM s ORDER BY drop DESC', None),
+        ("SELECT a - b AS `drop` FROM s ORDER BY drop DESC", DatabaseType.MYSQL),
+        # An alias from a subquery or a CTE, inside a function call
+        ("SELECT store, MAX(drop) FROM (SELECT store, a - b AS drop FROM s) x GROUP BY store", None),
+        ("WITH c AS (SELECT store, a - b AS drop FROM s) SELECT store, ROUND(drop, 2) FROM c ORDER BY drop DESC", None),
+        ("SELECT a AS update FROM t FOR UPDATE", None),
+    ],
+    ids=[
+        "alias-used-in-order-by",
+        "alias",
+        "qualified-column",
+        "qualified-by-a-table-alias",
+        "qualified-by-a-schema",
+        "alias-after-a-comma",
+        "alias-in-other-cases",
+        "quoted-alias",
+        "backtick-alias-mysql",
+        "alias-of-a-subquery-in-a-call",
+        "alias-of-a-cte-in-a-call",
+        "alias-and-a-row-lock",
+    ],
+)
+def test_a_write_word_used_as_a_name_is_not_a_write_keyword(sql: str, dialect: object) -> None:
+    assert has_write_keyword(sql, dialect=dialect) is False
+    # The read-only check still refuses it: a new query can use another name
+    assert is_safe_query(sql, dialect=dialect)[0] is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("DELETE FROM orders WHERE status = 'cancelled'", None),
+        ("WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone", None),
+        ("SELECT 1; DROP TABLE reviews", None),
+        ("INSERT INTO t SELECT 1 AS update", None),
+        ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = s.x", None),
+        ("INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 1", None),
+        ("CREATE TABLE x AS SELECT 1", None),
+        ("EXPLAIN ANALYZE DELETE FROM t", None),
+        ("UPDATE t SET x = 1", None),
+        ("UPDATE s.t SET x = 1", None),
+        ("DELETE FROM drop.t", None),
+        # The word is an alias too, and a statement starts with it
+        ("DELETE FROM t WHERE id IN (SELECT id AS delete FROM s)", None),
+        ("SELECT 1 AS delete; DELETE FROM t", None),
+        ("SELECT 1 AS update; UPDATE t SET x = 1", DatabaseType.MYSQL),
+        ("SELECT 1 AS delete; EXPLAIN DELETE FROM t", None),
+        ("SELECT 1 AS delete; EXPLAIN ANALYZE DELETE FROM t", None),
+        ("SELECT 1 AS delete; EXPLAIN ANALYSE DELETE FROM t", None),
+        ("SELECT 1 AS delete; EXPLAIN VERBOSE DELETE FROM t", None),
+        ("SELECT 1 AS delete; EXPLAIN (ANALYZE) DELETE FROM t", None),
+        ("SELECT 1 AS delete; WITH d AS (DELETE FROM t RETURNING *) SELECT 1", None),
+        ("WITH d AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT 1 AS delete FROM d", None),
+        ("WITH x AS (SELECT id AS delete FROM t) DELETE FROM t WHERE id IN (SELECT delete FROM x)", None),
+    ],
+    ids=[
+        "delete",
+        "delete-in-a-cte",
+        "second-statement",
+        "insert-of-an-alias",
+        "merge-then-update",
+        "insert-on-conflict-do-update",
+        "create-table-as",
+        "explain-analyze-delete",
+        "update",
+        "update-of-a-qualified-table",
+        "delete-from-a-qualified-table",
+        "delete-with-an-alias-named-delete",
+        "alias-then-delete",
+        "alias-then-update-mysql",
+        "alias-then-explain-delete",
+        "alias-then-explain-analyze-delete",
+        "alias-then-explain-analyse-delete",
+        "alias-then-explain-verbose-delete",
+        "alias-then-explain-options-delete",
+        "alias-then-delete-in-a-cte",
+        "delete-in-a-materialized-cte-then-alias",
+        "alias-in-a-cte-then-delete",
+    ],
+)
+def test_a_write_still_has_a_write_keyword_when_its_word_is_also_a_name(sql: str, dialect: object) -> None:
+    assert has_write_keyword(sql, dialect=dialect) is True

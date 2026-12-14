@@ -584,3 +584,24 @@ class TestRefusedWritesAreNotRepaired:
         assert [attempt["error_category"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_error"]
         assert result["sql"] == "SELECT id FROM orders"
         assert result["validation"]["is_valid"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("database_type", [DatabaseType.POSTGRES, DatabaseType.MYSQL])
+    async def test_a_read_with_a_write_keyword_as_a_name_is_still_repaired(self, database_type: DatabaseType) -> None:
+        # The check refuses the alias drop like a DROP, and the repair can rename it
+        answers = (
+            "SELECT name, last_month - this_month AS drop FROM stores ORDER BY drop DESC",
+            "SELECT name, last_month - this_month AS decline FROM stores ORDER BY decline DESC",
+        )
+        service = _service_with_execution(*answers)
+        service.execution_port.execute_readonly = AsyncMock(side_effect=_execute_like_the_repository)
+
+        result = await service.generate_sql(
+            "Which store had the biggest drop in sales?", database_type, execution_mode="generate_validate_repair"
+        )
+
+        assert service.ai_provider.generate_query.await_count == len(answers)
+        assert service.execution_port.execute_readonly.await_count == len(answers)
+        assert [attempt["error_category"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_error"]
+        assert result["sql"] == answers[1]
+        assert result["validation"]["is_valid"] is True

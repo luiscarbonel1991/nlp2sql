@@ -86,8 +86,9 @@ ALLOWED_QUERY_PREFIXES = ("SELECT", "WITH", "EXPLAIN")
 
 # Statements that change data, the schema or permissions: a query rejected with one of
 # them asked for a write, which no new query can make allowed. has_write_keyword skips
-# the reads that use two of them: row locks such as FOR UPDATE, and MySQL's INSERT()
-# string function.
+# the reads that use two of them, row locks such as FOR UPDATE and MySQL's INSERT()
+# string function, and any of them used as a name: an alias (AS drop), part of a
+# qualified name (t.update) or an alias used again (ORDER BY drop).
 _WRITE_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE")
 _WRITE_KEYWORD = re.compile(rf"\b({'|'.join(_WRITE_KEYWORDS)})\b", re.IGNORECASE)
 
@@ -377,6 +378,36 @@ def _writes(previous: _Token | None, token: _Token, following: _Token | None, di
     return False
 
 
+def _starts_statement(before: _Token | None, previous: _Token | None) -> bool:
+    """Whether a statement can start after the code tokens ``before`` and ``previous``.
+
+    First in the query, after ``;``, after ``)`` (``WITH ... ) DELETE``, ``EXPLAIN (ANALYZE)
+    DELETE``), at the start of a CTE (``AS (DELETE``, ``AS MATERIALIZED (DELETE``) and after
+    EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE. Not after any other ``(``: ``MAX(drop)`` uses
+    a name.
+    """
+    if previous is None or _is_symbol(previous, ";") or _is_symbol(previous, ")"):
+        return True
+    if _is_symbol(previous, "("):
+        return _is_word(before, "AS", "MATERIALIZED")
+    return _is_word(previous, "EXPLAIN", "ANALYZE", "ANALYSE", "VERBOSE")
+
+
+def _is_name(
+    before: _Token | None, previous: _Token | None, token: _Token, following: _Token | None, aliases: set[str]
+) -> bool:
+    """Whether the word ``token`` is used as a name, not as a keyword.
+
+    Part of a qualified name (``t.update``, ``drop.col``), or a word the query defines with
+    AS, where no statement can start: right after AS (``a - b AS drop``) and where it is
+    used again (``ORDER BY drop``). In ``SELECT 1 AS delete; DELETE FROM t`` the second
+    DELETE writes.
+    """
+    if _is_symbol(previous, ".") or _is_symbol(following, "."):
+        return True
+    return token.text.upper() in aliases and not _starts_statement(before, previous)
+
+
 def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
     """Whether the code of ``sql`` has a keyword of a statement that writes.
 
@@ -384,9 +415,14 @@ def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
     way is_safe_query reads a query: a word inside a literal, a quoted name or a comment
     does not count. Nor does UPDATE right after the word FOR or KEY (``SELECT ... FOR
     UPDATE``, ``FOR NO KEY UPDATE``), or, under MySQL rules, INSERT right before ``(``
-    (the ``INSERT()`` string function): those are reads. Text the check cannot read does
-    not count either. A write with none of these keywords, such as ``SELECT ... INTO``
-    or MySQL's ``REPLACE INTO``, has none.
+    (the ``INSERT()`` string function): those are reads. Nor does one of these words used
+    as a name: an alias (``a - b AS drop``), part of a qualified name (``t.update``,
+    ``drop.col``), or a word the query defines with AS, used again where no statement can
+    start (``ORDER BY drop``). A statement can start first, after ``;`` or ``)``, at the
+    start of a CTE (``AS (DELETE``) and after EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE, so
+    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text the check
+    cannot read does not count. A write with none of these keywords, such as
+    ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
 
     Args:
         sql: The SQL query.
@@ -398,10 +434,14 @@ def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
     except _UnreadableQueryError:
         return False
     code = [token for token in tokens if token.kind != "comment"]
-    padded = [None, *code, None]
+    # The names the query gives with AS, quoted or not: ORDER BY drop can use AS "drop"
+    aliases = {
+        name.text.upper() for as_, name in pairwise(code) if _is_word(as_, "AS") and name.kind in ("word", "identifier")
+    }
+    padded = [None, None, *code, None]
     return any(
-        _writes(previous, token, following, rules)
-        for previous, token, following in zip(padded[:-2], code, padded[2:], strict=True)
+        _writes(previous, token, following, rules) and not _is_name(before, previous, token, following, aliases)
+        for before, previous, token, following in zip(padded[:-3], padded[1:-2], code, padded[3:], strict=True)
     )
 
 
