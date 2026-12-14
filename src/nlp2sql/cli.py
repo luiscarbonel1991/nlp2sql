@@ -409,6 +409,25 @@ def resolve_execution_mode(validate: bool, repair: bool) -> str:
     return ExecutionMode.GENERATE_ONLY.value
 
 
+def echo_not_executed(result: dict, *, run_requested: bool) -> None:
+    """The line ``query`` prints when the SQL of ``result`` was not executed.
+
+    It comes last after the verdict, after the change-request warning if there is one.
+    Read from the result, not from the flags: ``metadata["execution_validation"]`` is missing,
+    not enabled, or has ``success`` None. With ``--validate`` an answer can still stop before
+    execution. SQL that was sent to execution and failed or was refused gets no line: its own
+    error, ``Execution failed: ...``, is among the validation errors. The hint to pass
+    ``--validate`` is left out when it was given (or ``--repair``), and for an answer with no
+    SQL (``validation["no_query_reason"]``), which has nothing to run.
+    """
+    execution = (result.get("metadata") or {}).get("execution_validation") or {}
+    if execution.get("enabled") and execution.get("success") is not None:
+        return
+    no_query = (result.get("validation") or {}).get("no_query_reason") is not None
+    hint = "" if run_requested or no_query else " (use --validate to run it)"
+    click.echo(f"[INFO] SQL not executed{hint}")
+
+
 def echo_runtime_metadata(
     result: dict,
     *,
@@ -808,6 +827,7 @@ def query(
                     click.echo(f"[WARNING] SQL validation issues: {validation.get('errors', [])}")
                 if validation.get("change_request_warning"):
                     click.echo(f"[WARNING] {validation['change_request_warning']}")
+                echo_not_executed(result, run_requested=run_validation or repair)
 
             echo_runtime_metadata(
                 result,
