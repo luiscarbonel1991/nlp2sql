@@ -19,10 +19,33 @@ from ._provider_validation import validation_from_json
 
 logger = get_logger(__name__)
 
-# Maximum input tokens per model. Legacy rows are kept so users who pin an
-# older (or retired) model keep an accurate budget.
+# Maximum input tokens per model. A dated snapshot id resolves through the
+# longest key that is a prefix of it, so no key may be a prefix of another key
+# with a different window (a family key such as "claude-opus-4" would be wrong).
 CONTEXT_LIMITS: Dict[str, int] = {
+    # Every model Anthropic's deprecations page lists as active or deprecated on
+    # the Claude API, with its window from the context windows page (both read
+    # on 2026-12-13). 1M is the default on these models: no beta header.
+    "claude-fable-5-2": 1_000_000,
+    "claude-fable-5-1": 1_000_000,
+    "claude-fable-5": 1_000_000,
+    "claude-mythos-5-2": 1_000_000,
+    "claude-mythos-5-1": 1_000_000,
+    "claude-mythos-5": 1_000_000,
+    "claude-mythos-preview": 1_000_000,  # deprecated
+    "claude-opus-5-5": 1_000_000,
+    "claude-opus-5": 1_000_000,
+    "claude-opus-4-8": 1_000_000,
+    "claude-opus-4-7": 1_000_000,
+    "claude-opus-4-6": 1_000_000,
+    "claude-sonnet-5-5": 1_000_000,
     "claude-sonnet-5": 1_000_000,
+    "claude-sonnet-4-6": 1_000_000,
+    "claude-haiku-5-5": 1_000_000,
+    # 200K; their dated snapshot ids resolve by prefix.
+    "claude-haiku-4-5": 200_000,
+    "claude-opus-4-5": 200_000,  # deprecated, retires 2027-01-22
+    # Retired models, kept so users who pin one keep an accurate budget.
     "claude-sonnet-4-20250514": 200_000,
     "claude-opus-4-20250514": 200_000,
     "claude-3-7-sonnet-20250219": 200_000,
@@ -34,7 +57,8 @@ CONTEXT_LIMITS: Dict[str, int] = {
     "claude-2.1": 200_000,
     "claude-2.0": 100_000,
 }
-# Every Claude model since 2.1 has at least a 200K window.
+# Assumed for a model not in CONTEXT_LIMITS: every Claude model since 2.1 has at
+# least a 200K window.
 DEFAULT_CONTEXT_LIMIT = 200_000
 
 
@@ -69,6 +93,8 @@ class AnthropicAdapter(AIProviderPort):
         self._given_max_tokens = max_tokens
         self._given_temperature = temperature
         self._max_context_size = self._resolve_context_limit(self.model)
+        # Named in the TokenLimitException, the one place where the assumed window changes a result
+        self._context_limit_assumed = not self._in_context_table(self.model)
 
         if temperature is not None:
             # INFO, not WARNING: one temperature may be set for every provider (--temperature).
@@ -106,8 +132,13 @@ class AnthropicAdapter(AIProviderPort):
         return self._given_temperature
 
     @staticmethod
+    def _in_context_table(model: str) -> bool:
+        """Whether CONTEXT_LIMITS gives ``model`` its window, by exact match or by prefix."""
+        return any(model.startswith(key) for key in CONTEXT_LIMITS)
+
+    @staticmethod
     def _resolve_context_limit(model: str) -> int:
-        """Exact match, then longest model-family prefix, then a logged fallback."""
+        """Exact match, then longest model-family prefix, then the assumed DEFAULT_CONTEXT_LIMIT."""
         if model in CONTEXT_LIMITS:
             return CONTEXT_LIMITS[model]
         matches = [key for key in CONTEXT_LIMITS if model.startswith(key)]
@@ -120,11 +151,13 @@ class AnthropicAdapter(AIProviderPort):
                 context_limit=CONTEXT_LIMITS[family],
             )
             return CONTEXT_LIMITS[family]
-        logger.warning(
-            "Unknown Anthropic model; using fallback context limit",
+        # INFO, not WARNING: a model missing from the table usually works, and the limit
+        # only matters when it refuses a prompt, whose TokenLimitException names the assumption.
+        logger.info(
+            f"Anthropic model is not in nlp2sql's context table; assuming a {DEFAULT_CONTEXT_LIMIT}-token "
+            "context window for the prompt size check",
             model=model,
             context_limit=DEFAULT_CONTEXT_LIMIT,
-            hint="pin a model listed in anthropic_adapter.CONTEXT_LIMITS or add it",
         )
         return DEFAULT_CONTEXT_LIMIT
 
@@ -387,11 +420,11 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
         available_tokens = max_context - context.max_tokens  # Reserve space for response
 
         if total_tokens > available_tokens:
-            raise TokenLimitException(
-                f"Context too large: {total_tokens} tokens exceeds limit of {available_tokens}",
-                tokens_used=total_tokens,
-                max_tokens=available_tokens,
-            )
+            message = f"Context too large: {total_tokens} tokens exceeds limit of {available_tokens}"
+            if self._context_limit_assumed:
+                assumption = f"a {max_context}-token window was assumed"
+                message += f" ({self.model} is not in nlp2sql's context table; {assumption})"
+            raise TokenLimitException(message, tokens_used=total_tokens, max_tokens=available_tokens)
 
         logger.debug(
             "Token validation passed",
