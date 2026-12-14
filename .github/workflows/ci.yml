@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main, develop]
+  # Whatever the base branch: a pull request based on another pull request's branch runs CI too
   pull_request:
-    branches: [main, develop]
 
 permissions:
   contents: read
@@ -15,9 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The declared floor (requires-python), the version the other jobs use, and the
-        # newer versions the classifiers declare
-        python-version: ['3.11', '3.12', '3.13', '3.14']
+        # From the declared floor (requires-python) to 3.15, the newest Python that uv
+        # installs: uv 0.13.12 downloads it for the documented uvx command on a machine
+        # without Python 3.11 or later. The other jobs use 3.12
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
 
     steps:
     - name: Checkout

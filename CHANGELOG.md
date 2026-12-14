@@ -25,6 +25,11 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The MCP server documentation says to use Python 3.14 on Windows.** The documented `uvx --python ">=3.11"` command can pick Python 3.15, which uv 0.13.12 downloads on a machine with no Python 3.11 or later, and faiss-cpu, a dependency of nlp2sql, has no Windows wheel for Python 3.15 (none up to faiss-cpu 1.16.1), so on Windows the install would have to build faiss-cpu from source. `README.md` and `mcp_server/README.md` now say to write `--python 3.14` there. This was not verified on Windows: it follows from the files faiss-cpu publishes on PyPI. Only the documentation changes. ([#117](https://github.com/luiscarbonel1991/nlp2sql/issues/117))
+- **The example MCP configuration names the Python it needs.** `mcp_server/example_config.json` still started the server with `uvx --from "nlp2sql[mcp]" nlp2sql-mcp`, the command that 0.2.1 replaced in the READMEs, so when uv's default Python is older than 3.11 it did not run the current release. Its arguments now start with `"--python", ">=3.11"`, like the configuration in the READMEs. Only the example changes. ([#117](https://github.com/luiscarbonel1991/nlp2sql/issues/117))
+
 ## [0.2.4] - 2026-12-12
 
 ### Added
