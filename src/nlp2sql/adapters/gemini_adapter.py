@@ -463,6 +463,7 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
     async def validate_query(self, sql: str, schema_context: str) -> Dict[str, Any]:
         """Validate generated SQL query using Gemini."""
+        tokens_used = 0
         try:
             validation_prompt = f"""Validate this SQL query against the provided schema.
 
@@ -494,12 +495,15 @@ Check for:
             )
             response = await self._generate(validation_prompt, config)
 
-            # The tokens are reported so the service can account for every LLM call of a question
+            # The tokens are reported so the service can account for every LLM call of a question,
+            # also when the answer cannot be read: read them before the text, which can raise
             usage = getattr(response, "usage_metadata", None)
-            return validation_from_json(
-                self._strip_code_fence(self._extract_text(response)), getattr(usage, "total_token_count", 0) or 0
-            )
+            tokens_used = getattr(usage, "total_token_count", 0) or 0
+            return validation_from_json(self._strip_code_fence(self._extract_text(response)), tokens_used)
 
         except Exception as e:
             logger.error("Query validation failed", error=str(e))
-            return validation_unavailable(str(e))
+            result = validation_unavailable(str(e))
+            if tokens_used:
+                result["_tokens_used"] = tokens_used
+            return result
