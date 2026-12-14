@@ -2,7 +2,8 @@
 
 import pytest
 
-from nlp2sql.core.sql_safety import apply_row_limit, is_safe_query
+from nlp2sql.core.entities import DatabaseType
+from nlp2sql.core.sql_safety import apply_row_limit, has_statement, is_safe_query
 
 
 @pytest.mark.parametrize(
@@ -126,3 +127,71 @@ def test_literals_comments_and_quoted_names_are_still_allowed(sql):
 )
 def test_row_limit_is_not_hidden_by_comments_or_literals(sql, expected):
     assert apply_row_limit(sql, 100) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("", None),
+        ("  \n\t ", None),
+        ("-- The schema has no weather data", None),
+        ("/* nothing to select */", None),
+        ("-- no weather data\n/* none */\n", None),
+        ("# The schema has no weather data", DatabaseType.MYSQL),
+        ("# no weather data\n-- none", "mariadb"),
+        # Characters that show nothing: PostgreSQL reads them as a name, but they are no SQL
+        ("\u00a0", None),
+        ("\u3000\u2028 \u00a0", None),
+        ("\u200b", None),
+        ("\ufeff-- The schema has no weather data", None),
+        ("\u00a0# no weather data", DatabaseType.MYSQL),
+    ],
+    ids=[
+        "empty",
+        "blank",
+        "dash-comment",
+        "block-comment",
+        "comments",
+        "hash-comment-mysql",
+        "hash-comment-mariadb",
+        "no-break-space",
+        "unicode-spaces",
+        "zero-width-space",
+        "byte-order-mark-and-comment",
+        "no-break-space-and-hash-comment-mysql",
+    ],
+)
+def test_text_with_only_comments_has_no_statement(sql: str, dialect: object) -> None:
+    assert has_statement(sql, dialect=dialect) is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        # Under PostgreSQL rules # is an operator, not a comment
+        ("# The schema has no weather data", None),
+        ("I cannot answer this: the schema has no weather data.", None),
+        # Read as an unterminated string literal: it keeps the path of a query
+        ("I can't answer", None),
+        ("DELETE FROM orders WHERE status = 'cancelled'", None),
+        ("SELECT COUNT(*) FROM users", None),
+        ("-- active users\nSELECT id FROM users", None),
+        ("SELECT 1 # one", DatabaseType.MYSQL),
+        # A byte-order mark joined to a word, and a quoted name, still show something
+        ("\ufeffSELECT 1", None),
+        ('" "', None),
+    ],
+    ids=[
+        "hash-postgres",
+        "prose",
+        "unterminated-quote",
+        "delete",
+        "select",
+        "comment-then-select",
+        "select-mysql",
+        "byte-order-mark-and-select",
+        "quoted-blank-name",
+    ],
+)
+def test_text_with_code_has_a_statement(sql: str, dialect: object) -> None:
+    assert has_statement(sql, dialect=dialect) is True

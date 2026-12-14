@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import NamedTuple
@@ -312,6 +313,34 @@ def _code_text(code: list[_Token], dialect: _Dialect) -> str:
         elif not (dialect.character_set_clause and _is_character_set(previous, token)):
             parts.append(token.text)
     return " ".join(parts)
+
+
+def _shows_something(text: str) -> bool:
+    """Whether ``text`` has a character that is neither whitespace nor a format character."""
+    return any(not ch.isspace() and unicodedata.category(ch) != "Cf" for ch in text)
+
+
+def has_statement(sql: str, *, dialect: object = None) -> bool:
+    """Whether ``sql`` holds anything but whitespace and comments.
+
+    An empty answer, or one with only comments, is not a query: the model wrote no SQL.
+    Characters that show nothing count as whitespace: Unicode spaces such as a no-break
+    space, and format characters such as a zero-width space or a byte-order mark.
+    PostgreSQL reads them as part of a name, but no query is made of them alone.
+    Text the check cannot read, such as ``I can't answer`` (an unterminated literal),
+    counts as a statement, and so does any query that can run.
+
+    Args:
+        sql: The text the model gave as SQL.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query:
+            ``# text`` is a comment under MySQL rules only.
+    """
+    try:
+        tokens = _tokenize(sql, _dialect_of(dialect))
+    except _UnreadableQueryError:
+        return True
+    # The token's text as written: a quoted name keeps its quotes
+    return any(token.kind != "comment" and _shows_something(sql[token.start : token.end]) for token in tokens)
 
 
 def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:

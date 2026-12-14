@@ -531,6 +531,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
             # Validate required fields
             if not isinstance(result, dict) or "sql" not in result:
                 raise ProviderResponseFormatError("Response missing required 'sql' field")
+            # "sql": null is no SQL, like "": the service reports it as no query
+            if result["sql"] is None:
+                result["sql"] = ""
 
             # Set defaults
             result.setdefault("explanation", "")

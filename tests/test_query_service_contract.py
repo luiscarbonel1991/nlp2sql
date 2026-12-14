@@ -8,6 +8,7 @@ from nlp2sql.adapters.default_error_classifier import DefaultErrorClassifier
 from nlp2sql.adapters.default_repair_policy import DefaultRepairPolicy
 from nlp2sql.config.settings import settings
 from nlp2sql.core.entities import DatabaseType
+from nlp2sql.exceptions import SecurityException
 from nlp2sql.ports.ai_provider import QueryResponse
 from nlp2sql.services.query_service import QueryGenerationService
 
@@ -265,3 +266,161 @@ class TestLlmValidationAndTokenUsage:
         assert result["metadata"]["execution_validation"]["success"] is True
         assert result["tokens_used"] == 20
         assert result["metadata"]["token_usage"]["llm_calls"] == 2
+
+
+MODES = ["generate_only", "generate_and_validate", "generate_validate_repair"]
+REASON = "The schema has no weather data."
+NO_QUERY = f"No query: the model did not write SQL for this question: {REASON}"
+
+
+def _service_with_execution(*answers: str | None, explanation: str = REASON) -> QueryGenerationService:
+    """A service that can execute, repair and review: the model gives ``answers`` in turn."""
+    service = _service()
+    service.ai_provider.generate_query = AsyncMock(
+        side_effect=[
+            QueryResponse(sql=sql, explanation=explanation, confidence=0.0, tokens_used=10, provider="fake")
+            for sql in answers
+        ]
+    )
+    service.llm_validation = True
+    service.error_classifier = DefaultErrorClassifier()
+    service.repair_policy = DefaultRepairPolicy(max_attempts=3)
+    service.execution_port = MagicMock()
+    service.execution_port.execute_readonly = AsyncMock(return_value={"row_count": 1, "execution_time_ms": 1.0})
+    return service
+
+
+class TestAnswerWithNoSql:
+    """An answer with no SQL is not a query: not checked, reviewed, executed or repaired."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", MODES)
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "",
+            "  \n\t ",
+            "-- The schema has no weather data",
+            "/* no weather data */",
+            None,
+            "\u00a0",
+            "\ufeff-- The schema has no weather data",
+        ],
+        ids=[
+            "empty",
+            "blank",
+            "dash-comment",
+            "block-comment",
+            "null",
+            "no-break-space",
+            "byte-order-mark-and-comment",
+        ],
+    )
+    async def test_one_call_and_nothing_runs(self, sql: str | None, mode: str) -> None:
+        service = _service_with_execution(sql)
+
+        result = await service.generate_sql(
+            "What was the weather in Madrid yesterday?", DatabaseType.POSTGRES, execution_mode=mode
+        )
+
+        service.ai_provider.generate_query.assert_awaited_once()
+        service.ai_provider.validate_query.assert_not_awaited()
+        service.execution_port.execute_readonly.assert_not_awaited()
+        service._validate_column_names.assert_not_awaited()
+        validation = result["validation"]
+        assert validation["is_valid"] is False
+        assert validation["errors"] == [NO_QUERY]
+        assert validation["no_query_reason"] == REASON
+        assert result["metadata"]["execution_validation"] == {"enabled": mode != "generate_only", "success": None}
+        assert result["metadata"]["repair_attempts"] == []
+        assert result["metadata"]["token_usage"]["llm_calls"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_hash_comment_is_no_sql_under_mysql_rules(self) -> None:
+        service = _service_with_execution("# The schema has no weather data")
+
+        result = await service.generate_sql(
+            "What was the weather in Madrid yesterday?", DatabaseType.MYSQL, execution_mode="generate_validate_repair"
+        )
+
+        service.execution_port.execute_readonly.assert_not_awaited()
+        assert result["validation"]["errors"] == [NO_QUERY]
+
+    @pytest.mark.asyncio
+    async def test_the_reason_is_in_the_errors_without_the_explanation(self) -> None:
+        service = _service_with_execution("")
+
+        result = await service.generate_sql(
+            "What was the weather in Madrid yesterday?", DatabaseType.POSTGRES, include_explanation=False
+        )
+
+        assert result["explanation"] is None
+        assert result["validation"]["errors"] == [NO_QUERY]
+
+    @pytest.mark.asyncio
+    async def test_an_answer_with_no_reason(self) -> None:
+        service = _service_with_execution("", explanation="")
+
+        result = await service.generate_sql("What was the weather in Madrid yesterday?", DatabaseType.POSTGRES)
+
+        assert result["validation"]["errors"] == ["No query: the model did not write SQL for this question"]
+        assert result["validation"]["no_query_reason"] == "The model gave no reason."
+
+    @pytest.mark.asyncio
+    async def test_a_repair_with_no_sql_stops_the_loop(self) -> None:
+        answers = ["SELECT user_name FROM users", ""]
+        service = _service_with_execution(*answers)
+        service.execution_port.execute_readonly = AsyncMock(
+            side_effect=RuntimeError('column "user_name" does not exist')
+        )
+
+        result = await service.generate_sql(
+            "How many users are there?", DatabaseType.POSTGRES, execution_mode="generate_validate_repair"
+        )
+
+        assert service.ai_provider.generate_query.await_count == len(answers)
+        service.execution_port.execute_readonly.assert_awaited_once()
+        assert service.ai_provider.validate_query.await_count == 1
+        assert result["validation"]["errors"] == [NO_QUERY]
+        assert [attempt["type"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_repair"]
+
+    @pytest.mark.asyncio
+    async def test_a_column_retry_with_no_sql_stops_the_loop(self) -> None:
+        answers = ["SELECT user_name FROM users", ""]
+        service = _service_with_execution(*answers)
+        service._validate_column_names = AsyncMock(return_value=["Unknown column: users.user_name"])
+
+        result = await service.generate_sql(
+            "How many users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate"
+        )
+
+        assert service.ai_provider.generate_query.await_count == len(answers)
+        service.execution_port.execute_readonly.assert_not_awaited()
+        assert result["validation"]["errors"] == [NO_QUERY]
+        assert [attempt["type"] for attempt in result["metadata"]["repair_attempts"]] == ["column_retry"]
+
+    @pytest.mark.asyncio
+    async def test_a_no_query_answer_is_not_cached(self) -> None:
+        service = _service_with_execution("")
+        service.cache = MagicMock()
+        service.cache.get = AsyncMock(return_value=None)
+        service.cache.set = AsyncMock()
+
+        await service.generate_sql("What was the weather in Madrid yesterday?", DatabaseType.POSTGRES)
+
+        service.cache.set.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_delete_is_still_not_a_read_only_query(self, mode: str) -> None:
+        service = _service_with_execution(*["DELETE FROM users WHERE is_active = false"] * 4)
+        service.execution_port.execute_readonly = AsyncMock(
+            side_effect=SecurityException("Query rejected: Query contains prohibited operation")
+        )
+
+        result = await service.generate_sql("Remove inactive users", DatabaseType.POSTGRES, execution_mode=mode)
+
+        validation = result["validation"]
+        assert validation["is_valid"] is False
+        assert any("Not a read-only query" in error for error in validation["errors"])
+        assert "no_query_reason" not in validation

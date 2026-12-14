@@ -2,9 +2,12 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from nlp2sql.cli import cli
+from nlp2sql.ports.ai_provider import QueryResponse
+from nlp2sql.services.query_service import QueryGenerationService
 
 
 def _query_output(validation: dict) -> str:
@@ -46,3 +49,49 @@ def test_an_invalid_query_shows_its_errors() -> None:
 
     assert "[OK] SQL validation: Passed" not in output
     assert "Unknown column: users.total" in output
+
+
+REASON = "The schema has no weather data."
+
+
+def _service_answering(sql: str) -> QueryGenerationService:
+    """A real query service whose model answers ``sql`` with REASON as its explanation."""
+    ai_provider = MagicMock()
+    ai_provider.default_max_tokens = None
+    ai_provider.default_temperature = None
+    ai_provider.generate_query = AsyncMock(
+        return_value=QueryResponse(sql=sql, explanation=REASON, confidence=0.0, tokens_used=2, provider="openai")
+    )
+    service = QueryGenerationService(ai_provider=ai_provider, schema_repository=MagicMock())
+    service.schema_manager = MagicMock()
+    service.schema_manager.find_relevant_tables = AsyncMock(return_value=[("users", 0.9)])
+    service.schema_manager.get_optimal_schema_context = AsyncMock(return_value="Table: users\nColumns:\n  - id integer")
+    service.execution_port = MagicMock()
+    service.execution_port.execute_readonly = AsyncMock(side_effect=AssertionError("executed"))
+    return service
+
+
+@pytest.mark.parametrize("options", [[], ["--validate"], ["--repair"]], ids=["generate", "validate", "repair"])
+def test_the_reason_of_an_answer_with_no_sql_is_printed_without_explain(options: list[str]) -> None:
+    service = _service_answering("")
+    with patch("nlp2sql.cli.create_and_initialize_service", new_callable=AsyncMock, return_value=service):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "query",
+                "--database-url",
+                "postgresql://user:pass@localhost:5432/db",
+                "--question",
+                "What was the weather in Madrid yesterday?",
+                "--api-key",
+                "test-key",
+                *options,
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert f"No query: the model did not write SQL for this question: {REASON}" in result.output
+    assert "Not a read-only query" not in result.output
+    assert "Hint: Explanation" not in result.output
+    service.ai_provider.generate_query.assert_awaited_once()
+    service.execution_port.execute_readonly.assert_not_awaited()

@@ -173,6 +173,16 @@ ask_database("List all orders", execute=True, limit=500)
 }
 ```
 
+**Response when the model wrote no SQL** (an empty answer, or only comments, for example because the schema has no data for the question): `no_query_reason` holds the model's reason, and nothing is executed, also with `execute=true`:
+```json
+{
+  "sql": "",
+  "explanation": "The schema has no weather data.",
+  "confidence": 0.0,
+  "no_query_reason": "The schema has no weather data."
+}
+```
+
 ### 2. `explore_schema` - Schema Discovery
 
 Explore database structure to understand available tables and columns.
