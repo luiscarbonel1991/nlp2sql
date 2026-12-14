@@ -25,6 +25,10 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Deprecated
+
+- **`nlp2sql init` and the `--config` option, which no command reads (behavior change).** `init` writes `nplsql.toml` in the current directory, and `--config PATH` takes any path, whether the file exists or not, but no command has ever read either: the provider and the database URL in the file had no effect, and `nlp2sql query` still asked for `--database-url`. The only use of `--config` was `nlp2sql config`, which printed the path back after `Config file:`, and `None` without the option. Both are now hidden from `nlp2sql --help`, and both print a warning on stderr: `--config` with any command, and `init` each time it runs. `nlp2sql config` no longer prints the `Config file:` line. Nothing else changes: `init` still writes the same `nplsql.toml`, and both keep their exit codes, so a script that passes `--config` keeps running. Both will be removed in 0.3.0 ([#140](https://github.com/luiscarbonel1991/nlp2sql/issues/140)); use the environment variables and the command options instead, as [Configuration](docs/CONFIGURATION.md) describes. ([#129](https://github.com/luiscarbonel1991/nlp2sql/issues/129))
+
 ### Fixed
 
 - **The MCP server documentation says to use Python 3.14 on Windows.** The documented `uvx --python ">=3.11"` command can pick Python 3.15, which uv 0.13.12 downloads on a machine with no Python 3.11 or later, and faiss-cpu, a dependency of nlp2sql, has no Windows wheel for Python 3.15 (none up to faiss-cpu 1.16.1), so on Windows the install would have to build faiss-cpu from source. `README.md` and `mcp_server/README.md` now say to write `--python 3.14` there. This was not verified on Windows: it follows from the files faiss-cpu publishes on PyPI. Only the documentation changes. ([#117](https://github.com/luiscarbonel1991/nlp2sql/issues/117))
