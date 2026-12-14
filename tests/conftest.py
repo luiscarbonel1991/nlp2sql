@@ -258,8 +258,9 @@ def generation_environment(
 ) -> Callable[[dict[str, str] | None], None]:
     """Set NLP2SQL_MAX_TOKENS and NLP2SQL_TEMPERATURE as a shell does before a command starts.
 
-    Settings reads the environment once, when nlp2sql is imported, so the CLI and the query
-    service are given Settings read again. Both variables start unset, whatever the shell
+    Settings reads the environment once, when nlp2sql is imported, so the CLI, the query
+    service and ``resolve_max_tokens`` (the budget of questions, ``explain()`` and the LLM
+    review) are given Settings read again. Both variables start unset, whatever the shell
     running the tests exports, and ``isolated_caches`` moves to a directory without a ``.env``.
     Call the fixture's value with the variables to set.
     """
@@ -273,6 +274,7 @@ def generation_environment(
         settings = Settings()
         monkeypatch.setattr("nlp2sql.cli.settings", settings)
         monkeypatch.setattr("nlp2sql.services.query_service.settings", settings)
+        monkeypatch.setattr("nlp2sql.utils.helpers.settings", settings)
 
     set_environment()
     return set_environment

@@ -28,10 +28,15 @@ from ..config.settings import settings
 from ..core.provider_config import ProviderConfig
 from ..exceptions import ProviderException, ProviderRequestError, ProviderResponseFormatError, TokenLimitException
 from ..ports.ai_provider import AIProviderPort, AIProviderType, QueryContext, QueryResponse, validation_unavailable
-from ..utils.helpers import first_not_none
+from ..utils.helpers import first_not_none, resolve_max_tokens
 from ..utils.logger import get_logger
 from ..utils.semantic_prompt import format_semantic_context_lines, format_sql_intent_plan_lines
-from ._provider_errors import TRANSIENT_PROVIDER_ERRORS, call_with_format_retry, classify_provider_error
+from ._provider_errors import (
+    RAISE_MAX_TOKENS,
+    TRANSIENT_PROVIDER_ERRORS,
+    call_with_format_retry,
+    classify_provider_error,
+)
 from ._provider_validation import validation_from_json
 
 logger = get_logger(__name__)
@@ -69,8 +74,6 @@ THINKING_LEVELS: Dict[str, types.ThinkingLevel] = {
 
 # Finish reasons where Gemini withheld the answer; asking again would not help.
 _BLOCKED_FINISH_REASONS = {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
-
-VALIDATION_MAX_TOKENS = 1000
 
 
 class UsageTokens(NamedTuple):
@@ -225,8 +228,8 @@ class GeminiAdapter(AIProviderPort):
         if finish_name == "MAX_TOKENS":
             # An answer cut at max_tokens would be cut again, so it is not retried.
             raise ProviderException(
-                "Gemini response truncated at max_tokens (finish_reason=MAX_TOKENS); "
-                "raise max_tokens (thinking tokens count against the output budget)"
+                f"Gemini response truncated at max_tokens (finish_reason=MAX_TOKENS); {RAISE_MAX_TOKENS} "
+                "(thinking tokens count against the output budget)"
             )
         if finish_name in _BLOCKED_FINISH_REASONS:
             raise ProviderRequestError(f"Gemini blocked the response (finish_reason={finish_name})")
@@ -460,6 +463,7 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
     async def validate_query(self, sql: str, schema_context: str) -> Dict[str, Any]:
         """Validate generated SQL query using Gemini."""
+        tokens_used = 0
         try:
             validation_prompt = f"""Validate this SQL query against the provided schema.
 
@@ -484,17 +488,22 @@ Check for:
 4. Appropriate GROUP BY usage
 5. Proper aggregate function usage"""
 
+            # The budget of a question asked without one of its own: ProviderConfig, else NLP2SQL_MAX_TOKENS
+            _, max_tokens = resolve_max_tokens(provider=self.default_max_tokens)
             config = self._generation_config(
-                "You are a SQL validation expert. Respond with valid JSON only.", VALIDATION_MAX_TOKENS
+                "You are a SQL validation expert. Respond with valid JSON only.", max_tokens
             )
             response = await self._generate(validation_prompt, config)
 
-            # The tokens are reported so the service can account for every LLM call of a question
+            # The tokens are reported so the service can account for every LLM call of a question,
+            # also when the answer cannot be read: read them before the text, which can raise
             usage = getattr(response, "usage_metadata", None)
-            return validation_from_json(
-                self._strip_code_fence(self._extract_text(response)), getattr(usage, "total_token_count", 0) or 0
-            )
+            tokens_used = getattr(usage, "total_token_count", 0) or 0
+            return validation_from_json(self._strip_code_fence(self._extract_text(response)), tokens_used)
 
         except Exception as e:
             logger.error("Query validation failed", error=str(e))
-            return validation_unavailable(str(e))
+            result = validation_unavailable(str(e))
+            if tokens_used:
+                result["_tokens_used"] = tokens_used
+            return result

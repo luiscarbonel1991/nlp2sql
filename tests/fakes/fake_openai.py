@@ -7,8 +7,9 @@ inspect every request the library sends.
 - ``/v1/chat/completions`` answers SQL generation with ``{"sql": fake.sql, ...}`` and
   SQL validation with ``{"is_valid": true, ...}``. ``chat_contents`` queues raw answers
   for the next generation calls (malformed output), ``finish_reason`` sets how they end,
-  and ``validation_content`` replaces the answer to validation calls. Each recorded chat
-  request keeps its ``Authorization`` header.
+  ``validation_content`` replaces the answer to validation calls, and
+  ``validation_finish_reason`` sets how they end (``length`` for a cut review). Each
+  recorded chat request keeps its ``Authorization`` header.
 - ``/v1/embeddings`` returns deterministic bag-of-words vectors (feature hashing), so
   word overlap between a question and a table description gives real similarity.
 """
@@ -49,6 +50,7 @@ class FakeOpenAI:
     chat_contents: list[str] = field(default_factory=list)
     validation_content: str | None = None
     finish_reason: str = "stop"
+    validation_finish_reason: str = "stop"
     requests: list[dict[str, Any]] = field(default_factory=list)
     _server: Optional[ThreadingHTTPServer] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -117,11 +119,11 @@ class FakeOpenAI:
                         fake.chat_status,
                         {"error": {"message": f"fake {fake.chat_status}", "type": "invalid_request_error"}},
                     )
-                finish_reason = "stop"
                 if kind == "validate":
                     content = fake.validation_content
                     if content is None:
                         content = json.dumps({"is_valid": True, "errors": [], "warnings": [], "suggestions": []})
+                    finish_reason = fake.validation_finish_reason
                 else:
                     content = fake._next_generation_content()
                     finish_reason = fake.finish_reason

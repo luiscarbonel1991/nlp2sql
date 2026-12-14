@@ -7,16 +7,22 @@ from typing import Any, Dict, Optional, Tuple
 import tiktoken
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion
+from openai.types.chat.chat_completion import Choice
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ..config.settings import settings
 from ..core.provider_config import ProviderConfig
 from ..exceptions import ProviderException, ProviderResponseFormatError, TokenLimitException
 from ..ports.ai_provider import AIProviderPort, AIProviderType, QueryContext, QueryResponse, validation_unavailable
-from ..utils.helpers import first_not_none
+from ..utils.helpers import first_not_none, resolve_max_tokens
 from ..utils.logger import get_logger
 from ..utils.semantic_prompt import format_semantic_context_lines, format_sql_intent_plan_lines
-from ._provider_errors import TRANSIENT_PROVIDER_ERRORS, call_with_format_retry, classify_provider_error
+from ._provider_errors import (
+    RAISE_MAX_TOKENS,
+    TRANSIENT_PROVIDER_ERRORS,
+    call_with_format_retry,
+    classify_provider_error,
+)
 from ._provider_validation import validation_from_json
 
 logger = get_logger(__name__)
@@ -351,9 +357,12 @@ class OpenAIAdapter(AIProviderPort):
 
     async def validate_query(self, sql: str, schema_context: str) -> Dict[str, Any]:
         """Validate generated SQL query."""
+        tokens_used = 0
         try:
             validation_prompt = self._build_validation_prompt(sql, schema_context)
 
+            # The budget of a question asked without one of its own: ProviderConfig, else NLP2SQL_MAX_TOKENS
+            _, max_tokens = resolve_max_tokens(provider=self.default_max_tokens)
             response = await self._create_completion(
                 [
                     {
@@ -362,16 +371,22 @@ class OpenAIAdapter(AIProviderPort):
                     },
                     {"role": "user", "content": validation_prompt},
                 ],
-                self._completion_kwargs(max_tokens=1000, temperature=0),
+                self._completion_kwargs(max_tokens=max_tokens, temperature=0),
             )
 
-            content = response.choices[0].message.content or ""
-            # The tokens are reported so the service can account for every LLM call of a question
-            return validation_from_json(content, getattr(response.usage, "total_tokens", 0) or 0)
+            # The tokens are reported so the service can account for every LLM call of a question,
+            # also when the answer cannot be read
+            tokens_used = self._total_tokens(response)
+            choice = response.choices[0]
+            self._raise_if_truncated(choice)
+            return validation_from_json(choice.message.content or "", tokens_used)
 
         except Exception as e:
             logger.error("OpenAI query validation failed", error=str(e))
-            return validation_unavailable(str(e))
+            result = validation_unavailable(str(e))
+            if tokens_used:
+                result["_tokens_used"] = tokens_used
+            return result
 
     def _build_prompt(self, context: QueryContext) -> str:
         """Build prompt for query generation."""
@@ -477,17 +492,24 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
 
         return f"{base_prompt} {specific_prompt}"
 
+    @staticmethod
+    def _raise_if_truncated(choice: Choice) -> None:
+        """Raise when the answer was cut at max_tokens: it is not an answer to read.
+
+        Reasoning models can spend the whole budget on reasoning tokens. An answer cut at
+        max_tokens would be cut again, so it is not asked for again.
+        """
+        if choice.finish_reason == "length":
+            raise ProviderException(
+                f"Response truncated at max_tokens (finish_reason=length); {RAISE_MAX_TOKENS}, "
+                "or lower reasoning_effort (reasoning tokens count toward max_tokens)"
+            )
+
     def _parse_response(self, response) -> Dict[str, Any]:
         """Parse OpenAI response."""
         try:
             choice = response.choices[0]
-            if choice.finish_reason == "length":
-                # Reasoning models can spend the whole budget on reasoning tokens. An
-                # answer cut at max_tokens would be cut again, so it is not retried.
-                raise ProviderException(
-                    "Response truncated at max_tokens (finish_reason=length); "
-                    "raise max_tokens or lower reasoning_effort (reasoning tokens count toward max_tokens)"
-                )
+            self._raise_if_truncated(choice)
             message_content = choice.message.content
             if not message_content:
                 raise ProviderResponseFormatError(f"Empty completion (finish_reason={choice.finish_reason})")
