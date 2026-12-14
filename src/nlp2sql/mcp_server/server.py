@@ -272,7 +272,8 @@ async def ask_database(
 
     Returns:
         JSON with SQL query, explanation, confidence, and optionally results. When the
-        model wrote no SQL, no_query_reason says why, and nothing is executed.
+        model wrote no SQL, no_query_reason says why, and nothing is executed. When the
+        question asks to change data, warning says that nothing was changed.
 
     Examples:
         - ask_database("Show me top 10 customers by revenue")
@@ -300,9 +301,13 @@ async def ask_database(
             "confidence": result.get("confidence", 0.0),
             "schema": schema,
         }
-        # The model wrote no SQL: the service says why, and there is nothing to execute
         validation = result.get("validation")
-        no_query_reason = validation.get("no_query_reason") if isinstance(validation, dict) else None
+        validation = validation if isinstance(validation, dict) else {}
+        # The question asks to change data: nlp2sql only reads, so nothing was changed
+        if validation.get("change_request_warning"):
+            response["warning"] = validation["change_request_warning"]
+        # The model wrote no SQL: the service says why, and there is nothing to execute
+        no_query_reason = validation.get("no_query_reason")
         if no_query_reason is not None:
             response["no_query_reason"] = no_query_reason
 

@@ -183,6 +183,17 @@ ask_database("List all orders", execute=True, limit=500)
 }
 ```
 
+**Warning when the question asks to change data:** nlp2sql only runs read-only queries. When the question has `delete`, `remove`, `drop`, `truncate`, `update`, `insert` or `alter` as a word, in any case, the response has a `warning` field, with and without `execute`, whatever SQL came back. A SELECT in place of the change still runs with `execute=true`:
+```json
+{
+  "sql": "SELECT * FROM orders WHERE status = 'cancelled'",
+  "explanation": "Lists the cancelled orders.",
+  "confidence": 0.5,
+  "warning": "The question asks to change data (\"delete\"). nlp2sql only runs read-only queries, so nothing was changed."
+}
+```
+The check reads English words only: it misses a paraphrase such as "Give every barista a 10% raise.", and also matches a noun, as in "the biggest drop in revenue".
+
 ### 2. `explore_schema` - Schema Discovery
 
 Explore database structure to understand available tables and columns.

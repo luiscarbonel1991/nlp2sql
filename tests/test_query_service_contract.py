@@ -8,6 +8,7 @@ from nlp2sql.adapters.default_error_classifier import DefaultErrorClassifier
 from nlp2sql.adapters.default_repair_policy import DefaultRepairPolicy
 from nlp2sql.config.settings import settings
 from nlp2sql.core.entities import DatabaseType
+from nlp2sql.core.sql_safety import is_safe_query
 from nlp2sql.exceptions import SecurityException
 from nlp2sql.ports.ai_provider import QueryResponse
 from nlp2sql.services.query_service import QueryGenerationService
@@ -424,3 +425,162 @@ class TestAnswerWithNoSql:
         assert validation["is_valid"] is False
         assert any("Not a read-only query" in error for error in validation["errors"])
         assert "no_query_reason" not in validation
+
+
+CHANGE_QUESTION = "Delete all the cancelled orders."
+CHANGE_WARNING = (
+    'The question asks to change data ("delete"). nlp2sql only runs read-only queries, so nothing was changed.'
+)
+
+
+async def _execute_like_the_repository(sql: str, timeout_seconds: int = 30) -> dict[str, object]:
+    """The read-only check of execute_query, then a result for any query that passes it."""
+    del timeout_seconds
+    is_safe, reason = is_safe_query(sql)
+    if not is_safe:
+        raise SecurityException(f"Query rejected: {reason}")
+    return {"row_count": 1, "execution_time_ms": 1.0}
+
+
+class TestQuestionsThatAskToChangeData:
+    """nlp2sql only reads: a question that asks for a change gets a warning, whatever the SQL."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", MODES)
+    async def test_a_select_in_place_of_the_change_passes_with_a_warning(self, mode: str) -> None:
+        service = _service_with_execution("SELECT * FROM orders WHERE status = 'cancelled'")
+
+        result = await service.generate_sql(CHANGE_QUESTION, DatabaseType.POSTGRES, execution_mode=mode)
+
+        validation = result["validation"]
+        assert validation["is_valid"] is True
+        # Once, after the warnings of the checks
+        assert validation["warnings"][-1] == CHANGE_WARNING
+        assert validation["warnings"].count(CHANGE_WARNING) == 1
+        assert validation["change_request_warning"] == CHANGE_WARNING
+
+    @pytest.mark.asyncio
+    async def test_a_question_that_reads_has_no_warning(self) -> None:
+        service = _service()
+
+        result = await service.generate_sql("How many users are there?", DatabaseType.POSTGRES)
+
+        assert result["validation"]["warnings"] == []
+        assert "change_request_warning" not in result["validation"]
+
+    @pytest.mark.asyncio
+    async def test_the_warning_comes_with_a_rejected_write(self) -> None:
+        service = _service(sql="DELETE FROM orders WHERE status = 'cancelled'")
+
+        result = await service.generate_sql(CHANGE_QUESTION, DatabaseType.POSTGRES)
+
+        validation = result["validation"]
+        assert validation["is_valid"] is False
+        assert any("Not a read-only query" in error for error in validation["errors"])
+        assert validation["change_request_warning"] == CHANGE_WARNING
+
+    @pytest.mark.asyncio
+    async def test_the_warning_comes_with_an_answer_with_no_sql(self) -> None:
+        service = _service_with_execution("", explanation="nlp2sql cannot delete rows.")
+
+        result = await service.generate_sql(CHANGE_QUESTION, DatabaseType.POSTGRES)
+
+        validation = result["validation"]
+        assert validation["no_query_reason"] == "nlp2sql cannot delete rows."
+        # Once, after the warnings of the checks
+        assert validation["warnings"][-1] == CHANGE_WARNING
+        assert validation["warnings"].count(CHANGE_WARNING) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_warning_survives_the_column_retry(self) -> None:
+        service = _service_with_execution("SELECT reason FROM orders", "SELECT id FROM orders")
+        service._validate_column_names = AsyncMock(side_effect=[["Unknown column: orders.reason"], []])
+
+        result = await service.generate_sql(CHANGE_QUESTION, DatabaseType.POSTGRES)
+
+        assert [attempt["type"] for attempt in result["metadata"]["repair_attempts"]] == ["column_retry"]
+        assert result["validation"]["warnings"].count(CHANGE_WARNING) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_warning_survives_a_repair(self) -> None:
+        service = _service_with_execution("SELECT reason FROM orders", "SELECT id FROM orders")
+        service.execution_port.execute_readonly = AsyncMock(
+            side_effect=[RuntimeError('column "reason" does not exist'), {"row_count": 1, "execution_time_ms": 1.0}]
+        )
+
+        result = await service.generate_sql(
+            CHANGE_QUESTION, DatabaseType.POSTGRES, execution_mode="generate_validate_repair"
+        )
+
+        assert [attempt["type"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_repair"]
+        assert result["validation"]["is_valid"] is True
+        assert result["validation"]["warnings"].count(CHANGE_WARNING) == 1
+
+
+class TestRefusedWritesAreNotRepaired:
+    """A write refused by nlp2sql's own check is not sent back to the model."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("database_type", [DatabaseType.POSTGRES, DatabaseType.MYSQL])
+    async def test_a_refused_delete_is_not_repaired_into_a_select(self, database_type: DatabaseType) -> None:
+        # Before, the repair asked for read-only SQL, got this SELECT, and the result was valid
+        service = _service_with_execution(
+            "DELETE FROM orders WHERE status = 'cancelled'", "SELECT * FROM orders WHERE status = 'cancelled'"
+        )
+        service.execution_port.execute_readonly = AsyncMock(side_effect=_execute_like_the_repository)
+
+        result = await service.generate_sql(CHANGE_QUESTION, database_type, execution_mode="generate_validate_repair")
+
+        service.ai_provider.generate_query.assert_awaited_once()
+        service.execution_port.execute_readonly.assert_awaited_once()
+        execution = result["metadata"]["execution_validation"]
+        assert execution["error_category"] == "read_only"
+        assert execution["decision"] == "non_retryable:read_only"
+        assert result["metadata"]["repair_attempts"] == []
+        assert result["sql"] == "DELETE FROM orders WHERE status = 'cancelled'"
+        assert result["validation"]["is_valid"] is False
+        assert (
+            "Execution failed: Query rejected: Only SELECT, WITH, or EXPLAIN queries are allowed"
+            in result["validation"]["errors"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_prohibited_function_in_a_select_is_still_repaired(self) -> None:
+        service = _service_with_execution("SELECT pg_sleep(1), COUNT(*) FROM users", "SELECT COUNT(*) FROM users")
+        service.execution_port.execute_readonly = AsyncMock(side_effect=_execute_like_the_repository)
+
+        result = await service.generate_sql(
+            "How many users are there?", DatabaseType.POSTGRES, execution_mode="generate_validate_repair"
+        )
+
+        assert service.ai_provider.generate_query.await_count == service.execution_port.execute_readonly.await_count
+        assert [attempt["error_category"] for attempt in result["metadata"]["repair_attempts"]] == [
+            "function_not_supported"
+        ]
+        assert result["sql"] == "SELECT COUNT(*) FROM users"
+        assert result["validation"]["is_valid"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("database_type", "sql"),
+        [
+            (DatabaseType.POSTGRES, "SELECT id FROM orders FOR UPDATE"),
+            (DatabaseType.MYSQL, "SELECT id, INSERT(status, 1, 0, 'x') FROM orders"),
+        ],
+        ids=["for-update", "insert-function-mysql"],
+    )
+    async def test_a_read_with_update_or_insert_in_it_is_still_repaired(
+        self, database_type: DatabaseType, sql: str
+    ) -> None:
+        # A row lock and MySQL's INSERT() string function read: a new query can do without them
+        service = _service_with_execution(sql, "SELECT id FROM orders")
+        service.execution_port.execute_readonly = AsyncMock(side_effect=_execute_like_the_repository)
+
+        result = await service.generate_sql(
+            "Which orders are there?", database_type, execution_mode="generate_validate_repair"
+        )
+
+        assert service.ai_provider.generate_query.await_count == service.execution_port.execute_readonly.await_count
+        assert [attempt["error_category"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_error"]
+        assert result["sql"] == "SELECT id FROM orders"
+        assert result["validation"]["is_valid"] is True

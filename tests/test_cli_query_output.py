@@ -95,3 +95,71 @@ def test_the_reason_of_an_answer_with_no_sql_is_printed_without_explain(options:
     assert "Hint: Explanation" not in result.output
     service.ai_provider.generate_query.assert_awaited_once()
     service.execution_port.execute_readonly.assert_not_awaited()
+
+
+CHANGE_WARNING = (
+    'The question asks to change data ("delete"). nlp2sql only runs read-only queries, so nothing was changed.'
+)
+
+
+def _lines(output: str) -> list[str]:
+    return output.splitlines()
+
+
+def test_the_change_request_warning_follows_passed() -> None:
+    output = _query_output(
+        {"is_valid": True, "errors": [], "warnings": [CHANGE_WARNING], "change_request_warning": CHANGE_WARNING}
+    )
+
+    lines = _lines(output)
+    passed = lines.index("[OK] SQL validation: Passed")
+    assert lines[passed + 1] == f"[WARNING] {CHANGE_WARNING}"
+
+
+def test_the_change_request_warning_follows_the_errors() -> None:
+    output = _query_output(
+        {
+            "is_valid": False,
+            "errors": ["Not a read-only query: Only SELECT, WITH, or EXPLAIN queries are allowed"],
+            "warnings": [CHANGE_WARNING],
+            "change_request_warning": CHANGE_WARNING,
+        }
+    )
+
+    lines = _lines(output)
+    issues = next(index for index, line in enumerate(lines) if line.startswith("[WARNING] SQL validation issues:"))
+    assert lines[issues + 1] == f"[WARNING] {CHANGE_WARNING}"
+
+
+def test_other_warnings_are_still_not_printed() -> None:
+    output = _query_output(
+        {"is_valid": True, "errors": [], "warnings": ["Prefer GETDATE() or CURRENT_DATE in Redshift."]}
+    )
+
+    assert "[WARNING]" not in output
+    assert "GETDATE" not in output
+
+
+@pytest.mark.parametrize("options", [[], ["--validate"]], ids=["generate", "validate"])
+def test_a_select_for_a_question_that_asks_to_delete_passes_with_the_warning(options: list[str]) -> None:
+    service = _service_answering("SELECT id FROM users WHERE id = 1")
+    service.execution_port.execute_readonly = AsyncMock(return_value={"row_count": 1, "execution_time_ms": 1.0})
+    with patch("nlp2sql.cli.create_and_initialize_service", new_callable=AsyncMock, return_value=service):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "query",
+                "--database-url",
+                "postgresql://user:pass@localhost:5432/db",
+                "--question",
+                "Delete user 1",
+                "--api-key",
+                "test-key",
+                *options,
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    lines = _lines(result.output)
+    passed = lines.index("[OK] SQL validation: Passed")
+    assert lines[passed + 1] == f"[WARNING] {CHANGE_WARNING}"

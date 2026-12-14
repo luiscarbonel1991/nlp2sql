@@ -84,6 +84,13 @@ MYSQL_DANGEROUS_SQL_FUNCTIONS = [
 
 ALLOWED_QUERY_PREFIXES = ("SELECT", "WITH", "EXPLAIN")
 
+# Statements that change data, the schema or permissions: a query rejected with one of
+# them asked for a write, which no new query can make allowed. has_write_keyword skips
+# the reads that use two of them: row locks such as FOR UPDATE, and MySQL's INSERT()
+# string function.
+_WRITE_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE")
+_WRITE_KEYWORD = re.compile(rf"\b({'|'.join(_WRITE_KEYWORDS)})\b", re.IGNORECASE)
+
 MAX_QUERY_ROWS = 1000
 DEFAULT_QUERY_ROWS = 100
 
@@ -112,6 +119,8 @@ class _Dialect:
     comments_that_run: tuple[str, ...] = ()
     # CHARACTER SET names an encoding (CAST(x AS CHAR CHARACTER SET utf8mb4)); it sets nothing
     character_set_clause: bool = False
+    # INSERT(str, pos, len, newstr) is a string function
+    insert_function: bool = False
 
 
 _POSTGRES = _Dialect(patterns=tuple(DANGEROUS_SQL_PATTERNS), functions=frozenset(DANGEROUS_SQL_FUNCTIONS))
@@ -125,6 +134,7 @@ _MYSQL = _Dialect(
     dash_comment_needs_space=True,
     comments_that_run=("/*!", "/*M!", "/*+"),
     character_set_clause=True,
+    insert_function=True,
 )
 
 
@@ -341,6 +351,58 @@ def has_statement(sql: str, *, dialect: object = None) -> bool:
         return True
     # The token's text as written: a quoted name keeps its quotes
     return any(token.kind != "comment" and _shows_something(sql[token.start : token.end]) for token in tokens)
+
+
+def _is_word(token: _Token | None, *words: str) -> bool:
+    return token is not None and token.kind == "word" and token.text.upper() in words
+
+
+def _is_symbol(token: _Token | None, symbol: str) -> bool:
+    return token is not None and token.kind == "symbol" and token.text == symbol
+
+
+def _writes(previous: _Token | None, token: _Token, following: _Token | None, dialect: _Dialect) -> bool:
+    """Whether the code token ``token`` has a write keyword that is not part of a read."""
+    if token.kind != "word":
+        return False
+    for match in _WRITE_KEYWORD.finditer(token.text):
+        keyword = match.group(1).upper()
+        # SELECT ... FOR UPDATE and FOR NO KEY UPDATE lock rows, they do not change them
+        if keyword == "UPDATE" and _is_word(previous, "FOR", "KEY"):
+            continue
+        # MySQL's INSERT(str, pos, len, newstr) returns a string
+        if keyword == "INSERT" and dialect.insert_function and _is_symbol(following, "("):
+            continue
+        return True
+    return False
+
+
+def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
+    """Whether the code of ``sql`` has a keyword of a statement that writes.
+
+    INSERT, UPDATE, DELETE, MERGE, DROP, TRUNCATE, ALTER, CREATE, GRANT or REVOKE, read the
+    way is_safe_query reads a query: a word inside a literal, a quoted name or a comment
+    does not count. Nor does UPDATE right after the word FOR or KEY (``SELECT ... FOR
+    UPDATE``, ``FOR NO KEY UPDATE``), or, under MySQL rules, INSERT right before ``(``
+    (the ``INSERT()`` string function): those are reads. Text the check cannot read does
+    not count either. A write with none of these keywords, such as ``SELECT ... INTO``
+    or MySQL's ``REPLACE INTO``, has none.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    rules = _dialect_of(dialect)
+    try:
+        tokens = _tokenize(sql, rules)
+    except _UnreadableQueryError:
+        return False
+    code = [token for token in tokens if token.kind != "comment"]
+    padded = [None, *code, None]
+    return any(
+        _writes(previous, token, following, rules)
+        for previous, token, following in zip(padded[:-2], code, padded[2:], strict=True)
+    )
 
 
 def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:

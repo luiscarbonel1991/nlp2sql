@@ -335,6 +335,8 @@ class QueryGenerationService:
                     f"Execution failed: {execution_validation.get('error') or 'unknown error'}"
                 )
                 validation_result["is_valid"] = False
+            # After the pipeline, whatever the SQL: it survives the column retry and the repairs
+            self._warn_on_change_request(question, validation_result)
 
             result_metadata = {
                 **(response.metadata or {}),
@@ -725,6 +727,17 @@ class QueryGenerationService:
             validation_result["is_valid"] = False
 
         return validation_result
+
+    def _warn_on_change_request(self, question: str, validation_result: dict[str, Any]) -> None:
+        """Warn when the question asks to change data. ``is_valid`` does not change.
+
+        ``change_request_warning`` holds the warning, which is also in ``warnings``, so the
+        CLI and the MCP tool ``ask_database`` can show it without reading every warning.
+        """
+        warning = self.query_analysis_service.change_request_warning(question)
+        if warning:
+            validation_result["warnings"].append(warning)
+            validation_result["change_request_warning"] = warning
 
     async def _find_relevant_examples(
         self,

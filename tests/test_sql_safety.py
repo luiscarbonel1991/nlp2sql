@@ -3,7 +3,7 @@
 import pytest
 
 from nlp2sql.core.entities import DatabaseType
-from nlp2sql.core.sql_safety import apply_row_limit, has_statement, is_safe_query
+from nlp2sql.core.sql_safety import apply_row_limit, has_statement, has_write_keyword, is_safe_query
 
 
 @pytest.mark.parametrize(
@@ -195,3 +195,106 @@ def test_text_with_only_comments_has_no_statement(sql: str, dialect: object) -> 
 )
 def test_text_with_code_has_a_statement(sql: str, dialect: object) -> None:
     assert has_statement(sql, dialect=dialect) is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO orders (id) VALUES (1)",
+        "update stores SET name = 'x'",
+        "DELETE FROM orders WHERE status = 'cancelled'",
+        "MERGE INTO orders USING staged ON orders.id = staged.id WHEN MATCHED THEN DELETE",
+        "DROP TABLE reviews",
+        "TRUNCATE reviews",
+        "ALTER TABLE orders ADD COLUMN note text",
+        "CREATE TABLE copy AS SELECT * FROM orders",
+        "GRANT SELECT ON orders TO public",
+        "REVOKE SELECT ON orders FROM public",
+        "SELECT * FROM reviews ORDER BY created_at DESC LIMIT 5; DROP TABLE reviews",
+        "WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone",
+    ],
+)
+def test_statements_that_write_have_a_write_keyword(sql: str) -> None:
+    assert has_write_keyword(sql) is True
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("SELECT pg_sleep(1)", None),
+        ("SELECT id FROM orders WHERE note = 'please DELETE my account'", None),
+        ('SELECT "update", "drop" FROM audit_log', None),
+        ("SELECT id FROM orders -- DELETE later", None),
+        ("SELECT id FROM orders /* DROP TABLE orders */", None),
+        ("SELECT deleted_at, updated_by FROM orders", None),
+        ("SELECT id FROM orders # DELETE later", DatabaseType.MYSQL),
+        ("SELECT id INTO copy FROM orders", None),
+        # Unterminated: what is code and what is a literal cannot be told
+        ("DELETE FROM orders WHERE note = 'open", None),
+        ("", None),
+    ],
+    ids=[
+        "prohibited-function",
+        "literal",
+        "quoted-names",
+        "dash-comment",
+        "block-comment",
+        "longer-words",
+        "hash-comment-mysql",
+        "select-into",
+        "unreadable",
+        "empty",
+    ],
+)
+def test_reads_and_unreadable_text_have_no_write_keyword(sql: str, dialect: object) -> None:
+    assert has_write_keyword(sql, dialect=dialect) is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        # Row locks: UPDATE after FOR or KEY
+        ("SELECT * FROM orders FOR UPDATE", None),
+        ("SELECT * FROM orders WHERE id = 1 for no key update", None),
+        ("SELECT id FROM orders FOR /* lock */ UPDATE OF orders NOWAIT", None),
+        ("SELECT * FROM orders FOR UPDATE", DatabaseType.MYSQL),
+        # MySQL's INSERT(str, pos, len, newstr) string function
+        ("SELECT INSERT(name, 1, 0, 'x') FROM products", DatabaseType.MYSQL),
+        ("SELECT insert /* at 1 */ (name, 1, 0, 'x') FROM products", "mariadb"),
+    ],
+    ids=[
+        "for-update",
+        "for-no-key-update",
+        "for-update-after-a-comment",
+        "for-update-mysql",
+        "insert-function-mysql",
+        "insert-function-mariadb",
+    ],
+)
+def test_reads_with_update_or_insert_have_no_write_keyword(sql: str, dialect: object) -> None:
+    assert has_write_keyword(sql, dialect=dialect) is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("SELECT id FROM orders FOR UPDATE; UPDATE orders SET status = 'done'", None),
+        ("UPDATE orders SET status = 'done' WHERE id IN (SELECT id FROM orders FOR UPDATE)", None),
+        # KEY UPDATE, but the INSERT counts
+        ("INSERT INTO orders (id) VALUES (1) ON DUPLICATE KEY UPDATE id = 1", DatabaseType.MYSQL),
+        ("INSERT stores (name) VALUES ('Madrid')", DatabaseType.MYSQL),
+        ("INSERT INTO products (name) SELECT INSERT(name, 1, 0, 'x') FROM products", DatabaseType.MYSQL),
+        # PostgreSQL has no INSERT() function
+        ("SELECT INSERT(name, 1, 0, 'x') FROM products", None),
+    ],
+    ids=[
+        "update-after-a-row-lock",
+        "update-with-a-row-lock",
+        "insert-on-duplicate-key-update-mysql",
+        "insert-without-into-mysql",
+        "insert-of-the-insert-function-mysql",
+        "insert-call-postgres",
+    ],
+)
+def test_a_real_update_or_insert_still_has_a_write_keyword(sql: str, dialect: object) -> None:
+    assert has_write_keyword(sql, dialect=dialect) is True
