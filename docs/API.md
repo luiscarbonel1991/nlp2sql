@@ -404,6 +404,18 @@ Only rate-limit and unavailable errors are retried with backoff; authentication 
 errors fail on the first attempt. An answer that is not the expected JSON is asked for again
 once, without waiting, and `tokens_used` counts both answers. An answer cut off at `max_tokens`
 is not asked for again: it fails with a `ProviderException` that says to raise `max_tokens`.
+An Anthropic answer cut off at the model's context window
+(`stop_reason=model_context_window_exceeded`, Claude 4.5 and later) is not asked for again
+either, since the same prompt would leave the same room: it fails with a `TokenLimitException`,
+the exception raised before the call for a prompt that is too large, but after a call that was
+made and billed. Its `tokens_used` is the prompt's input tokens as Anthropic counted them, and
+its `max_tokens` the model's context limit minus the request's `max_tokens`. The check before
+the call estimates 4 characters per token, so a prompt that passes it can still fill the window.
+Raising `max_tokens` does not help: send a smaller prompt, for example with a lower
+`NLP2SQL_MAX_SCHEMA_TOKENS` or schema filters, or use a model with a larger context window. An
+Anthropic answer that stops with `pause_turn`, `tool_use` or `stop_sequence`, which nlp2sql does
+not expect because it sends no tools and no stop sequences, fails with a `ProviderException` and
+is not asked for again. `validate()` reports both cases as `LLM validation unavailable: ...`.
 Queries that are not read-only come back with `is_valid=False` and are never executed.
 
 ## CLI Reference

@@ -5,7 +5,8 @@ invalid API key took about 8 seconds to surface, and Anthropic/Gemini built
 TokenLimitException without its required arguments (a TypeError, also retried).
 
 Output that is not the expected JSON is asked for again once, without waiting, and the
-tokens of both answers are reported. An answer cut at max_tokens is not asked for again.
+tokens of both answers are reported. An answer cut at max_tokens, or by Anthropic at the
+context window, is not asked for again.
 """
 
 import socket
@@ -225,7 +226,14 @@ async def test_anthropic_asks_again_once_and_counts_both_answers():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stop_reason", "error", "match"),
-    [("max_tokens", ProviderException, "max_tokens"), ("refusal", ProviderRequestError, "declined")],
+    [
+        ("max_tokens", ProviderException, "max_tokens"),
+        ("refusal", ProviderRequestError, "declined"),
+        ("model_context_window_exceeded", TokenLimitException, "context window"),
+        ("pause_turn", ProviderException, "stop_reason=pause_turn"),
+        ("tool_use", ProviderException, "stop_reason=tool_use"),
+        ("stop_sequence", ProviderException, "stop_reason=stop_sequence"),
+    ],
 )
 async def test_anthropic_truncated_or_refused_output_is_not_asked_for_again(stop_reason, error, match):
     adapter = AnthropicAdapter(api_key="test-key")

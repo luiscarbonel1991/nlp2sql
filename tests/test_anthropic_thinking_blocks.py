@@ -19,7 +19,7 @@ from fakes.fake_anthropic import FakeAnthropic
 
 from nlp2sql.adapters._provider_errors import FORMAT_RETRY_ATTEMPTS
 from nlp2sql.adapters.anthropic_adapter import AnthropicAdapter
-from nlp2sql.exceptions import ProviderException, ProviderRequestError, ProviderResponseFormatError
+from nlp2sql.exceptions import ProviderException, ProviderRequestError, ProviderResponseFormatError, TokenLimitException
 from nlp2sql.ports.ai_provider import QueryContext
 
 SQL = "SELECT COUNT(*) FROM users"
@@ -30,6 +30,11 @@ TOKENS = 15
 TRUNCATED = "Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens"
 DECLINED = "Claude declined to answer (stop_reason=refusal)"
 ONLY_THINKING = "Response has no text (stop_reason=end_turn, block types: thinking)"
+CONTEXT_WINDOW = (
+    "Claude reached the model's context window before finishing the answer "
+    "(stop_reason=model_context_window_exceeded, 10 input tokens); send a smaller prompt, for example "
+    "with a lower NLP2SQL_MAX_SCHEMA_TOKENS, or use a model with a larger context window"
+)
 
 
 def _thinking(text: str = "") -> SimpleNamespace:
@@ -136,7 +141,11 @@ async def test_generation_asks_again_after_an_answer_with_only_thinking() -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stop_reason", "error", "message"),
-    [("max_tokens", ProviderException, TRUNCATED), ("refusal", ProviderRequestError, DECLINED)],
+    [
+        ("max_tokens", ProviderException, TRUNCATED),
+        ("refusal", ProviderRequestError, DECLINED),
+        ("model_context_window_exceeded", TokenLimitException, CONTEXT_WINDOW),
+    ],
 )
 async def test_generation_cut_or_refused_while_thinking_keeps_its_error(
     stop_reason: str, error: type[ProviderException], message: str
@@ -188,7 +197,13 @@ async def test_validation_reads_the_verdict_after_several_thinking_blocks() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stop_reason", "reason"), [("end_turn", ONLY_THINKING), ("max_tokens", TRUNCATED), ("refusal", DECLINED)]
+    ("stop_reason", "reason"),
+    [
+        ("end_turn", ONLY_THINKING),
+        ("max_tokens", TRUNCATED),
+        ("refusal", DECLINED),
+        ("model_context_window_exceeded", CONTEXT_WINDOW),
+    ],
 )
 async def test_validation_without_a_text_block_is_not_an_approval(stop_reason: str, reason: str) -> None:
     adapter = _adapter(_message([_thinking()], stop_reason))
@@ -199,6 +214,7 @@ async def test_validation_without_a_text_block_is_not_an_approval(stop_reason: s
     assert result["llm_validation_error"] == reason
     # The call was made: its tokens still count
     assert result["_tokens_used"] == TOKENS
+    assert adapter.client.messages.create.call_count == 1
 
 
 # ── The blocks the real SDK builds ─────────────────────────────────────────
