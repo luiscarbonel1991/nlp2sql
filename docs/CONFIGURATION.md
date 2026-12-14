@@ -247,9 +247,33 @@ nlp2sql query \
 The schema sent with a question depends on the size of the schema.
 
 - A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole. Nothing has to be configured for the model to see every table. Semantic context is then for what the schema cannot say: how a metric is computed, which filter always applies, which of two similar tables is the right one.
-- A larger schema is cut by relevance to the question, and a question often needs a table it does not name. The names in `canonical_tables`, and the first three of `supporting_tables`, are added to the search for relevant tables. Put the tables a domain cannot be answered without in `canonical_tables`, and use `schema_filters` to leave out the tables that are never queried.
+- A larger schema is cut by relevance to the question, and a question often needs a table it does not name. The names in `canonical_tables`, and the first three of `supporting_tables`, are added to the search for relevant tables. In a context for one subject, put the tables that subject cannot be answered without in `canonical_tables`. With any context, or none, use `schema_filters` (in `connect()`, or `--schema-filters` in the CLI) to leave out the tables that are never queried; see [Schema Filters](#schema-filters).
 
 A metric with its expression, such as `"expression": "SUM(order_items.line_total)"`, tells the model where the value is. The name of the metric alone does not.
+
+#### `canonical_tables` Is Also a Validation Rule
+
+`canonical_tables` does more than add tables to the search: a query that uses none of them is not valid, also when the question is about another table and the rows are right. `is_valid` is False, and `validation["errors"]` holds an error such as `Expected one of the canonical tables ['orders', 'order_items'], but SQL used ['stores'].`, which `nlp2sql query` prints after `[WARNING] SQL validation issues:`. This happens in every execution mode, and the SQL is still returned; with `--validate`, or `validate=True` in `ask()`, it is still run. With `--repair`, or `repair=True`, the question is asked again once, with the error and a request to use the preferred tables, which are the `canonical_tables`. `supporting_tables` are not checked.
+
+The check reads the table name that follows each `FROM` and `JOIN` in the SQL, drops the schema from it, and compares the result with the names in `canonical_tables` exactly, case included. Write the names as the SQL writes the tables: with `orders` in `canonical_tables`, `FROM public.orders` matches, but `FROM Orders` does not, even on a database that reads it as `orders`. The schema is dropped on the SQL side only, so a name with its schema, such as `public.orders`, never matches: with `canonical_tables=["public.orders"]`, no query is valid. A table is also missed when it is listed after a comma in `FROM` or written in backticks (`` `orders` ``), since those are not read, or written as `"public"."orders"`, which is read as `"orders`. The error shows the names the check read, as in `but SQL used ['Orders']`, or `['none']` when it read none.
+
+Use `canonical_tables` for a context that covers one subject, such as the `daily_channel_metrics` examples in [`examples/ecommerce_semantic_context.json`](../examples/ecommerce_semantic_context.json) and [API.md](API.md#semantic-context), where no question of the context can be answered without one of those tables.
+
+For a context that covers a whole database, leave `canonical_tables` empty:
+
+- When the schema fits in `NLP2SQL_MAX_SCHEMA_TOKENS` (8000 by default), every table is sent anyway, so there is nothing to add to the search.
+- When it does not fit, list the tables in `supporting_tables` instead. Only the first three are added to the search, so put the most needed first. Leaving out the tables that are never queried with `schema_filters` helps too: with fewer tables, the schema may fit.
+
+For example, a context for a whole e-commerce database whose schema does not fit:
+
+```json
+{
+  "supporting_tables": ["orders", "order_items", "products", "stores", "customers"],
+  "metric_definitions": [
+    {"name": "revenue", "description": "Revenue from order lines.", "expression": "SUM(order_items.line_total)"}
+  ]
+}
+```
 
 ## Few-Shot Example Guidance
 
@@ -327,10 +351,11 @@ The runtime has three practical execution modes.
 | `generate_and_validate` | safe validation of generated SQL against a readonly execution target |
 | `generate_validate_repair` | production-like usage where repair is worth the extra latency |
 
-Every mode checks column names, dialect rules, semantic rules and that the query is read-only,
-without extra LLM calls. An additional LLM review of the generated SQL is off by default: it
-doubles the latency of each question, and executing the query against the database gives a
-stronger signal. Turn it on with `connect(..., llm_validation=True)`,
+Every mode checks column names, dialect rules, semantic rules (among them
+[`canonical_tables`](#canonical_tables-is-also-a-validation-rule)) and that the query is
+read-only, without extra LLM calls. An additional LLM review of the generated SQL is off
+by default: it doubles the latency of each question, and executing the query against the
+database gives a stronger signal. Turn it on with `connect(..., llm_validation=True)`,
 `NLP2SQL_LLM_VALIDATION=true` or `nlp2sql query --llm-validation`.
 
 A review that cannot be done is not an approval. If the call fails, or the model's answer
