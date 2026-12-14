@@ -78,7 +78,14 @@ export NLP2SQL_EXAMPLES_DIR=/data/nlp2sql/examples
 export NLP2SQL_EMBEDDING_MODEL=all-MiniLM-L6-v2
 ```
 
-The embedding provider is not set by an environment variable. `connect()` uses OpenAI embeddings when `provider` is a `ProviderConfig` for OpenAI itself (no `base_url`), and otherwise local embeddings when `nlp2sql[embeddings-local]` is installed, or none. To choose, pass `embedding_provider_type="local"` or `"openai"` to `connect()`, or `--embedding-provider` to `nlp2sql query`.
+The embedding provider is not set by an environment variable. `connect()` uses OpenAI embeddings when `provider` is a `ProviderConfig` for OpenAI itself (no `base_url`), and otherwise local embeddings when `nlp2sql[embeddings-local]` is installed, or none. To choose, pass `embedding_provider_type="local"` or `"openai"` to `connect()`, or `--embedding-provider` to `nlp2sql query` and `nlp2sql benchmark`:
+
+| `--embedding-provider` | What it does |
+|------------------------|--------------|
+| `auto` (default) | Local embeddings when `nlp2sql[embeddings-local]` is installed, otherwise none. Then `nlp2sql query` sends few-shot examples to OpenAI's embeddings API with `OPENAI_API_KEY`, and fails without it; `nlp2sql benchmark` ignores them with a warning |
+| `local` | Local embeddings. Fails when `nlp2sql[embeddings-local]` is not installed |
+| `openai` | OpenAI's embeddings API, with the chat key when chat goes to OpenAI itself, otherwise with `OPENAI_API_KEY` |
+| `none` | No embeddings: tables are matched by text, as without `nlp2sql[embeddings-local]`, and few-shot examples are ignored with a warning. Nothing is sent to an embeddings API, and an index already on disk is left in place, unused |
 
 ### Practical Notes
 
