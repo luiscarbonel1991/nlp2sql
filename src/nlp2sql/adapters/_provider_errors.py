@@ -29,6 +29,12 @@ logger = get_logger(__name__)
 TRANSIENT_PROVIDER_ERRORS = (ProviderRateLimitError, ProviderUnavailableError)
 FORMAT_RETRY_ATTEMPTS = 2
 
+# What to do about an answer cut at max_tokens. Questions asked without a max_tokens of their
+# own, explain() and the LLM review take their budget from these settings. A question given its
+# own max_tokens does not, nor does `nlp2sql providers test`, which sends the QueryContext
+# default (4096) and has no --max-tokens.
+RAISE_MAX_TOKENS = "raise max_tokens with ProviderConfig(max_tokens=...), --max-tokens or NLP2SQL_MAX_TOKENS"
+
 ResponseT = TypeVar("ResponseT")
 
 

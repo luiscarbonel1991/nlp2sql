@@ -518,6 +518,7 @@ class TestGeminiRequest:
         assert not any("does not forward temperature" in e["event"] for e in logs)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("generation_environment")
     async def test_validate_query_reports_its_tokens(self, fake_gemini):
         adapter = GeminiAdapter(api_key="test-key")
 
@@ -525,7 +526,9 @@ class TestGeminiRequest:
 
         assert result["is_valid"] is True
         assert result["_tokens_used"] == fake_gemini.last("validate")["usage"]["totalTokenCount"]
-        assert fake_gemini.last("validate")["body"]["generationConfig"]["maxOutputTokens"] == 1000
+        # The budget of a question asked without one of its own (#146): NLP2SQL_MAX_TOKENS is
+        # unset, whatever the shell exports, so 2000, its default. It was 1000
+        assert fake_gemini.last("validate")["body"]["generationConfig"]["maxOutputTokens"] == 2000
 
     def test_one_adapter_works_across_event_loops(self, fake_gemini):
         """Regression: the SDK's async client failed the 2nd asyncio.run() with "Event loop is closed"."""

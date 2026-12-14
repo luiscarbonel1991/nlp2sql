@@ -121,9 +121,12 @@ config = ProviderConfig(
 | `max_tokens`  | response budget                    |
 | `base_url`    | another server that speaks OpenAI's API, such as Ollama or vLLM; `openai` only |
 
-`max_tokens` and `temperature` apply to every question asked through that provider. A value
-given for one question, as in `service.generate_sql(..., max_tokens=1000)`, comes before them.
-When neither gives a value, `NLP2SQL_MAX_TOKENS` (2000) and `NLP2SQL_TEMPERATURE` (0.1) decide.
+`max_tokens` and `temperature` apply to every question asked through that provider, and to
+`explain()`. `max_tokens` is also the budget of the LLM review, done by `validate()` and, with
+`llm_validation`, for every question. A value given for one question, as in
+`service.generate_sql(..., max_tokens=1000)`, comes before them for that question, but not for
+its review. When neither gives a value, `NLP2SQL_MAX_TOKENS` (2000) and `NLP2SQL_TEMPERATURE`
+(0.1) decide.
 
 With `base_url`, `api_key` is the key of that server, and the OpenAI key of the environment is
 not sent there. `provider` in `connect()` also takes a ready provider, such as
@@ -404,6 +407,10 @@ Only rate-limit and unavailable errors are retried with backoff; authentication 
 errors fail on the first attempt. An answer that is not the expected JSON is asked for again
 once, without waiting, and `tokens_used` counts both answers. An answer cut off at `max_tokens`
 is not asked for again: it fails with a `ProviderException` that says to raise `max_tokens`.
+`explain()` and the LLM review are sent the `max_tokens` of a question, so
+`ProviderConfig(max_tokens=...)`, `--max-tokens` and `NLP2SQL_MAX_TOKENS` raise theirs too. A
+review cut off at `max_tokens` does not raise: the query is not valid, and
+`validation["llm_validation_error"]` says that the answer was cut.
 An Anthropic answer cut off at the model's context window
 (`stop_reason=model_context_window_exceeded`, Claude 4.5 and later) is not asked for again
 either, since the same prompt would leave the same room: it fails with a `TokenLimitException`,
@@ -451,7 +458,7 @@ The two files are in the repository, for the local e-commerce database; the path
 | `--api-key`                | Explicit provider key                    |
 | `--model`                  | Model name; the provider's default if omitted |
 | `--base-url`               | Another server that speaks the OpenAI API, such as Ollama or vLLM. With it, only `--api-key` is sent as the key |
-| `--max-tokens`             | Response budget; without it, `NLP2SQL_MAX_TOKENS` (2000) |
+| `--max-tokens`             | Response budget of the question and of its LLM review (`--llm-validation`); without it, `NLP2SQL_MAX_TOKENS` (2000) |
 | `--temperature`            | Temperature, for the models that take one; without it, `NLP2SQL_TEMPERATURE` (0.1) |
 | `--embedding-provider`     | Example and schema embedding provider    |
 | `--schema-filters`         | JSON schema filters                      |

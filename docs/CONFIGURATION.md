@@ -92,12 +92,14 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NLP2SQL_TEMPERATURE` | `0.1` | Sampling temperature, for the models that take one, when neither the question nor `ProviderConfig` gives one |
-| `NLP2SQL_MAX_TOKENS` | `2000` | Most tokens the model may use for an answer, when neither the question nor `ProviderConfig` gives a limit |
+| `NLP2SQL_MAX_TOKENS` | `2000` | Most tokens the model may use for an answer (to a question, to `explain()` or in the LLM review), when neither the question nor `ProviderConfig` gives a limit |
 | `NLP2SQL_MAX_EXAMPLES` | `5` | Few-shot examples selected for a question |
 | `NLP2SQL_MAX_PROMPT_EXAMPLES` | `3` | How many of the selected examples are written into the prompt |
 | `NLP2SQL_RETRY_ATTEMPTS` | `3` | Attempts of the repair loop (`repair=True`) |
 
 `NLP2SQL_TEMPERATURE` and `NLP2SQL_MAX_TOKENS` are the last of three places these two values come from. A value given for one question comes first, as in `service.generate_sql(..., max_tokens=1000)`; then the `temperature` and `max_tokens` of [`ProviderConfig`](API.md#providerconfig); then these variables. `nlp2sql query` follows the same order: `--temperature` and `--max-tokens` go into its `ProviderConfig`, and without them the variables decide. `nlp2sql --verbose query` prints the two values resolved for the question and where each came from. The temperature is printed for every model, but a model that takes none is not sent it.
+
+`explain()` is asked with the two values of a question asked without its own: those of `ProviderConfig`, else these variables. The LLM review, done by `validate()` and, with LLM validation on, for every question, is sent the same `max_tokens`; a value given for one question does not reach its review, which keeps the provider's. For the review, the models that take a temperature are still sent 0.
 
 Only some models are sent a temperature: OpenAI's older models (`gpt-4`, `gpt-4o`, `gpt-4.1`, `gpt-3.5`, `chatgpt-4o`) and open models behind an [OpenAI-compatible endpoint](#openai-compatible-endpoints). Anthropic, Gemini and OpenAI's reasoning models, which include the default `gpt-5.6-luna`, are never sent one. Thinking tokens count against `max_tokens`: Gemini's, and those of Anthropic's default model, `claude-sonnet-5`, which decides on each request whether to think.
 
@@ -360,7 +362,9 @@ database gives a stronger signal. Turn it on with `connect(..., llm_validation=T
 
 A review that cannot be done is not an approval. If the call fails, or the model's answer
 cannot be read, the result is not valid, `validation["llm_validation_error"]` says why, and
-the question keeps its SQL.
+the question keeps its SQL. An answer cut at `max_tokens` cannot be read: the review is sent
+the `max_tokens` of a question (see [Generation Settings](#generation-settings)), so raise
+that one.
 
 ### Python
 

@@ -27,7 +27,10 @@ SCHEMA = "Table: users\nColumns:\n  - id integer NOT NULL"
 ANSWER = json.dumps({"sql": SQL, "explanation": "Counts users.", "confidence": 0.9})
 VERDICT = json.dumps({"is_valid": True, "issues": [], "suggestions": [], "complexity": "simple"})
 TOKENS = 15
-TRUNCATED = "Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens"
+TRUNCATED = (
+    "Response truncated at max_tokens (stop_reason=max_tokens); "
+    "raise max_tokens with ProviderConfig(max_tokens=...), --max-tokens or NLP2SQL_MAX_TOKENS"
+)
 DECLINED = "Claude declined to answer (stop_reason=refusal)"
 ONLY_THINKING = "Response has no text (stop_reason=end_turn, block types: thinking)"
 CONTEXT_WINDOW = (

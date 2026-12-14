@@ -11,10 +11,15 @@ from ..config.settings import settings
 from ..core.provider_config import ProviderConfig
 from ..exceptions import ProviderException, ProviderRequestError, ProviderResponseFormatError, TokenLimitException
 from ..ports.ai_provider import AIProviderPort, AIProviderType, QueryContext, QueryResponse, validation_unavailable
-from ..utils.helpers import first_not_none
+from ..utils.helpers import first_not_none, resolve_max_tokens
 from ..utils.logger import get_logger
 from ..utils.semantic_prompt import format_semantic_context_lines, format_sql_intent_plan_lines
-from ._provider_errors import TRANSIENT_PROVIDER_ERRORS, call_with_format_retry, classify_provider_error
+from ._provider_errors import (
+    RAISE_MAX_TOKENS,
+    TRANSIENT_PROVIDER_ERRORS,
+    call_with_format_retry,
+    classify_provider_error,
+)
 from ._provider_validation import validation_from_json
 
 logger = get_logger(__name__)
@@ -64,8 +69,6 @@ DEFAULT_CONTEXT_LIMIT = 200_000
 # Stop reasons that nlp2sql's requests cannot get back: they carry no tools and no stop
 # sequences. Such a turn is not an answer, and the same request would not change it.
 _UNEXPECTED_STOP_REASONS = frozenset({"pause_turn", "tool_use", "stop_sequence"})
-# What the validation request asks for
-_VALIDATION_MAX_TOKENS = 1000
 
 
 class AnthropicAdapter(AIProviderPort):
@@ -341,7 +344,7 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
         stop_reason = getattr(response, "stop_reason", None)
         if stop_reason == "max_tokens":
             # An answer cut at max_tokens would be cut again, so it is not retried.
-            raise ProviderException("Response truncated at max_tokens (stop_reason=max_tokens); raise max_tokens")
+            raise ProviderException(f"Response truncated at max_tokens (stop_reason=max_tokens); {RAISE_MAX_TOKENS}")
         if stop_reason == "model_context_window_exceeded":
             # Claude 4.5+: the prompt and the answer filled the window (for generation, Anthropic
             # counted more prompt tokens than _validate_token_count estimated). The same prompt
@@ -520,8 +523,10 @@ Check for:
 4. Appropriate GROUP BY usage
 5. Proper aggregate function usage"""
 
+            # The budget of a question asked without one of its own: ProviderConfig, else NLP2SQL_MAX_TOKENS
+            _, max_tokens = resolve_max_tokens(provider=self.default_max_tokens)
             message = await self._create_message(
-                max_tokens=_VALIDATION_MAX_TOKENS,
+                max_tokens=max_tokens,
                 system="You are a SQL validation expert. Analyze the given SQL query and provide validation results in JSON format only.",
                 messages=[{"role": "user", "content": validation_prompt}],
             )
@@ -532,7 +537,7 @@ Check for:
             tokens_used = (getattr(usage, "input_tokens", 0) or 0) + (getattr(usage, "output_tokens", 0) or 0)
 
             # Parse response
-            content = self._extract_text(message, _VALIDATION_MAX_TOKENS)
+            content = self._extract_text(message, max_tokens)
             if content.startswith("```json"):
                 content = content.replace("```json", "").replace("```", "").strip()
             elif content.startswith("```"):

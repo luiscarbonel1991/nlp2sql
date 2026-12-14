@@ -8,6 +8,8 @@ URL) without keys or cost, and can inspect every request the library sends.
   ``{"sql": fake.sql, ...}`` and SQL validation with ``{"is_valid": true, ...}``.
   ``contents`` queues raw answers for the next generation calls (malformed output),
   ``finish_reason`` sets how they end, ``status`` makes every call fail with that code.
+  ``validation_content`` replaces the answer to validation calls, and
+  ``validation_finish_reason`` sets how they end (``MAX_TOKENS`` for a cut review).
 - Usage reports prompt, answer and thinking tokens (``thoughts_tokens``), so token
   accounting can be checked.
 """
@@ -33,6 +35,7 @@ class FakeGemini:
     contents: list[str] = field(default_factory=list)
     validation_content: str | None = None
     finish_reason: str = "STOP"
+    validation_finish_reason: str = "STOP"
     thoughts_tokens: int = 7
     requests: list[dict[str, Any]] = field(default_factory=list)
     _server: Optional[ThreadingHTTPServer] = None
@@ -90,11 +93,11 @@ class FakeGemini:
                         "error": {"code": fake.status, "message": f"fake {fake.status}", "status": "FAKE"}
                     }
                     return self._send(fake.status, error)
-                finish_reason = "STOP"
                 if kind == "validate":
                     text = fake.validation_content
                     if text is None:
                         text = json.dumps({"is_valid": True, "issues": [], "suggestions": [], "complexity": "simple"})
+                    finish_reason = fake.validation_finish_reason
                 else:
                     text = fake._next_generation_content()
                     finish_reason = fake.finish_reason

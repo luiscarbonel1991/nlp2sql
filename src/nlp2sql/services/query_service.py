@@ -39,6 +39,7 @@ from ..ports.schema_repository import SchemaRepositoryPort
 from ..ports.semantic_resolver import SemanticResolverPort
 from ..ports.semantic_validator import SemanticValidatorPort
 from ..schema.manager import SchemaManager
+from ..utils.helpers import resolve_max_tokens
 from ..utils.logger import get_logger
 from .example_selection_service import ExampleSelectionService
 from .prompt_assembly_service import PromptAssemblyService
@@ -191,15 +192,12 @@ class QueryGenerationService:
         The value given for the question, then the one the provider was configured with
         (``ProviderConfig``, or the adapter's constructor), then Settings
         (``NLP2SQL_MAX_TOKENS``, ``NLP2SQL_TEMPERATURE``). A ``max_tokens`` of 0 counts as
-        not given. ``nlp2sql --verbose query`` prints what this returns.
+        not given. ``nlp2sql --verbose query`` prints what this returns. ``explain_query``
+        asks with it too, and the built-in adapters give their LLM review the ``max_tokens``
+        of a question asked without one, by the same rule (``resolve_max_tokens``).
         """
-        max_tokens_source, resolved_max_tokens = _first_given(
-            [
-                ("question", max_tokens),
-                ("provider", self.ai_provider.default_max_tokens),
-                ("settings", settings.default_max_tokens),
-            ],
-            given=bool,
+        max_tokens_source, resolved_max_tokens = resolve_max_tokens(
+            question=max_tokens, provider=self.ai_provider.default_max_tokens
         )
         temperature_source, resolved_temperature = _first_given(
             [
@@ -443,13 +441,15 @@ class QueryGenerationService:
             schema_context = await self.schema_manager.get_optimal_schema_context(
                 sql, database_type, settings.max_schema_tokens
             )
+            # The values of a question asked without its own: ProviderConfig, else Settings
+            parameters = self._generation_parameters()
             explanation_context = QueryContext(
                 question=f"Explain this SQL query: {sql}",
                 database_type=database_type.value,
                 schema_context=schema_context,
                 examples=[],
-                max_tokens=1000,
-                temperature=0.1,
+                max_tokens=parameters.max_tokens,
+                temperature=parameters.temperature,
             )
 
             response = await self.ai_provider.generate_query(explanation_context)
