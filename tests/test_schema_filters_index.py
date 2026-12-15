@@ -342,6 +342,55 @@ async def test_a_shared_cache_does_not_give_one_filter_set_the_context_of_anothe
     assert {name for name, _ in await filtered.find_relevant_tables(QUESTION, DatabaseType.POSTGRES)} <= set(KEPT)
 
 
+def _caching_service(
+    repository: ShopRepository, cache: DictCache, schema_filters: dict[str, Any] | None
+) -> QueryGenerationService:
+    return QueryGenerationService(
+        ai_provider=CapturingProvider(),
+        schema_repository=repository,
+        cache=cache,
+        schema_filters=schema_filters,
+        embedding_provider=WordEmbeddings(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_shared_cache_does_not_give_one_filter_set_the_answer_of_another(embeddings_dir: Path) -> None:
+    # The service keeps its answers in the same cache: an answer found among every table
+    # is not served to a service whose filters exclude some of them
+    repository = ShopRepository()
+    cache = DictCache()
+    unfiltered = _caching_service(repository, cache, None)
+    await unfiltered.initialize(DatabaseType.POSTGRES)
+    answer = await unfiltered.generate_sql(QUESTION, DatabaseType.POSTGRES)
+    assert _named(" ".join(answer["metadata"]["relevant_tables"]), EXCLUDED)
+
+    filtered = _caching_service(repository, cache, FILTERS)
+    await filtered.initialize(DatabaseType.POSTGRES)
+
+    await _assert_only_kept_tables_reach_the_prompt(filtered)
+    assert len(filtered.ai_provider.contexts) == 1
+
+
+@pytest.mark.asyncio
+async def test_services_without_filters_still_share_their_cached_answers(embeddings_dir: Path) -> None:
+    repository = ShopRepository()
+    cache = DictCache()
+    first = _caching_service(repository, cache, None)
+    await first.initialize(DatabaseType.POSTGRES)
+    await first.generate_sql(QUESTION, DatabaseType.POSTGRES)
+
+    second = _caching_service(repository, cache, {"exclude_system_tables": True})
+    await second.initialize(DatabaseType.POSTGRES)
+    await second.generate_sql(QUESTION, DatabaseType.POSTGRES)
+
+    # Served from the cache, under the key 0.2.4 used
+    assert second.ai_provider.contexts == []
+    assert [key for key in cache.values if key.startswith("query:")] == [
+        f"query:{QUESTION}:postgres:openai:generate_only:2000:0.1:no-semantic-context"
+    ]
+
+
 # ── The index key ─────────────────────────────────────────────────────────
 
 
