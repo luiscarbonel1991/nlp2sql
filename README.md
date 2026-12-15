@@ -196,7 +196,7 @@ result = await nlp.ask(
 ```
 
 - `validate=True` runs the query in a read-only transaction and fills `rows` and `columns`.
-- `repair=True` does the same and, when the query fails or breaks a rule of the semantic context, sends the error back to the model for a corrected query.
+- `repair=True` does the same and, when the query fails or breaks a rule of the semantic context, sends the error back to the model for a corrected query. A query that runs longer than `timeout_seconds` (30 s by default) is repaired once, and the same SQL is not run again.
 
 [Execution Modes](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#execution-modes) has the names of the three modes.
 

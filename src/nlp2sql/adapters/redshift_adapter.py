@@ -12,6 +12,7 @@ from psycopg2 import sql as psycopg2_sql
 from psycopg2.extras import RealDictCursor
 
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
+from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
 from ..exceptions import SchemaException, SecurityException
 from ..ports.schema_repository import (
     SchemaMetadata,
@@ -628,4 +629,6 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             raise
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
+            if is_postgres_statement_timeout(e):
+                raise SchemaException(statement_timeout_error(timeout_seconds, str(e))) from e
             raise SchemaException(f"Query execution failed: {e!s}")

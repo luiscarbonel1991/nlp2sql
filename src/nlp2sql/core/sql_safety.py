@@ -354,6 +354,29 @@ def has_statement(sql: str, *, dialect: object = None) -> bool:
     return any(token.kind != "comment" and _shows_something(sql[token.start : token.end]) for token in tokens)
 
 
+def statement_key(sql: str, *, dialect: object = None) -> tuple[tuple[str, str], ...]:
+    """What two queries share when they are the same statement: their tokens.
+
+    Comments, whitespace and trailing semicolons do not count, so the query that comes back
+    with a comment added or its lines broken differently has the key of the query before.
+    Everything else does, as written: the case of a word, and the content of a literal or a
+    quoted name. Text that the tokenizer cannot read is compared with its runs of whitespace
+    made one space.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    try:
+        tokens = _tokenize(sql, _dialect_of(dialect))
+    except _UnreadableQueryError:
+        return (("text", " ".join(sql.split())),)
+    code = [(token.kind, token.text) for token in tokens if token.kind != "comment"]
+    while code and code[-1] == ("symbol", ";"):
+        code.pop()
+    return tuple(code)
+
+
 def _is_word(token: _Token | None, *words: str) -> bool:
     return token is not None and token.kind == "word" and token.text.upper() in words
 

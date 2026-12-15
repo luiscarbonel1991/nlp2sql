@@ -19,6 +19,23 @@ _MYSQL_SYNTAX_HINTS = [
     "DISTINCT ON, NULLS LAST and INTERVAL '1 month'.",
 ]
 
+# Sent with a timeout. The query service does not run again the SQL that timed out, and
+# repairs a question's timeouts once
+_TIMEOUT_HINTS = [
+    "Prefer simpler aggregations, fewer joins, and explicit limits.",
+    "Write a query that reads less: the same SQL will not be run again.",
+]
+
+# How a timeout reads without a MySQL error number: PostgreSQL's "canceling statement due
+# to statement timeout", the repositories' own "(statement timeout)", the texts of MySQL and
+# MariaDB, and PyMySQL's when its read_timeout passes
+_TIMEOUT_TEXTS = (
+    "timeout",
+    "maximum statement execution time exceeded",
+    "max_statement_time exceeded",
+    "during query (timed out)",
+)
+
 # code -> (category, retryable, hints)
 _MYSQL_ERRORS: dict[int, tuple[str, bool, list[str]]] = {
     1054: (
@@ -38,8 +55,8 @@ _MYSQL_ERRORS: dict[int, tuple[str, bool, list[str]]] = {
         True,
         ["Add every selected column that is not inside an aggregate function to GROUP BY."],
     ),
-    3024: ("timeout", True, ["Prefer simpler aggregations, fewer joins, and explicit limits."]),
-    1969: ("timeout", True, ["Prefer simpler aggregations, fewer joins, and explicit limits."]),
+    3024: ("timeout", True, _TIMEOUT_HINTS),  # MySQL's max_execution_time
+    1969: ("timeout", True, _TIMEOUT_HINTS),  # MariaDB's max_statement_time
     1044: ("permission", False, ["The database user cannot read this database."]),
     1045: ("permission", False, ["The database user or its password was refused."]),
     1142: ("permission", False, ["The database user cannot read this table."]),
@@ -113,12 +130,14 @@ class DefaultErrorClassifier(ErrorClassifierPort):
                     "Choose accessible tables and columns only when the schema/context indicates they are available."
                 ],
             )
-        if "timeout" in lowered:
+        # Checked last: an error that quotes the query, such as `column "timeout" does not
+        # exist`, can hold these words, and a timeout holds none of the words above
+        if any(text in lowered for text in _TIMEOUT_TEXTS):
             return ExecutionErrorInfo(
                 category="timeout",
                 message=error_message,
                 retryable=True,
-                hints=["Prefer simpler aggregations, fewer joins, and explicit limits."],
+                hints=list(_TIMEOUT_HINTS),
             )
 
         return ExecutionErrorInfo(

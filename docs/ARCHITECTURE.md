@@ -78,7 +78,7 @@ The read-only check is not a port. It is `is_safe_query()` in `core/sql_safety.p
 
 - `QueryGenerationService` calls it in every mode, so a result that writes is never marked as valid.
 - Every built-in repository calls it again in `execute_query()` and raises `SecurityException` before anything runs. This is the call that blocks.
-- The query then runs in a read-only transaction with a timeout.
+- The query then runs in a read-only transaction with a statement timeout, `timeout_seconds` (30 s by default), whose error names the limit.
 
 To add rules of your own:
 
@@ -258,7 +258,7 @@ After generation, the system can validate the SQL against business rules. This c
 If execution is enabled:
 
 - the query may be executed in readonly mode
-- execution failures can trigger repair
+- execution failures can trigger repair; a timeout only once per question, and SQL that timed out is not run again
 - semantic failures can also trigger repair
 
 This is how the library supports `generate_only`, `generate_and_validate`, and `generate_validate_repair`.

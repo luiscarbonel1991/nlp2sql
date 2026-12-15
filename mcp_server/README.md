@@ -305,7 +305,7 @@ run_sql("SELECT name, email FROM customers", database="prod")
 - `INSERT`, `UPDATE`, `DELETE`, `DROP`, etc. are blocked
 - Multiple statements (SQL injection) are blocked
 - Row limit enforced (max 1000)
-- Query timeout: 30 seconds
+- Query timeout: 30 seconds, with no option to change it. A query that runs longer fails with an error that says `cancelled after 30 s (statement timeout)`
 
 ### 4. `list_databases` - Show Connections
 

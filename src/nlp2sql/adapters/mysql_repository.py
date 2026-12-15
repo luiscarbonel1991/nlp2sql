@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
+from ..core.statement_timeout import client_timeout_error, statement_timeout_error
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
@@ -52,6 +53,11 @@ MAX_NAMES_IN_QUERY = 100
 # use does not show whether it exists.
 UNKNOWN_DATABASE = 1049  # ER_BAD_DB_ERROR
 DATABASE_ACCESS_DENIED = 1044  # ER_DBACCESS_DENIED_ERROR
+# The statement timeout stopped the query: max_execution_time on MySQL, max_statement_time
+# on MariaDB
+STATEMENT_TIMEOUT_ERRORS = frozenset({3024, 1969})  # ER_QUERY_TIMEOUT, ER_STATEMENT_TIMEOUT
+# PyMySQL's error when the connection breaks or, with "(timed out)", when read_timeout passed
+SERVER_LOST = 2013  # CR_SERVER_LOST
 # The server's own databases, not offered when a schema name is wrong
 SYSTEM_DATABASES = frozenset({"information_schema", "mysql", "performance_schema", "sys"})
 
@@ -601,7 +607,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             result = await asyncio.to_thread(_run_query)
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
-            raise SchemaException(f"Query execution failed: {e!s}") from e
+            raise SchemaException(self._execution_error(e, timeout_seconds)) from e
 
         logger.info(
             "Query executed successfully",
@@ -609,3 +615,13 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             execution_time_ms=result["execution_time_ms"],
         )
         return result
+
+    @staticmethod
+    def _execution_error(error: BaseException, timeout_seconds: int) -> str:
+        """The message of a failed query; for a timeout it names the limit."""
+        code = _error_code(error)
+        if code in STATEMENT_TIMEOUT_ERRORS:
+            return statement_timeout_error(timeout_seconds, str(error))
+        if code == SERVER_LOST and "(timed out)" in str(error):
+            return client_timeout_error(timeout_seconds, timeout_seconds + CLIENT_TIMEOUT_MARGIN_SECONDS, str(error))
+        return f"Query execution failed: {error!s}"

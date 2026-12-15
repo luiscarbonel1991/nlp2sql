@@ -104,9 +104,10 @@ jobs:
     # counts, caches, the max_tokens and temperature of query, the URL setup prints), SQL
     # that hides code in literals never reaching the database, the database refusing
     # writes the check misses, a schema that does not exist or has no tables, or a
-    # database without "public" (CLI, connect() and the MCP tools), and tables outside
-    # schema_filters kept out of the prompt by a schema index built without them, with
-    # the OpenAI and Gemini SDKs pointed at the fakes of tests/fakes (no keys, no cost).
+    # database without "public" (CLI, connect() and the MCP tools), tables outside
+    # schema_filters kept out of the prompt by a schema index built without them, and a
+    # statement timeout that repair does not run again, with the OpenAI and Gemini SDKs
+    # pointed at the fakes of tests/fakes (no keys, no cost).
     - name: First-run regression tests
       env:
         PYTHONPATH: src
@@ -116,7 +117,7 @@ jobs:
         NLP2SQL_TEST_POSTGRES_USER: testuser
         NLP2SQL_TEST_POSTGRES_PASS: testpass
         NLP2SQL_TEST_POSTGRES_DB: testdb
-      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py tests/test_schema_filters_index_against_postgres.py -m integration -q
+      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py tests/test_schema_filters_index_against_postgres.py tests/test_repair_after_timeout_against_postgres.py -m integration -q
 
   # MySQL 8.4 LTS and MariaDB 11.4 LTS, each with the e-commerce schema of
   # docker/mysql/init-schema.sql. NLP2SQL_TEST_MYSQL_SERVERS limits the fixtures to the
@@ -178,7 +179,7 @@ jobs:
         NLP2SQL_TEST_MYSQL_PORT: "3306"
         NLP2SQL_TEST_MARIADB_PORT: "3306"
         NLP2SQL_TEST_MYSQL_ROOT_PASS: rootpass
-      run: pytest tests/test_mysql_test_database.py tests/test_mysql_repository_against_servers.py tests/test_mysql_dialect_against_servers.py tests/test_cli_against_mysql_servers.py tests/test_cli_setup_against_mysql_servers.py tests/test_missing_schema_against_mysql.py -m integration -q
+      run: pytest tests/test_mysql_test_database.py tests/test_mysql_repository_against_servers.py tests/test_mysql_dialect_against_servers.py tests/test_cli_against_mysql_servers.py tests/test_cli_setup_against_mysql_servers.py tests/test_missing_schema_against_mysql.py tests/test_repair_after_timeout_against_mysql.py -m integration -q
 
   # Installs the built wheel the way a user does: fresh environment, no lock
   # file, latest dependency versions. Catches undeclared dependencies (rc13-rc15

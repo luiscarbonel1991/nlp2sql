@@ -156,7 +156,7 @@ result = await nlp.ask(
 | `validate`         | `bool`                          | Run validation behavior if execution is available      |
 | `repair`           | `bool`                          | Allow repair attempts on semantic or execution failure |
 | `execution_mode`   | `ExecutionMode | str | None`    | Explicit mode override                                 |
-| `timeout_seconds`  | `int`                           | Timeout of the query when it is executed. Default `30` |
+| `timeout_seconds`  | `int`                           | Statement timeout of the query when it is executed, in seconds. Default `30` |
 | `semantic_context` | `SemanticContext | None`        | Per-request semantic override                          |
 
 
@@ -442,6 +442,27 @@ and MariaDB, `INSERT` right before `(` (the `INSERT()` string function). Other r
 queries are still repaired: a SELECT that calls a prohibited function, and also a write with
 none of these keywords, such as `SELECT ... INTO` or MySQL's `REPLACE INTO`.
 
+A query that runs longer than `timeout_seconds` is cancelled, and its error names the limit:
+`Query execution failed: cancelled after 30 s (statement timeout): canceling statement due to
+statement timeout. The Python API sets the limit with timeout_seconds; the CLI and the MCP
+server have no option for it.` The server's own words come after the limit: on MySQL
+`(3024, 'Query execution was interrupted, maximum statement execution time exceeded')`, on
+MariaDB `(1969, 'Query execution was interrupted (max_statement_time exceeded)')`. The Redshift
+repository names the limit only when Redshift's error says `statement timeout`, as PostgreSQL's
+does; its wording has not been checked against a cluster. `ask()`,
+`generate_sql()` and the repositories' `execute_query()` take `timeout_seconds`; `nlp2sql query`
+and the MCP tools `run_sql` and `ask_database` always use 30 s. With `repair=True`, the
+timeouts of a question are repaired once: a query that times out after an earlier timeout was
+repaired is not sent back to the model (`execution_validation["decision"]` is
+`timeout_repair_limit_reached`), while other errors keep the `NLP2SQL_RETRY_ATTEMPTS` repairs.
+And SQL that timed out is never run again for the same question: when a repair returns it, with
+nothing changed but comments, whitespace or a trailing semicolon, the result is not valid, its
+error is the timeout's followed by `The repaired SQL is the same, so it was not run again.`, and
+the decision is `same_sql_as_timeout`. So one question keeps the database busy for at most two
+timeouts. `DefaultRepairPolicy` reads how many timeouts of the question were already repaired
+from `error.metadata["timeouts_repaired"]`, which `QueryGenerationService` adds before it asks
+the policy; a policy of your own can use it too.
+
 ## CLI Reference
 
 ### `nlp2sql query`
@@ -502,6 +523,11 @@ means that the checks passed, and a line after it,
 passes the checks can still fail when it runs. With either option, `[INFO] SQL not executed` is
 printed only for an answer that did not run. An answer with no SQL is never run, so its line
 has no hint, with or without the options.
+
+`nlp2sql query` has no option for the statement timeout: with `--validate` or `--repair`, a
+query that runs longer than 30 s is cancelled, and its error, among the validation errors, says
+`cancelled after 30 s (statement timeout)`. With `--repair` it is repaired once, and the same
+SQL is not run again, as [Error Handling](#error-handling) says for `ask()`.
 
 The validation lines come in this order: the verdict (`[OK] SQL validation: Passed` or
 `[WARNING] SQL validation issues: [...]`), then the warning for a question that asks to change
