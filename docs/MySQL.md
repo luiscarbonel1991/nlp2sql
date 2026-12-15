@@ -98,6 +98,15 @@ This user cannot write, create tables (temporary ones included), write files wit
 
 The safety check rejects a string literal that contains a backslash before a quote (`'it\'s'`), because its end depends on the server's SQL mode. Write a quote inside a string as `''`.
 
+## Reading at most the row cap
+
+An executed query keeps at most the row cap: 1,000 rows by default, `max_rows` in Python, `--max-rows` in the CLI, `limit` in the MCP tools ([Row cap](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#row-cap)). The query runs on an unbuffered cursor, so the driver reads rows as the server sends them, and stops after the cap plus one row.
+
+- When the outer query has no LIMIT, nlp2sql adds `LIMIT cap + 1`: the server sends at most that many rows, and the connection ends normally.
+- When it could not add one (the query has a larger LIMIT of its own, such as `LIMIT 5000000` or `LIMIT 10, 5000000`), the rest of the result is not read: nlp2sql closes the connection while the server is still sending, and the server stops the query at its next write. A result of 312.5 million rows is cut in under 5 seconds, and the query is gone from `SHOW PROCESSLIST` a second later. A server busy computing before it sends a row (a large sort, for example) stops at its next write or at the statement timeout.
+- Each query cut this way counts in the server's `Aborted_clients` status variable, and MariaDB logs one `Aborted connection ... (Got an error writing communication packets)` warning for it; MySQL logs nothing at its default log verbosity. Expect them in a monitor of aborted connections.
+- The read-only session and the statement timeout apply to the unbuffered cursor as before.
+
 ## SQL dialect
 
 The prompt tells the model the rules that differ from PostgreSQL. Two PostgreSQL habits do not fail on MySQL; they return a wrong answer:

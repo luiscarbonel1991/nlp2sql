@@ -125,6 +125,14 @@ But examples work best when the semantic layer has already narrowed the solution
 - disk caching is especially helpful because warehouse catalog scans are relatively expensive
 - Redshift benefits more than small PostgreSQL databases from warm retrieval caches and strong schema filters
 
+### Reading at most the row cap
+
+An executed query keeps at most the row cap: 1,000 rows by default, `max_rows` in Python, `--max-rows` in the CLI, `limit` in the MCP tools ([Row cap](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#row-cap)). On Redshift the appended LIMIT is what keeps a result small:
+
+- When the outer query has no LIMIT, nlp2sql adds `LIMIT cap + 1`, so the cluster returns at most that many rows.
+- When it could not add one (a query with a larger LIMIT of its own, or Redshift's `SELECT TOP`), the whole result comes to the client and is cut there, as every result did before 0.2.5: it takes that memory and time. Write such a query with a LIMIT no larger than you need.
+- Unlike PostgreSQL, the Redshift repository never reads through a server-side cursor. Redshift materializes a cursor's result on the leader node, limits the size of cursor results per node type, and on a single-node cluster fetches at most 1,000 rows at a time. None of that has been tested on a cluster, so the cursor is left out until it is.
+
 ## Troubleshooting
 
 ### Connection Errors

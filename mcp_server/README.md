@@ -73,6 +73,8 @@ Add to your configuration file:
 
 **Note:** set `NLP2SQL_EMBEDDINGS_DIR` to a writable directory, so the schema indexes are kept between restarts. Without it the server writes to `./embeddings`, and to `/tmp/nlp2sql_embeddings` when the directory a client starts it in is read-only, as with Claude Desktop.
 
+`NLP2SQL_MAX_ROWS` in `env` sets the largest `limit` the tools accept: 1000 by default, `all` for no maximum ([Row Limits](#row-limits)).
+
 If you installed the package with `pip` into an environment of your own, point `command` at the command of that environment and leave `args` empty:
 
 ```json
@@ -131,7 +133,7 @@ Ask questions in natural language and get SQL queries with optional execution.
 | `database` | string | `"default"` | Database alias or connection URL |
 | `schema` | string | `"public"` | Database schema to query (for non-public schemas) |
 | `execute` | boolean | `false` | Execute the SQL and return results |
-| `limit` | integer | `100` | Max rows to return (max: 1000) |
+| `limit` | integer | `100` | Max rows to return; at most `NLP2SQL_MAX_ROWS` of the server (1000 by default), and a larger one is lowered to it |
 
 **Examples:**
 
@@ -169,9 +171,14 @@ ask_database("List all orders", execute=True, limit=500)
   "confidence": 0.95,
   "results": [{"count": 15234}],
   "row_count": 1,
-  "execution_time_ms": 45.2
+  "execution_time_ms": 45.2,
+  "truncated": false,
+  "row_limit": 100,
+  "executed_sql": "SELECT COUNT(*) FROM customers LIMIT 101"
 }
 ```
+
+`sql` is the SQL the model wrote; `executed_sql`, present only when it differs, is the SQL that ran, with the LIMIT the server added. `truncated` is true when the query had more rows than `row_limit`, which were not read. When `limit` was above the server's maximum, `row_limit_note` says that it was lowered. An execution error comes in `execution_error`, with `executed_sql` next to it when the server added a LIMIT.
 
 **Response when the model wrote no SQL** (an empty answer, or only comments, for example because the schema has no data for the question): `no_query_reason` holds the model's reason, and nothing is executed, also with `execute=true`:
 ```json
@@ -268,7 +275,7 @@ Execute SQL queries directly with security protections.
 | `sql` | string | required | SQL query to execute (SELECT only) |
 | `database` | string | `"default"` | Database alias or connection URL |
 | `schema` | string | `"public"` | Database schema context |
-| `limit` | integer | `100` | Max rows to return (max: 1000) |
+| `limit` | integer | `100` | Max rows to return; at most `NLP2SQL_MAX_ROWS` of the server (1000 by default), and a larger one is lowered to it |
 
 **Examples:**
 
@@ -296,15 +303,20 @@ run_sql("SELECT name, email FROM customers", database="prod")
   ],
   "columns": ["status", "count"],
   "row_count": 3,
-  "execution_time_ms": 32.1
+  "execution_time_ms": 32.1,
+  "truncated": false,
+  "row_limit": 100,
+  "executed_sql": "SELECT status, COUNT(*) FROM orders GROUP BY status LIMIT 101"
 }
 ```
+
+`executed_sql` is present only when the server added a LIMIT to the SQL, also in an error, since the database's message can quote it. `truncated` and `row_limit` are always there, and `row_limit_note` when `limit` was lowered to the server's maximum.
 
 **Security:**
 - Only `SELECT`, `WITH`, and `EXPLAIN` queries allowed
 - `INSERT`, `UPDATE`, `DELETE`, `DROP`, etc. are blocked
 - Multiple statements (SQL injection) are blocked
-- Row limit enforced (max 1000)
+- Row limit: `limit` rows (100 by default), at most `NLP2SQL_MAX_ROWS` (1000 by default); `truncated` says when rows were cut
 - Query timeout: 30 seconds, with no option to change it. A query that runs longer fails with an error that says `cancelled after 30 s (statement timeout)`
 
 ### 4. `list_databases` - Show Connections
@@ -436,9 +448,11 @@ Queries run in read-only transactions (PostgreSQL and Redshift) or on a read-onl
 
 ### Row Limits
 
-- Default: 100 rows
-- Maximum: 1000 rows
-- Enforced server-side
+- Default: 100 rows per call (`limit`). A `limit` below 1 is an error.
+- Maximum: `NLP2SQL_MAX_ROWS` of the server, 1000 by default, `all` for no maximum. A larger `limit` is lowered to it, and `row_limit_note` in the result says so.
+- The cut is done while reading: the server adds `LIMIT limit + 1` when the outer query has none, and stops reading after `limit + 1` rows when it could not, so a query with a large result of its own is not read whole. A LIMIT of the SQL that is smaller is kept.
+- `truncated` is true when the query had more rows than `row_limit`; `executed_sql` is the SQL that ran, when the server added a LIMIT.
+- On Redshift a query with a LIMIT of its own larger than `limit` is read whole and then cut ([Redshift](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/Redshift.md#reading-at-most-the-row-cap)).
 
 ### Connection URLs
 

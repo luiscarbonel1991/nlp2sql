@@ -60,6 +60,7 @@ nlp = await nlp2sql.connect(
 | `semantic_hooks`          | `SemanticHooks | None`                      | Semantic resolver, validator, and optional default semantic context |
 | `semantic_context`        | `SemanticContext | None`                    | Default semantic context applied to future `ask()` calls            |
 | `llm_validation`          | `bool | None`                               | Also ask the LLM to review each query (a second call). Default: `NLP2SQL_LLM_VALIDATION`, off |
+| `max_rows`                | `int | None`                                | Most rows `ask()` keeps when it runs a query (`validate=True`). Default: `NLP2SQL_MAX_ROWS`, else 1000. `None` keeps every row. See [Row cap](#row-cap) |
 
 
 `connect()` checks the schema before it calls a provider:
@@ -158,6 +159,7 @@ result = await nlp.ask(
 | `execution_mode`   | `ExecutionMode | str | None`    | Explicit mode override                                 |
 | `timeout_seconds`  | `int`                           | Statement timeout of the query when it is executed, in seconds. Default `30` |
 | `semantic_context` | `SemanticContext | None`        | Per-request semantic override                          |
+| `max_rows`         | `int | None`                    | Overrides `connect()`'s for this question. `None` keeps every row |
 
 
 ### Execution Modes
@@ -173,6 +175,56 @@ result = await nlp.ask(
 
 
 If you do not pass `execution_mode`, the library infers it from `validate` and `repair`.
+
+### Row cap
+
+A question that runs its SQL keeps at most `max_rows` rows: `ask(max_rows=...)` for one
+question, else `connect(max_rows=...)`, else `NLP2SQL_MAX_ROWS`, else 1000. `None` (`all` in
+the CLI and the variable) is a value, not "not given": `ask(max_rows=None)` wins over
+`connect(max_rows=500)`.
+
+```python
+result = await nlp.ask("Every order of 2024", validate=True)               # at most 1,000 rows
+if result.truncated:
+    print(f"the query has more than {result.row_limit} rows; the rest were not read")
+result = await nlp.ask("Every order of 2024", validate=True, max_rows=None)  # every row
+```
+
+- **`LIMIT cap + 1` is added** to SQL whose outer query (outside every parenthesis) has no
+  `LIMIT`, `FETCH` or `OFFSET`, so the database itself stops early: an `ORDER BY` becomes a
+  top-N sort. It is never added to `EXPLAIN`, to SQL whose whole body is in parentheses, after
+  Redshift's `SELECT TOP`, MariaDB's `FOR SYSTEM_TIME` or `PROCEDURE ANALYSE()`, nor to SQL the
+  check cannot read.
+- **Reading stops at the cap.** The built-in repositories read at most the cap plus one row
+  and return the cap; the extra row only says that there were more (`truncated`). When no
+  LIMIT could be added, the rest of the result is left unread: PostgreSQL reads it through a
+  server-side cursor, MySQL and MariaDB through an unbuffered one. Redshift reads such a
+  result whole and cuts it afterwards ([Redshift](Redshift.md#reading-at-most-the-row-cap)).
+- **A LIMIT the SQL already has is kept**, such as the `LIMIT 10` of a "top 10" question: the
+  cap only cuts, it never adds rows. A LIMIT inside a CTE or a subquery does not turn the cap off.
+- **The result says what happened.** `QueryResult.truncated` is True when the query had more
+  rows than `QueryResult.row_limit`. `QueryResult.sql` stays the SQL the model wrote; the SQL
+  that ran is `metadata["execution_validation"]["result"]["executed_sql"]`. When the execution
+  fails, the SQL that ran is `metadata["execution_validation"]["executed_sql"]` and
+  `validation["executed_sql"]`, if nlp2sql added a LIMIT to it: the database error can quote it.
+- **`max_rows=None`** runs the SQL as written and keeps every row in memory. Writing large
+  results to a file in batches is planned for 0.3.0.
+- **The statement timeout is separate:** `timeout_seconds` (30 s by default) stops a query that
+  runs too long, whatever its rows.
+- On PostgreSQL, SQL that gets the LIMIT runs on a client cursor and keeps its parallel plans.
+  SQL that cannot get it runs on a server-side cursor (`DECLARE ... CURSOR`), which PostgreSQL
+  never gives a parallel plan; the rows after the cap are never sent.
+- Row locks (`FOR UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `FOR NO KEY UPDATE`,
+  `LOCK IN SHARE MODE`) are refused before anything runs: a read-only tool must not hold them.
+- On MySQL and MariaDB a query cut before the end of its result closes its connection, which the
+  server counts in `Aborted_clients` ([MySQL](MySQL.md#reading-at-most-the-row-cap)).
+
+A repository's `execute_query(sql, limit=1000)` takes the same values as `max_rows` and returns
+`truncated`, `row_limit` and `executed_sql` next to `results`. A `limit` below 1 is an error, and
+a large one is no longer lowered to 1000. A custom `QueryExecutionPort` should take `limit` and
+pass it on ([Architecture](ARCHITECTURE.md)); one that does not still works, and the service cuts
+its rows in memory. The MCP tools have their own default of 100 rows, at most `NLP2SQL_MAX_ROWS`
+([MCP server](../mcp_server/README.md#row-limits)).
 
 ## `QueryResult`
 
@@ -192,8 +244,10 @@ If you do not pass `execution_mode`, the library infers it from `validate` and `
 | `examples_used`      | `int`               | Count of selected examples                     |
 | `metadata`           | `dict[str, object]` | Runtime metadata for debugging and integration |
 | `validation`         | `dict[str, object]` | The checks behind `is_valid`: `errors`, `warnings`, `column_errors`, `dialect_issues`, `semantic_validation`, `llm_validation`, and `llm_validation_error` when the LLM review could not be done |
-| `rows`               | `list[dict] | None`  | Result rows when the query was executed (`validate=True`) and succeeded; at most 100, values as returned by the database driver |
+| `rows`               | `list[dict] | None`  | Result rows when the query was executed (`validate=True`) and succeeded; at most `row_limit`, 1000 by default, values as returned by the database driver |
 | `columns`            | `list[str] | None`  | Column names of `rows`                         |
+| `truncated`          | `bool`              | True when the query returned more rows than `row_limit`; those were not read ([Row cap](#row-cap)) |
+| `row_limit`          | `int | None`        | The cap the query ran with; None when it ran with no cap or did not run |
 
 ```python
 result = await nlp.ask("How many users have placed orders?", validate=True)
@@ -225,7 +279,7 @@ The metadata payload is intentionally rich. Common fields include:
 | `sql_intent_plan`      | Structured intent plan built before prompting |
 | `selected_examples`    | Few-shot examples selected for prompting      |
 | `repair_attempts`      | Repair loop details when repair is enabled    |
-| `execution_validation` | Execution-time validation outcome             |
+| `execution_validation` | Execution-time validation outcome. Its `result` has `row_count`, `execution_time_ms`, `truncated`, `row_limit` and `executed_sql`, the SQL that ran, with the LIMIT nlp2sql added |
 | `token_usage`          | `total`, `generation`, `validation` and `llm_calls` for the question |
 | `analysis`             | Query analysis hints                          |
 
@@ -336,6 +390,10 @@ provider = create_ai_provider(ProviderConfig(provider="anthropic"))  # the key c
 The `ai_provider` argument of `create_and_initialize_service()`, `create_query_service()` and
 `generate_sql_from_db()` takes a provider name or a ready provider. A ready provider has its
 own key and model, so it cannot be combined with `api_key`, `model` or `provider_config`.
+
+`service.generate_sql()` takes `max_rows` like `ask()`: without it, `NLP2SQL_MAX_ROWS`, else
+1000. The dict it returns has `truncated` and `row_limit` next to `sql`. `generate_sql_from_db()`
+passes `execution_mode` and `max_rows` on to it.
 
 `NLP2SQL.get_stats()` returns the provider, its context size and which components are
 enabled. From synchronous code, `nlp.stats` runs it; inside an event loop it raises
@@ -511,6 +569,7 @@ The two files are in the repository, for the local e-commerce database; the path
 | `--semantic-context-json`  | Inline semantic context payload          |
 | `--validate`               | Enable execution validation              |
 | `--repair`                 | Enable repair loop                       |
+| `--max-rows`               | Most rows read when the SQL runs (`--validate`, `--repair`), or `all`; without it, `NLP2SQL_MAX_ROWS` (1000) |
 | `--show-semantic-context`  | Print resolved semantic context          |
 | `--show-sql-intent-plan`   | Print generated SQL intent plan          |
 | `--show-selected-examples` | Print selected few-shot examples         |
@@ -534,10 +593,25 @@ query that runs longer than 30 s is cancelled, and its error, among the validati
 `cancelled after 30 s (statement timeout)`. With `--repair` it is repaired once, and the same
 SQL is not run again, as [Error Handling](#error-handling) says for `ask()`.
 
+`query` prints no rows. With `--validate` or `--repair` it reads at most `--max-rows` rows (see
+[Row cap](#row-cap)) and says when it changed the SQL or cut the result:
+
+```text
+[INFO] Executed SQL (LIMIT 1001 added by nlp2sql to read at most 1,000 rows): SELECT region, count(*) FROM users GROUP BY region LIMIT 1001
+[INFO] Read 1,000 rows: the result was cut at --max-rows 1000, the default (the SQL has no LIMIT). Use --max-rows all for every row.
+```
+
+The first line is printed only when nlp2sql added a LIMIT, also when the query then failed,
+since the database error can quote it. The second is printed only when the result was cut. It
+names where the cap came from (`--max-rows N`, `NLP2SQL_MAX_ROWS=N`, or `--max-rows N, the
+default`) and why the database had more rows: `(the SQL has no LIMIT)`, `(the SQL has no outer
+LIMIT)` when a LIMIT is only inside a CTE or a subquery, or `(the SQL returns more rows)` when
+nlp2sql did not change the SQL, as when its own LIMIT is larger than the cap.
+
 The validation lines come in this order: the verdict (`[OK] SQL validation: Passed` or
 `[WARNING] SQL validation issues: [...]`), then the warning for a question that asks to change
 data (`[WARNING] The question asks to change data ...`), if there is one, then
-`[INFO] SQL not executed`, if the SQL was not run.
+`[INFO] SQL not executed`, if the SQL was not run, then the executed SQL and the cut, if any.
 
 ### `nlp2sql benchmark`
 
@@ -740,7 +814,9 @@ Everything else can change in any release. In particular:
 
 ### While the version is 0.x
 
-- A patch release (0.2.1) holds fixes only.
+- A patch release (0.2.1) holds fixes. It can add an option when a fix needs one, such as
+  `max_rows` in 0.2.5, which the fix of a silent row cap needed to let users choose the cap; a
+  change of behavior is listed as **behavior change** in the CHANGELOG.
 - A minor release (0.3.0) adds features. It can also hold a breaking change to the covered API, listed as **Breaking** in the CHANGELOG.
 - A Python version is dropped in a minor release, after it reaches end of life.
 
