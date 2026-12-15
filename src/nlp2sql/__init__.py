@@ -267,6 +267,12 @@ def _resolve_ai_provider(
     return create_ai_provider(provider_config), provider_config
 
 
+# The embedding provider type of no embeddings, which the CLI passes for --embedding-provider
+# none. Accepted by create_and_initialize_service(), not documented: create_embedding_provider()
+# still raises ValueError for it
+_NO_EMBEDDINGS = "none"
+
+
 def _service_embedding_provider(
     embedding_provider: EmbeddingProviderPort | None,
     embedding_provider_type: str | None,
@@ -275,11 +281,15 @@ def _service_embedding_provider(
     """The embedding provider of a new service; creating it calls nothing.
 
     The one given, else one of ``embedding_provider_type`` (raises if it cannot be created),
-    else the local one when it is installed, else None. ``provider_config`` is the AI
-    provider's config, None for a ready provider.
+    else the local one when it is installed, else None. ``"none"``, the value of the CLI's
+    ``--embedding-provider none``, is no embeddings: None, even when the local provider is
+    installed. ``provider_config`` is the AI provider's config, None for a ready provider.
     """
     if embedding_provider is not None:
         return embedding_provider
+    if embedding_provider_type == _NO_EMBEDDINGS:
+        # Table matching uses text search only, as on an install without sentence-transformers
+        return None
     if embedding_provider_type is not None:
         # Explicit provider requested - raise error if dependencies missing
         # Reuse the chat key only when it is a key for OpenAI itself: one given for another

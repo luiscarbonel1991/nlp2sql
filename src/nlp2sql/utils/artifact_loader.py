@@ -21,6 +21,9 @@ from ..core.entities import (
 from ..core.provider_config import ProviderConfig
 from ..ports.example_repository import ExampleRepositoryPort
 from ..schema.example_store import ExampleStore
+from .logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def load_semantic_context(
@@ -89,11 +92,19 @@ async def create_example_store_from_payload(  # noqa: PLR0913 — keyword-only, 
     created fails before the database is reached. Then, with the built-in adapters, the
     schema's tables are read: a schema that does not exist raises SchemaNotFoundException,
     and one with no tables SchemaException.
+
+    ``embedding_provider_type`` ``"none"`` (``--embedding-provider none``) is no
+    embeddings: the examples are ignored with a warning, as connect() ignores them without
+    an embedding provider, and nothing is created, read or embedded. None tries the local
+    provider, then OpenAI's with OPENAI_API_KEY.
     """
     if not examples:
         return None
-    from .. import _check_schema, create_ai_provider, create_embedding_provider
+    from .. import _NO_EMBEDDINGS, _check_schema, create_ai_provider, create_embedding_provider
 
+    if embedding_provider_type == _NO_EMBEDDINGS:
+        logger.warning("Few-shot examples ignored: no embedding provider is available.", count=len(examples))
+        return None
     if embedding_provider_type is None:
         try:
             embedding_provider = create_embedding_provider(provider="local")

@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import click
 
-from . import create_ai_provider, create_and_initialize_service
+from . import _NO_EMBEDDINGS, create_ai_provider, create_and_initialize_service, create_embedding_provider
 from .config.settings import Settings, settings
 from .core.entities import DatabaseType
 from .core.runtime import ExecutionMode
@@ -121,6 +121,23 @@ def resolve_api_key(provider: str, api_key: str | None, base_url: str | None) ->
 def embedding_api_key(config: ProviderConfig) -> str | None:
     """The chat key, when OpenAI embeddings may reuse it: only a key for OpenAI itself."""
     return config.api_key if config.targets_openai else None
+
+
+def benchmark_embedding_provider_type(embedding_provider: str) -> str:
+    """The embedding provider type `benchmark` uses for ``--embedding-provider``.
+
+    ``auto`` is ``local`` when sentence-transformers is installed, else ``none``: tables are
+    then matched by text, and few-shot examples are ignored with a warning instead of being
+    sent to OpenAI's embeddings API. The other values are used as they are.
+    """
+    if embedding_provider != "auto":
+        return embedding_provider
+    try:
+        # Imports sentence-transformers; the model is loaded on first use
+        create_embedding_provider(provider="local")
+    except ImportError:
+        return _NO_EMBEDDINGS
+    return "local"
 
 
 def check_endpoint_options(provider: str | None, base_url: str | None, *with_base_url: str | None) -> None:
@@ -703,7 +720,10 @@ def inspect(
     "--embedding-provider",
     type=click.Choice(["auto", "local", "openai", "none"]),
     default="auto",
-    help="Embedding provider: 'auto' (try local, fallback), 'local', 'openai', or 'none' (disable)",
+    help="Embedding provider: 'auto' (local when sentence-transformers is installed, else none, but few-shot "
+    "examples then go to OpenAI's embeddings API with OPENAI_API_KEY), 'local' (sentence-transformers: "
+    "pip install 'nlp2sql[embeddings-local]'), 'openai' (OpenAI's embeddings API), or 'none' (no embeddings: "
+    "tables are matched by text, and few-shot examples are ignored)",
 )
 @click.option(
     "--llm-validation",
@@ -763,13 +783,9 @@ def query(
             if verbose:
                 click.echo(f"[DATABASE] Detected database type: {database_type.value}")
 
-            # Determine embedding provider type
-            if embedding_provider == "none":
-                embedding_provider_type = None  # Explicitly disable
-            elif embedding_provider == "auto":
-                embedding_provider_type = None  # Let the function handle auto-detection
-            else:
-                embedding_provider_type = embedding_provider  # "local" or "openai"
+            # "auto" lets the service and the example store choose; "none" is passed on, and
+            # means no embeddings at all
+            embedding_provider_type = None if embedding_provider == "auto" else embedding_provider
 
             semantic_context = load_semantic_context(
                 file_path=semantic_context_file,
@@ -1110,7 +1126,9 @@ def providers_test(provider, base_url: str | None, model: str | None, api_key: s
     "--embedding-provider",
     type=click.Choice(["auto", "local", "openai", "none"]),
     default="auto",
-    help="Embedding provider for schema/examples: 'auto', 'local', 'openai', or 'none'",
+    help="Embedding provider for schema/examples: 'auto' (local when sentence-transformers is installed, else "
+    "none), 'local' (sentence-transformers: pip install 'nlp2sql[embeddings-local]'), 'openai' (OpenAI's "
+    "embeddings API), or 'none' (no embeddings: tables are matched by text, and few-shot examples are ignored)",
 )
 @click.option("--output-file", type=click.Path(), help="Output file to save benchmark results (JSON format)")
 @click.pass_context
@@ -1193,12 +1211,7 @@ def benchmark(
 
             try:
                 provider_config = ProviderConfig(**config_arguments)
-                if embedding_provider == "none":
-                    embedding_provider_type = None
-                elif embedding_provider == "auto":
-                    embedding_provider_type = "local"
-                else:
-                    embedding_provider_type = embedding_provider
+                embedding_provider_type = benchmark_embedding_provider_type(embedding_provider)
 
                 examples_payload = load_examples_payload(
                     file_path=examples_file,
