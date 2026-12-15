@@ -10,7 +10,10 @@ import time
 
 import psycopg2
 import pytest
+from fakes.fake_openai import FakeOpenAI
 
+import nlp2sql
+from nlp2sql import ProviderConfig
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
 from nlp2sql.core.row_limit import MAX_ROWS_CEILING
 from nlp2sql.exceptions import SchemaException
@@ -20,6 +23,10 @@ pytestmark = pytest.mark.integration
 BASE = "SELECT g FROM generate_series(1, 2500) AS g ORDER BY g"
 # The name of a column, to find the query among the server's sessions
 MARKER = "nlp2sql_cut_probe"
+# The 8 users of docker/init-schema.sql, three times over: 512 rows
+USERS_CUBED = (
+    "SELECT u1.id AS a, u2.id AS b, u3.id AS c FROM users u1 CROSS JOIN users u2 CROSS JOIN users u3 ORDER BY a, b, c"
+)
 
 
 @pytest.fixture
@@ -184,3 +191,31 @@ async def test_the_server_side_cursor_cannot_write(postgres_available: str) -> N
         await PostgreSQLRepository(postgres_available).execute_query("SELECT nextval('users_id_seq') LIMIT 1")
 
     assert position() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_caches")
+async def test_ask_keeps_max_rows_and_says_it_cut(postgres_available: str, fake_openai: FakeOpenAI) -> None:
+    fake_openai.sql = USERS_CUBED
+    nlp = await nlp2sql.connect(
+        postgres_available, provider=ProviderConfig(provider="openai", api_key="sk-test"), max_rows=100
+    )
+
+    cut = await nlp.ask("Every triple of users", validate=True)
+    every_row = await nlp.ask("Every triple of users", validate=True, max_rows=None)
+
+    assert (len(cut.rows), cut.truncated, cut.row_limit) == (100, True, 100)
+    assert cut.rows[-1] == {"a": 2, "b": 5, "c": 4}
+    # The model's SQL, and the SQL that ran with the LIMIT nlp2sql added
+    assert cut.sql == USERS_CUBED
+    assert cut.metadata["execution_validation"]["result"]["executed_sql"] == f"{USERS_CUBED} LIMIT 101"
+    assert (len(every_row.rows), every_row.truncated, every_row.row_limit) == (512, False, None)
+    assert every_row.metadata["execution_validation"]["result"]["executed_sql"] == USERS_CUBED
+
+
+@pytest.mark.asyncio
+async def test_a_failed_query_carries_the_sql_that_ran(postgres_available: str) -> None:
+    with pytest.raises(SchemaException, match="no_such_column") as raised:
+        await PostgreSQLRepository(postgres_available).execute_query("SELECT no_such_column FROM users")
+
+    assert raised.value.details == {"executed_sql": "SELECT no_such_column FROM users LIMIT 1001"}

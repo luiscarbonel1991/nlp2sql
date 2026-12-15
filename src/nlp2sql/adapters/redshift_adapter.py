@@ -581,7 +581,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             TypeError: If limit is not a whole number or None
             ValueError: If limit is below 1
             SecurityException: If query contains prohibited operations
-            SchemaException: If query execution fails
+            SchemaException: If query execution fails; ``details["executed_sql"]`` is
+                the SQL that ran
         """
         limit = check_max_rows(limit, name="limit")
         if not self._initialized:
@@ -648,6 +649,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
             elapsed = time.monotonic() - sent[0] if sent else None
+            # The error can quote the LIMIT added here: the SQL that ran goes with it
+            details = {"executed_sql": executed_sql}
             if is_postgres_statement_timeout(e, elapsed_seconds=elapsed, timeout_seconds=timeout_seconds):
-                raise SchemaException(statement_timeout_error(timeout_seconds, str(e))) from e
-            raise SchemaException(f"Query execution failed: {e!s}")
+                raise SchemaException(statement_timeout_error(timeout_seconds, str(e)), details) from e
+            raise SchemaException(f"Query execution failed: {e!s}", details)

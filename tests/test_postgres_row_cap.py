@@ -13,6 +13,7 @@ from fakes.fake_postgres import FakePostgres
 from nlp2sql.adapters._psycopg2_rows import CURSOR_NAME, read_rows
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
 from nlp2sql.adapters.redshift_adapter import RedshiftRepository
+from nlp2sql.exceptions import SchemaException
 
 ROWS = [{"g": g} for g in range(1, 2501)]
 BASE = "SELECT g FROM events ORDER BY g"
@@ -186,3 +187,26 @@ def test_the_batches_stop_at_the_end_of_the_result(database: FakePostgres) -> No
 
     assert database.fetches == [1000, 1000, 1000]
     assert (len(rows), truncated) == (2500, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("repository_class", "url"), REPOSITORIES)
+@pytest.mark.parametrize(
+    ("sql", "executed_sql"),
+    [(BASE, f"{BASE} LIMIT 1001"), (f"{BASE} LIMIT 5", f"{BASE} LIMIT 5")],
+    ids=["appended", "as-written"],
+)
+async def test_the_error_of_a_query_carries_the_sql_that_ran(
+    monkeypatch: pytest.MonkeyPatch, repository_class: type, url: str, sql: str, executed_sql: str
+) -> None:
+    # A database error can quote the LIMIT added to the SQL: the caller gets that SQL with it
+    def fail(*args: object, **kwargs: object) -> None:
+        raise psycopg2.ProgrammingError('syntax error at or near "LIMIT"')
+
+    monkeypatch.setattr(f"{repository_class.__module__}.read_rows", fail)
+    monkeypatch.setattr(psycopg2, "connect", FakePostgres(rows=ROWS).connect)
+
+    with pytest.raises(SchemaException, match=r'^Query execution failed: syntax error at or near "LIMIT"$') as raised:
+        await _repository(repository_class, url).execute_query(sql, limit=1000)
+
+    assert raised.value.details == {"executed_sql": executed_sql}

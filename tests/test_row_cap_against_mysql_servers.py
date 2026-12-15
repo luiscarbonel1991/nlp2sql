@@ -10,10 +10,14 @@ import time
 from urllib.parse import urlsplit
 
 import pytest
+from fakes.fake_openai import FakeOpenAI
 
 pymysql = pytest.importorskip("pymysql")
 
-from nlp2sql.adapters.mysql_repository import MySQLRepository  # noqa: E402 - after the driver check
+import nlp2sql  # noqa: E402 - after the driver check
+from nlp2sql import ProviderConfig  # noqa: E402
+from nlp2sql.adapters.mysql_repository import MySQLRepository  # noqa: E402
+from nlp2sql.exceptions import SchemaException  # noqa: E402
 
 pytestmark = pytest.mark.integration
 
@@ -24,6 +28,10 @@ BASE = f"{DIGITS} SELECT a.n * 50 + b.n + 1 AS g FROM d AS a CROSS JOIN d AS b O
 MARKER = "nlp2sql_cut_probe"
 # 312.5 million rows; the query's own LIMIT, the largest MySQL takes, keeps nlp2sql's out
 HUGE = f"{DIGITS} SELECT a.n AS {MARKER} FROM d a, d b, d c, d e, d f LIMIT 18446744073709551615"  # noqa: S608
+# The 8 users of docker/mysql/init-schema.sql, three times over: 512 rows
+USERS_CUBED = (
+    "SELECT u1.id AS a, u2.id AS b, u3.id AS c FROM users u1 CROSS JOIN users u2 CROSS JOIN users u3 ORDER BY a, b, c"
+)
 
 
 def _is_mariadb(url: str) -> bool:
@@ -143,3 +151,28 @@ async def test_the_rest_of_a_huge_result_is_never_read(mysql_available: str) -> 
     # The server stops the query at its next write to the closed connection
     time.sleep(1)
     assert _sessions_running(mysql_available, MARKER) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_caches")
+async def test_ask_keeps_max_rows_and_says_it_cut(mysql_available: str, fake_openai: FakeOpenAI) -> None:
+    fake_openai.sql = USERS_CUBED
+    nlp = await nlp2sql.connect(
+        mysql_available, provider=ProviderConfig(provider="openai", api_key="sk-test"), max_rows=100
+    )
+
+    cut = await nlp.ask("Every triple of users", validate=True)
+    every_row = await nlp.ask("Every triple of users", validate=True, max_rows=None)
+
+    assert (len(cut.rows), cut.truncated, cut.row_limit) == (100, True, 100)
+    assert cut.sql == USERS_CUBED
+    assert cut.metadata["execution_validation"]["result"]["executed_sql"] == f"{USERS_CUBED} LIMIT 101"
+    assert (len(every_row.rows), every_row.truncated, every_row.row_limit) == (512, False, None)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_query_carries_the_sql_that_ran(mysql_available: str) -> None:
+    with pytest.raises(SchemaException, match="no_such_column") as raised:
+        await MySQLRepository(mysql_available).execute_query("SELECT no_such_column FROM users")
+
+    assert raised.value.details == {"executed_sql": "SELECT no_such_column FROM users LIMIT 1001"}

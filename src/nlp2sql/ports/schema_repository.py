@@ -108,7 +108,8 @@ class SchemaRepositoryPort(ABC):
             TypeError: If limit is not a whole number or None (built-in repositories)
             ValueError: If limit is below 1 (built-in repositories)
             SecurityException: If query contains prohibited operations
-            SchemaException: If query execution fails
+            SchemaException: If query execution fails; with the built-in repositories,
+                ``details["executed_sql"]`` is the SQL that ran
         """
         pass
 

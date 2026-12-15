@@ -610,7 +610,8 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             TypeError: If limit is not a whole number or None
             ValueError: If limit is below 1
             SecurityException: If query contains prohibited operations
-            SchemaException: If query execution fails
+            SchemaException: If query execution fails; ``details["executed_sql"]`` is
+                the SQL that ran
         """
         limit = check_max_rows(limit, name="limit")
         if not self._initialized:
@@ -669,7 +670,8 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             result = await asyncio.to_thread(_run_query)
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
-            raise SchemaException(self._execution_error(e, timeout_seconds)) from e
+            # The error can quote the LIMIT added here: the SQL that ran goes with it
+            raise SchemaException(self._execution_error(e, timeout_seconds), {"executed_sql": executed_sql}) from e
 
         logger.info(
             "Query executed successfully",

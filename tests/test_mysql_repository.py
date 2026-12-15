@@ -507,6 +507,8 @@ async def test_a_broken_connection_while_reading_keeps_its_error(numbers: FakeDr
     assert numbers.closed_active == [False]
     assert numbers.opened[-1]._result.unbuffered_active is False
     assert numbers.closed_connections == 1
+    # The SQL that ran, with the LIMIT added to it, goes with the error
+    assert raised.value.details == {"executed_sql": "SELECT n FROM numbers LIMIT 1001"}
 
 
 @pytest.mark.asyncio

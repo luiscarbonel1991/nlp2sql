@@ -13,8 +13,13 @@ class QueryResult:
 
     ``validation`` holds the checks behind ``is_valid`` (``errors``, ``warnings``,
     ``column_errors``, ...). ``rows`` and ``columns`` are set when the query was
-    executed (``validate=True``) and succeeded: at most 100 rows, with the values
-    returned by the database driver. They are ``None`` when nothing was executed.
+    executed (``validate=True``) and succeeded: at most ``row_limit`` rows (1000 by
+    default), with the values returned by the database driver. They are ``None`` when
+    nothing was executed. ``truncated`` is True when the query returned more rows than
+    ``row_limit``: the rest were not read. ``row_limit`` is None when the query ran with
+    no cap (``max_rows=None``) or did not run. ``sql`` is the SQL the model wrote; the SQL
+    that ran, which can end in a LIMIT nlp2sql added, is
+    ``metadata["execution_validation"]["result"]["executed_sql"]``.
     """
 
     sql: str
@@ -30,6 +35,8 @@ class QueryResult:
     validation: dict[str, Any] = field(default_factory=dict)
     rows: Optional[list[dict[str, Any]]] = None
     columns: Optional[list[str]] = None
+    truncated: bool = False
+    row_limit: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "QueryResult":
@@ -51,6 +58,8 @@ class QueryResult:
             validation=validation,
             rows=data.get("rows"),
             columns=data.get("columns"),
+            truncated=bool(data.get("truncated", False)),
+            row_limit=data.get("row_limit"),
         )
 
     def __str__(self) -> str:
