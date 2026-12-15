@@ -418,18 +418,24 @@ schema_filters = {
 
 Filters are applied before indexing, which keeps retrieval focused and lowers token usage.
 
-A table the filters exclude never reaches the model: it is not in the schema context, in the
-`Fact table` or `Supporting tables` lines of the prompt, or in the result's
-`metadata["relevant_tables"]`, and it is not read from the database one table at a time.
+A table the filters exclude is not described to the model: its columns and keys are not in
+the schema context, nlp2sql does not name it in the `Fact table` or `Supporting tables` lines
+of the prompt or in the result's `metadata["relevant_tables"]`, and it is not read from the
+database one table at a time. Its name can still reach the model in a foreign key of a table
+the filters keep (`customer_id -> customers.customer_id`), and in what you give: few-shot
+examples (their SQL, and the tables of their metadata, which also go in the
+`Supporting tables` line) and a `SemanticContext`.
+
 Filters that change which tables are kept have a schema index of their own under
 `NLP2SQL_EMBEDDINGS_DIR`, built on the first connect with them: changing the filters builds
-another one, and an index built with other filters is not reused. The order of the keys and
-of the names in the lists does not count. Without filters, or with filters that keep what no
-filters keep (`"exclude_system_tables": True`, the default, or empty exclude lists), the
-index is the one nlp2sql 0.2.4 and earlier built, so it is not built again. An index built by
-0.2.4 with filters is under that same name: a connect with the same filters builds its own
-index once, and `nlp2sql cache clear --embeddings --database-url ...` removes both. The
-few-shot example index and the table cache do not depend on the filters.
+another one. The order of the keys and of the names in the lists does not count. Without
+filters, or with filters that keep what no filters keep (`"exclude_system_tables": True`, the
+default, or empty exclude lists), the index is the one nlp2sql 0.2.4 and earlier built, so it
+is not built again. An index built by 0.2.4 with filters is under that same name: a connect
+with the same filters builds its own index once, a connect without filters keeps using it as
+0.2.4 did, though it holds only the tables those filters kept, and
+`nlp2sql cache clear --embeddings --database-url ...` removes both. The few-shot example
+index and the table cache do not depend on the filters.
 
 ## Local Public Example Domain
 
