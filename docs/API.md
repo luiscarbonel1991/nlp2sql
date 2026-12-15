@@ -460,12 +460,13 @@ timeouts of a question are repaired once: a query that times out after an earlie
 repaired is not sent back to the model (`execution_validation["decision"]` is
 `timeout_repair_limit_reached`), while other errors keep the `NLP2SQL_RETRY_ATTEMPTS` repairs.
 And SQL that timed out is never run again for the same question: when a repair returns it, with
-nothing changed but comments, whitespace or a trailing semicolon, the result is not valid, its
-error is the timeout's followed by `The repaired SQL is the same, so it was not run again.`, and
-the decision is `same_sql_as_timeout`. So one question keeps the database busy for at most two
-timeouts. `DefaultRepairPolicy` reads how many timeouts of the question were already repaired
-from `error.metadata["timeouts_repaired"]`, which `QueryGenerationService` adds before it asks
-the policy; a policy of your own can use it too.
+nothing changed but comments, whitespace, a trailing semicolon or the case of keywords and
+unquoted names (`select` for `SELECT`), the result is not valid, its error is the timeout's
+followed by `The repaired SQL is the same, so it was not run again.`, and the decision is
+`same_sql_as_timeout`. String literals, quoted names and numbers count as written. So one
+question keeps the database busy for at most two timeouts. `DefaultRepairPolicy` reads how many
+timeouts of the question were already repaired from `error.metadata["timeouts_repaired"]`, which
+`QueryGenerationService` adds before it asks the policy; a policy of your own can use it too.
 
 ## CLI Reference
 

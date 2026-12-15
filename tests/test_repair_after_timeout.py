@@ -90,8 +90,17 @@ class TestTheSqlThatTimedOutIsNotRunAgain:
             f"{SLOW_SQL};",
             "-- Joined on the customer\n" + SLOW_SQL.replace(" JOIN ", "\n  JOIN "),
             f"/* same query */ {SLOW_SQL}  ",
+            SLOW_SQL.lower(),
+            SLOW_SQL.upper(),
         ],
-        ids=["identical", "trailing-semicolon", "line-comment-and-new-lines", "block-comment-and-spaces"],
+        ids=[
+            "identical",
+            "trailing-semicolon",
+            "line-comment-and-new-lines",
+            "block-comment-and-spaces",
+            "keywords-in-lower-case",
+            "keywords-and-names-in-upper-case",
+        ],
     )
     async def test_the_same_sql_back_from_the_repair_is_not_executed(self, repaired: str) -> None:
         service = _service(SLOW_SQL, repaired, repaired, repaired)
@@ -144,15 +153,23 @@ class TestTheSqlThatTimedOutIsNotRunAgain:
         assert (execution["error_category"], execution["decision"]) == ("timeout", "same_sql_as_timeout")
 
     @pytest.mark.asyncio
-    async def test_the_same_sql_in_another_case_is_another_query(self) -> None:
-        service = _service(SLOW_SQL, SLOW_SQL.lower())
+    @pytest.mark.parametrize(
+        ("slow", "repaired"),
+        [
+            (f"{SLOW_SQL} WHERE a.status = 'Open'", f"{SLOW_SQL} WHERE a.status = 'open'"),
+            ('SELECT "Customer_Id" FROM orders', 'SELECT "customer_id" FROM orders'),
+        ],
+        ids=["string-literal", "quoted-name"],
+    )
+    async def test_a_literal_or_a_quoted_name_in_another_case_is_another_query(self, slow: str, repaired: str) -> None:
+        service = _service(slow, repaired)
         service.execution_port.execute_readonly = AsyncMock(
             side_effect=[SchemaException(PG_TIMEOUT), {"row_count": 1, "execution_time_ms": 1.0}]
         )
 
         result = await service.generate_sql(QUESTION, DatabaseType.POSTGRES, execution_mode=REPAIR_MODE)
 
-        assert _executed(service) == [SLOW_SQL, SLOW_SQL.lower()]
+        assert _executed(service) == [slow, repaired]
         assert result["validation"]["is_valid"] is True
 
 
@@ -302,11 +319,15 @@ class TestStatementKey:
     def test_comments_whitespace_and_trailing_semicolons_do_not_count(self, same: str) -> None:
         assert statement_key(same) == statement_key("SELECT id FROM orders")
 
+    @pytest.mark.parametrize("same", ["select id from orders", "SELECT ID FROM ORDERS", "Select Id From Orders"])
+    def test_the_case_of_keywords_and_unquoted_names_does_not_count(self, same: str) -> None:
+        # Before, select after SELECT was another query, and ran again after a timeout
+        assert statement_key(same) == statement_key("SELECT id FROM orders")
+
     @pytest.mark.parametrize(
         "other",
         [
             "SELECT id FROM orders LIMIT 10",
-            "select id from orders",
             'SELECT "id" FROM orders',
             "SELECT id FROM orders WHERE note = 'a  b'",
         ],
@@ -317,14 +338,43 @@ class TestStatementKey:
     def test_literals_keep_their_content(self) -> None:
         assert statement_key("SELECT 'a  b'") != statement_key("SELECT 'a b'")
 
+    @pytest.mark.parametrize(
+        ("written", "other"),
+        [
+            ("SELECT id FROM orders WHERE status = 'Open'", "SELECT id FROM orders WHERE status = 'open'"),
+            ("SELECT $$Open$$", "SELECT $$open$$"),
+            ('SELECT "Id" FROM orders', 'SELECT "id" FROM orders'),
+            ("SELECT 1E5", "SELECT 1e5"),
+            # MySQL reads 0XFF as a column name and 0xff as a number
+            ("SELECT 0XFF", "SELECT 0xff"),
+            # PostgreSQL folds only A to Z: in a UTF-8 database these are two columns
+            ("SELECT Ñame FROM orders", "SELECT ñame FROM orders"),
+        ],
+        ids=["string-literal", "dollar-quoted-literal", "quoted-name", "number", "hex-number", "non-ascii-letter"],
+    )
+    def test_literals_quoted_names_and_numbers_keep_their_case(self, written: str, other: str) -> None:
+        assert statement_key(written) != statement_key(other)
+
     def test_a_hash_comment_is_a_comment_under_mysql_rules(self) -> None:
         assert statement_key("SELECT id FROM orders # ids", dialect=DatabaseType.MYSQL) == statement_key(
             "SELECT id FROM orders", dialect=DatabaseType.MYSQL
         )
 
+    def test_under_mysql_rules_names_in_backticks_and_double_quotes_keep_their_case(self) -> None:
+        mysql = DatabaseType.MYSQL
+        assert statement_key("select id from orders", dialect=mysql) == statement_key(
+            "SELECT id FROM orders", dialect=mysql
+        )
+        assert statement_key("SELECT `Id` FROM orders", dialect=mysql) != statement_key(
+            "SELECT `id` FROM orders", dialect=mysql
+        )
+        assert statement_key('SELECT "Open"', dialect=mysql) != statement_key('SELECT "open"', dialect=mysql)
+
     def test_unreadable_text_is_compared_by_its_words(self) -> None:
         assert statement_key("SELECT 'open") == statement_key("SELECT   'open")
         assert statement_key("SELECT 'open") != statement_key("SELECT 'other")
+        # Where its literals are cannot be told, so the case counts
+        assert statement_key("SELECT 'open") != statement_key("select 'open")
 
 
 # ── The error names the limit ────────────────────────────────────────

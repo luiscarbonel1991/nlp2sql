@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import string
 import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
@@ -100,6 +101,7 @@ _WHITESPACE = " \t\n\r\f\v"
 _LINE_END = re.compile(r"[\r\n]")
 _NUMBER = re.compile(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 @dataclass(frozen=True)
@@ -354,14 +356,27 @@ def has_statement(sql: str, *, dialect: object = None) -> bool:
     return any(token.kind != "comment" and _shows_something(sql[token.start : token.end]) for token in tokens)
 
 
+def _key_text(previous: _Token | None, token: _Token) -> str:
+    """A word without the case of its letters A to Z; any other token as written.
+
+    A word right after a number is part of it, as the xFF of 0xFF, and keeps its case:
+    MySQL reads 0XFF as a name. PostgreSQL folds no other letter of an unquoted name in a
+    UTF-8 database, so Ñame and ñame are two columns.
+    """
+    if token.kind != "word" or (previous is not None and previous.kind == "number" and previous.end == token.start):
+        return token.text
+    return token.text.translate(_ASCII_LOWER)
+
+
 def statement_key(sql: str, *, dialect: object = None) -> tuple[tuple[str, str], ...]:
     """What two queries share when they are the same statement: their tokens.
 
     Comments, whitespace and trailing semicolons do not count, so the query that comes back
     with a comment added or its lines broken differently has the key of the query before.
-    Everything else does, as written: the case of a word, and the content of a literal or a
-    quoted name. Text that the tokenizer cannot read is compared with its runs of whitespace
-    made one space.
+    Neither does the case of a keyword or an unquoted name, so ``select id`` has the key of
+    ``SELECT ID``. Everything else counts as written: the content of a literal or a quoted
+    name, and a number. Text that the tokenizer cannot read is compared with its runs of
+    whitespace made one space, case included.
 
     Args:
         sql: The SQL query.
@@ -371,7 +386,11 @@ def statement_key(sql: str, *, dialect: object = None) -> tuple[tuple[str, str],
         tokens = _tokenize(sql, _dialect_of(dialect))
     except _UnreadableQueryError:
         return (("text", " ".join(sql.split())),)
-    code = [(token.kind, token.text) for token in tokens if token.kind != "comment"]
+    code = [
+        (token.kind, _key_text(previous, token))
+        for previous, token in zip([None, *tokens], tokens, strict=False)
+        if token.kind != "comment"
+    ]
     while code and code[-1] == ("symbol", ";"):
         code.pop()
     return tuple(code)

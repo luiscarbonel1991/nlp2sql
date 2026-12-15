@@ -627,8 +627,9 @@ class QueryGenerationService:
         """Execute ``response.sql`` and, in repair mode, ask the model to repair a failure.
 
         ``timed_out`` holds the queries of the question that timed out. SQL with the tokens of
-        one of them (comments and whitespace aside) is not run again, which would keep the
-        database busy for the whole limit once more: its error is that timeout's.
+        one of them (comments, whitespace and the case of keywords and unquoted names aside) is
+        not run again, which would keep the database busy for the whole limit once more: its
+        error is that timeout's.
         """
         timed_out = timed_out if timed_out is not None else {}
         earlier_timeout = timed_out.get(statement_key(response.sql, dialect=database_type)) if timed_out else None
