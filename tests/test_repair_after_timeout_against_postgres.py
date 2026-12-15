@@ -27,6 +27,11 @@ pytestmark = pytest.mark.integration
 # Far more rows than the server can count in a second
 POSTGRES_SLOW = "SELECT COUNT(*) FROM generate_series(1, 100000) AS a, generate_series(1, 100000) AS b"
 POSTGRES_OTHER_SLOW = "SELECT COUNT(*) FROM generate_series(1, 200000) AS a, generate_series(1, 100000) AS b"
+# Slow, and spends most of its time in the SQL functions behind information_schema's columns
+POSTGRES_SLOW_IN_FUNCTIONS = (
+    "SELECT COUNT(a.character_maximum_length) FROM information_schema.columns AS a, "
+    "information_schema.columns AS b, information_schema.columns AS c"
+)
 
 QUESTION = "How many pairs of rows are there?"
 LIMIT_TEXT = "Query execution failed: cancelled after 1 s (statement timeout): "
@@ -102,6 +107,24 @@ async def test_the_timeout_names_the_limit(postgres_available: str) -> None:
     server_text = str(error.value.__cause__)
     assert server_text.strip() == "canceling statement due to statement timeout"
     assert DefaultErrorClassifier().classify(server_text, DatabaseType.POSTGRES, "").category == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_inside_a_function_is_a_timeout(postgres_available: str) -> None:
+    # The columns of information_schema.columns call SQL functions: most cancels land in one
+    # of them, and the error then has a line like `CONTEXT:  SQL function "_pg_truetypmod"
+    # statement 1`. Before, "function" made it function_not_supported, so repair ran it again
+    repository = PostgreSQLRepository(postgres_available)
+    # About three cancels in four land in a function: run it until one does
+    for _ in range(6):
+        with pytest.raises(SchemaException) as error:
+            await repository.execute_query(POSTGRES_SLOW_IN_FUNCTIONS, timeout_seconds=1)
+        assert str(error.value).startswith(LIMIT_TEXT)
+        assert DefaultErrorClassifier().classify(str(error.value), DatabaseType.POSTGRES, "").category == "timeout"
+        if "CONTEXT:  SQL function" in str(error.value):
+            break
+    else:
+        pytest.fail("no cancel landed in a function: the test did not check what it is for")
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 # The key of ExecutionErrorInfo.metadata where QueryGenerationService says how many earlier
 # timeouts of the same question it sent to repair. DefaultRepairPolicy repairs one.
 TIMEOUTS_REPAIRED = "timeouts_repaired"
@@ -15,6 +17,15 @@ POSTGRES_QUERY_CANCELED = "57014"
 # default, 30 s, and the error must not send their users to an option they do not have.
 HOW_TO_CHANGE_THE_LIMIT = (
     "The Python API sets the limit with timeout_seconds; the CLI and the MCP server have no option for it."
+)
+
+# How the errors below start. A repository writes them only for a query that the limit
+# stopped, so what follows, the server's words, cannot make them another error: PostgreSQL
+# adds a CONTEXT line when the limit stops a query inside a function, such as
+# `SQL function "_pg_truetypmod" statement 1`, and the line can quote a statement
+_NAMES_THE_LIMIT = re.compile(
+    r"Query execution failed: (?:cancelled after \S+ s \(statement timeout\)"
+    r"|stopped waiting after \S+ s, because the server did not stop the query at the \S+ s statement timeout): "
 )
 
 
@@ -41,6 +52,15 @@ def statement_timeout_error(timeout_seconds: float, server_error: str) -> str:
         f"Query execution failed: cancelled after {timeout_seconds} s (statement timeout): "
         f"{server_error.strip()}. {HOW_TO_CHANGE_THE_LIMIT}"
     )
+
+
+def names_the_limit(message: str) -> bool:
+    """Whether ``message`` is a repository's error for a query the statement timeout stopped.
+
+    True for the errors of statement_timeout_error() and client_timeout_error(), whatever the
+    server's words in them hold.
+    """
+    return _NAMES_THE_LIMIT.match(message) is not None
 
 
 def client_timeout_error(timeout_seconds: float, waited_seconds: float, client_error: str) -> str:

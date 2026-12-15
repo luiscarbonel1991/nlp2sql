@@ -35,6 +35,19 @@ CHEAP_SQL = "SELECT customer_id FROM orders LIMIT 10"
 
 PG_TIMEOUT = statement_timeout_error(30, "canceling statement due to statement timeout\n")
 MISSING_COLUMN = 'Query execution failed: column "customer" does not exist'
+# PostgreSQL adds a CONTEXT line when the limit stops the query inside a function, as
+# PostgreSQL 16 does for a cross join of information_schema.columns, whose columns call SQL
+# functions, and for a PL/pgSQL function, whose line quotes the statement it ran
+PG_TIMEOUTS_WITH_CONTEXT = {
+    "sql-function": (
+        'canceling statement due to statement timeout\nCONTEXT:  SQL function "_pg_truetypmod" statement 1\n'
+    ),
+    "plpgsql-function": (
+        "canceling statement due to statement timeout\n"
+        'CONTEXT:  SQL statement "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id"\n'
+        "PL/pgSQL function order_count(integer) line 3 at SQL statement\n"
+    ),
+}
 
 REPAIR_MODE = "generate_validate_repair"
 
@@ -114,6 +127,20 @@ class TestTheSqlThatTimedOutIsNotRunAgain:
             "timeout",
             "missing_column",
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_inside_a_function_is_not_run_again(self) -> None:
+        # Its CONTEXT line holds "function", and the PL/pgSQL one quotes a statement: before,
+        # the timeout was function_not_supported, so the same SQL ran four times
+        timeout = statement_timeout_error(30, PG_TIMEOUTS_WITH_CONTEXT["sql-function"])
+        service = _service(SLOW_SQL, SLOW_SQL, SLOW_SQL, SLOW_SQL)
+        service.execution_port.execute_readonly = AsyncMock(side_effect=SchemaException(timeout))
+
+        result = await service.generate_sql(QUESTION, DatabaseType.POSTGRES, execution_mode=REPAIR_MODE)
+
+        assert _executed(service) == [SLOW_SQL]
+        execution = result["metadata"]["execution_validation"]
+        assert (execution["error_category"], execution["decision"]) == ("timeout", "same_sql_as_timeout")
 
     @pytest.mark.asyncio
     async def test_the_same_sql_in_another_case_is_another_query(self) -> None:
@@ -510,3 +537,32 @@ def test_the_repair_is_told_that_the_same_sql_will_not_run(message: str, databas
 )
 def test_an_error_that_quotes_the_words_keeps_its_class(message: str, category: str) -> None:
     assert DefaultErrorClassifier().classify(message, DatabaseType.POSTGRES, "").category == category
+
+
+@pytest.mark.parametrize("database_type", [DatabaseType.POSTGRES, DatabaseType.REDSHIFT], ids=["postgres", "redshift"])
+@pytest.mark.parametrize("server_words", PG_TIMEOUTS_WITH_CONTEXT.values(), ids=PG_TIMEOUTS_WITH_CONTEXT.keys())
+def test_a_repositorys_timeout_is_a_timeout_whatever_the_server_adds(
+    server_words: str, database_type: DatabaseType
+) -> None:
+    # The repository names the limit only for a query the limit stopped: its words come first.
+    # Before, "function", "relation", "column" or "table" in the CONTEXT line won
+    message = statement_timeout_error(30, server_words)
+
+    info = DefaultErrorClassifier().classify(message, database_type, SLOW_SQL)
+
+    assert (info.category, info.retryable) == ("timeout", True)
+    assert info.hints == [
+        "Prefer simpler aggregations, fewer joins, and explicit limits.",
+        "Write a query that reads less: the same SQL will not be run again.",
+    ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'Query execution failed: column "cancelled after 30 s (statement timeout)" does not exist',
+        "Query execution failed: function cancelled_after(integer) does not exist",
+    ],
+)
+def test_only_the_repositorys_own_words_come_first(message: str) -> None:
+    assert DefaultErrorClassifier().classify(message, DatabaseType.POSTGRES, "").category == "missing_column"
