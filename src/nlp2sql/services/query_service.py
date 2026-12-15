@@ -82,6 +82,18 @@ def _takes_limit(method: Callable[..., Any]) -> bool:
     return any(parameter.name == "limit" or parameter.kind is parameter.VAR_KEYWORD for parameter in parameters)
 
 
+def _row_limit_applied(max_rows: int | None, reported: object) -> int | None:
+    """The cap the rows of a port were cut at: ``max_rows``, or a smaller one the port reports.
+
+    A port that does not take ``limit`` and calls a repository's execute_query() without it
+    gets the repository's default cap of 1000 rows, whatever ``max_rows`` says, and the
+    repository's ``row_limit`` says so.
+    """
+    if isinstance(reported, bool) or not isinstance(reported, int):
+        return max_rows
+    return reported if max_rows is None or reported < max_rows else max_rows
+
+
 def _executed_sql_of(error: BaseException, sql: str) -> str | None:
     """The SQL a repository ran when ``error`` happened, if it is not ``sql``.
 
@@ -427,7 +439,7 @@ class QueryGenerationService:
                 "columns": columns,
                 # The cap of an execution that succeeded; truncated: rows past it were not read
                 "truncated": bool(executed and (execution_validation.get("result") or {}).get("truncated")),
-                "row_limit": cap if executed else None,
+                "row_limit": (execution_validation.get("result") or {}).get("row_limit", cap) if executed else None,
                 "schema_context_length": len(schema_context),
                 "examples_used": len(query_context.examples),
                 "metadata": result_metadata,
@@ -686,6 +698,8 @@ class QueryGenerationService:
 
         ``max_rows`` goes to the execution port as ``limit`` when its ``execute_readonly``
         takes one. Rows past it are cut here too, for a port that does not: it reads them all.
+        The ``row_limit`` of the result is the cap the rows were cut at: a smaller ``row_limit``
+        that the port returns wins, as from a repository called without ``limit``.
         """
         timed_out = timed_out if timed_out is not None else {}
         earlier_timeout = timed_out.get(statement_key(response.sql, dialect=database_type)) if timed_out else None
@@ -715,7 +729,7 @@ class QueryGenerationService:
                     "row_count": len(rows) if rows is not None else result.get("row_count"),
                     "execution_time_ms": result.get("execution_time_ms"),
                     "truncated": truncated,
-                    "row_limit": max_rows,
+                    "row_limit": _row_limit_applied(max_rows, result.get("row_limit")),
                     "executed_sql": result.get("executed_sql", response.sql),
                 },
                 # Popped by generate_sql into the result: rows stay out of the metadata

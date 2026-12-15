@@ -82,7 +82,7 @@ The read-only check is not a port. It is `is_safe_query()` in `core/sql_safety.p
 
 To add rules of your own:
 
-- Pass a `QueryExecutionPort` to `connect(execution_port=...)` that checks the SQL and then hands it to the repository. The built-in check still applies, so rules can be added and not removed. Its `execute_readonly()` should take `limit` and pass `limit=limit` to `execute_query()`. A port without it gets the repository's default of 1000 rows whatever `max_rows` says (`max_rows=None` then still stops at 1000), and the service cuts the rest in memory.
+- Pass a `QueryExecutionPort` to `connect(execution_port=...)` that checks the SQL and then hands it to the repository. The built-in check still applies, so rules can be added and not removed. Its `execute_readonly()` should take `limit` and pass `limit=limit` to `execute_query()`. A port without it gets the repository's default of 1000 rows whatever `max_rows` says (`max_rows=None` then still stops at 1000, and `QueryResult.row_limit` says 1000), and the service cuts the rest in memory.
 - Pass a `SemanticValidatorPort` to `connect(semantic_validator=...)` to mark SQL that breaks a business rule as invalid.
 
 A `QueryExecutionPort` that runs the SQL on a connection of its own does not go through a repository: the read-only check is then its responsibility.

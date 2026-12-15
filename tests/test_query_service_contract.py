@@ -624,6 +624,25 @@ class _PortWithoutLimit:
         return {"results": list(ROWS), "columns": ["id"], "row_count": len(ROWS), "execution_time_ms": 1.0}
 
 
+class _PortInFrontOfARepository:
+    """A port written before #160 that hands the SQL to a built-in repository without a limit.
+
+    It gets the repository's answer at its default cap of 1000, for a query with more rows.
+    """
+
+    async def execute_readonly(self, sql: str, timeout_seconds: int = 30) -> dict[str, object]:
+        rows = [{"id": number} for number in range(1, 1001)]
+        return {
+            "results": rows,
+            "columns": ["id"],
+            "row_count": len(rows),
+            "execution_time_ms": 1.0,
+            "truncated": True,
+            "row_limit": 1000,
+            "executed_sql": f"{sql} LIMIT 1001",
+        }
+
+
 class TestRowCap:
     """The row cap of a question that runs its SQL (#160): max_rows, else NLP2SQL_MAX_ROWS."""
 
@@ -690,6 +709,36 @@ class TestRowCap:
         assert (result["truncated"], result["row_limit"]) == (True, 3)
         run = result["metadata"]["execution_validation"]["result"]
         assert (run["row_count"], run["truncated"], run["executed_sql"]) == (3, True, "SELECT id FROM users")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_rows", [5000, None], ids=["above-the-repository-default", "no-cap"])
+    async def test_a_port_without_a_limit_reports_the_cap_its_repository_cut_at(self, max_rows: int | None) -> None:
+        # A port written before #160 calls execute_query() without limit: the repository cuts at
+        # its default of 1000, whatever max_rows says, and says so. The result was cut at 1000.
+        service = _service("SELECT id FROM users")
+        service.execution_port = _PortInFrontOfARepository()
+
+        result = await service.generate_sql(
+            "Which users are there?",
+            DatabaseType.POSTGRES,
+            execution_mode="generate_and_validate",
+            max_rows=max_rows,
+        )
+
+        assert (len(result["rows"]), result["truncated"], result["row_limit"]) == (1000, True, 1000)
+        run = result["metadata"]["execution_validation"]["result"]
+        assert (run["row_count"], run["truncated"], run["row_limit"]) == (1000, True, 1000)
+
+    @pytest.mark.asyncio
+    async def test_a_port_that_cut_at_more_than_max_rows_reports_max_rows(self) -> None:
+        service = _service("SELECT id FROM users")
+        service.execution_port = _PortInFrontOfARepository()
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=10
+        )
+
+        assert (len(result["rows"]), result["truncated"], result["row_limit"]) == (10, True, 10)
 
     @pytest.mark.asyncio
     async def test_the_port_s_cut_and_executed_sql_reach_the_result(self) -> None:
