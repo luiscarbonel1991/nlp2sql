@@ -1,6 +1,8 @@
 """Embedding manager for schema vectorization and search."""
 
+import hashlib
 import pickle
+from collections.abc import Callable, Collection
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -18,6 +20,20 @@ from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_direc
 logger = get_logger(__name__)
 
 
+def _table_of(element: dict[str, Any]) -> str | None:
+    """The table a schema element belongs to: itself for a table, its table for a column."""
+    if element.get("type") == "table":
+        return element.get("name")
+    if element.get("type") == "column":
+        return element.get("table_name")
+    return None
+
+
+def _tables_digest(tables: Collection[str]) -> str:
+    """A short digest of a set of table names, the same whatever their order."""
+    return hashlib.md5("\n".join(sorted(tables)).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
 class SchemaEmbeddingManager:
     """Manages embeddings for schema elements with FAISS indexing."""
 
@@ -29,6 +45,8 @@ class SchemaEmbeddingManager:
         cache: Optional[CachePort] = None,
         index_path: Optional[Path] = None,
         schema_name: str = "public",
+        *,
+        schema_filters: dict[str, Any] | None = None,
     ):
         """
         Initialize schema embedding manager.
@@ -40,6 +58,9 @@ class SchemaEmbeddingManager:
             cache: Optional cache port for caching results
             index_path: Optional custom path for index storage
             schema_name: Database schema name (default: "public"). Used to isolate embeddings per schema.
+            schema_filters: The schema filters of the tables this index holds. Filters that
+                change which tables are kept get an index of their own (see
+                index_directory_name()); without them the index is the one 0.2.4 used.
 
         Note:
             If embedding_provider is None, the manager will work but search_similar() will
@@ -57,9 +78,10 @@ class SchemaEmbeddingManager:
 
         self.cache = cache
 
-        # Create a unique directory for each database+schema combination
+        # Create a unique directory for each database+schema combination, and for each set
+        # of schema filters: an index built with other filters holds other tables
         # This prevents embeddings from different schemas being mixed together
-        db_hash = index_directory_name(database_url, schema_name)
+        db_hash = index_directory_name(database_url, schema_name, schema_filters)
 
         # Get embeddings directory with fallback chain for containerized environments
         embeddings_dir = get_data_directory(*EMBEDDINGS_LOCATION)
@@ -248,14 +270,30 @@ class SchemaEmbeddingManager:
         )
 
     async def search_similar(
-        self, query: str, top_k: int = 10, database_type: Optional[DatabaseType] = None, min_score: float = 0.3
+        self,
+        query: str,
+        top_k: int = 10,
+        database_type: Optional[DatabaseType] = None,
+        min_score: float = 0.3,
+        *,
+        only_tables: Collection[str] | None = None,
     ) -> List[Tuple[Dict[str, Any], float]]:
-        """Search for similar schema elements."""
-        results, _ = await self._search_similar_core(query, top_k, database_type, min_score)
+        """Search for similar schema elements.
+
+        With ``only_tables``, only the tables named there and their columns are found (see
+        _search_similar_core()).
+        """
+        results, _ = await self._search_similar_core(query, top_k, database_type, min_score, only_tables=only_tables)
         return results
 
     async def search_similar_with_embedding(
-        self, query: str, top_k: int = 10, database_type: Optional[DatabaseType] = None, min_score: float = 0.3
+        self,
+        query: str,
+        top_k: int = 10,
+        database_type: Optional[DatabaseType] = None,
+        min_score: float = 0.3,
+        *,
+        only_tables: Collection[str] | None = None,
     ) -> Tuple[List[Tuple[Dict[str, Any], float]], np.ndarray]:
         """Search for similar schema elements and return the query embedding.
 
@@ -266,12 +304,25 @@ class SchemaEmbeddingManager:
             Tuple of (results, query_embedding). query_embedding is np.array([])
             when no provider, empty index, or cached result.
         """
-        return await self._search_similar_core(query, top_k, database_type, min_score)
+        return await self._search_similar_core(query, top_k, database_type, min_score, only_tables=only_tables)
 
     async def _search_similar_core(
-        self, query: str, top_k: int = 10, database_type: Optional[DatabaseType] = None, min_score: float = 0.3
+        self,
+        query: str,
+        top_k: int = 10,
+        database_type: Optional[DatabaseType] = None,
+        min_score: float = 0.3,
+        *,
+        only_tables: Collection[str] | None = None,
     ) -> Tuple[List[Tuple[Dict[str, Any], float]], np.ndarray]:
         """Core search logic returning both results and query embedding.
+
+        With ``only_tables``, an element is a candidate only when it is one of those tables
+        or a column of one: an index built for more tables (with other schema filters, or
+        none) then finds what an index of those tables alone would. The other elements do
+        not take the candidates' places: the index is searched again, deeper, until it gives
+        as many candidates as it gives without ``only_tables``, or has none left. That costs
+        no request to the embedding provider.
 
         Returns:
             Tuple of (results, query_embedding). query_embedding is np.array([])
@@ -286,6 +337,8 @@ class SchemaEmbeddingManager:
             return [], empty_embedding
 
         cache_key = f"schema_search:{query}:{top_k}:{database_type}"
+        if only_tables is not None:
+            cache_key += f":{_tables_digest(only_tables)}"
         if self.cache:
             cached_result = await self.cache.get(cache_key)
             if cached_result:
@@ -293,45 +346,32 @@ class SchemaEmbeddingManager:
 
         query_embedding = await self.embedding_provider.encode([query])
 
+        def is_candidate(idx: int) -> bool:
+            if only_tables is None:
+                return True
+            schema_info = self.id_to_schema.get(idx)
+            return schema_info is not None and _table_of(schema_info["element"]) in only_tables
+
         # Search in FAISS (Dense Search)
         # Get more candidates for re-ranking
-        k = min(top_k * 3, self.index.ntotal)
-        dense_scores, dense_indices = self.index.search(query_embedding.astype(np.float32), k)
+        wanted = min(top_k * 3, self.index.ntotal)
 
         # Prepare results map for merging
         # Map: index -> {element, dense_score, sparse_score}
         candidates = {}
 
         # Process Dense Results
-        for idx, score in zip(dense_indices[0], dense_scores[0]):
-            if idx < 0:
-                continue
-            candidates[idx] = {"score": float(score), "dense_score": float(score), "sparse_score": 0.0}
+        for idx, score in self._dense_candidates(query_embedding, wanted, is_candidate):
+            candidates[idx] = {"score": score, "dense_score": score, "sparse_score": 0.0}
 
         # Sparse Search (TF-IDF)
-        if self.tfidf_vectorizer and self.tfidf_matrix is not None:
-            try:
-                query_vec = self.tfidf_vectorizer.transform([query])
-                # Calculate cosine similarity between query and all docs
-                from sklearn.metrics.pairwise import cosine_similarity  # deferred, see _update_tfidf
-
-                sparse_scores = cosine_similarity(query_vec, self.tfidf_matrix).flatten()
-
-                # Get top sparse results
-                # We look at all docs because sparse search is fast
-                sparse_indices = sparse_scores.argsort()[::-1][:k]
-
-                for idx in sparse_indices:
-                    score = float(sparse_scores[idx])
-                    if score > 0:
-                        if idx in candidates:
-                            candidates[idx]["sparse_score"] = score
-                        else:
-                            # If not in dense results, add it
-                            # Note: Dense score is 0 here, which is a penalty
-                            candidates[idx] = {"score": 0.0, "dense_score": 0.0, "sparse_score": score}
-            except Exception as e:
-                logger.warning("TF-IDF search failed, falling back to dense only", error=str(e))
+        for idx, score in self._sparse_candidates(query, wanted, is_candidate):
+            if idx in candidates:
+                candidates[idx]["sparse_score"] = score
+            else:
+                # If not in dense results, add it
+                # Note: Dense score is 0 here, which is a penalty
+                candidates[idx] = {"score": 0.0, "dense_score": 0.0, "sparse_score": score}
 
         # Combine Scores (Hybrid Reranking)
         # Weight: 0.5 Dense + 0.5 Sparse
@@ -362,6 +402,54 @@ class SchemaEmbeddingManager:
 
         return results, query_embedding
 
+    def _dense_candidates(
+        self, query_embedding: np.ndarray, wanted: int, is_candidate: Callable[[int], bool]
+    ) -> list[tuple[int, float]]:
+        """The ``wanted`` nearest elements that are candidates, nearest first, with their scores.
+
+        When elements that are not candidates are among the nearest, the index is searched
+        again for twice as many, until enough candidates are found or none is left.
+        """
+        query = query_embedding.astype(np.float32)
+        total = self.index.ntotal
+        k = wanted
+        while True:
+            scores, indices = self.index.search(query, k)
+            found = [
+                (int(idx), float(score))
+                for idx, score in zip(indices[0], scores[0])
+                if idx >= 0 and is_candidate(int(idx))
+            ]
+            if len(found) >= wanted or k >= total:
+                return found[:wanted]
+            k = min(k * 2, total)
+
+    def _sparse_candidates(
+        self, query: str, wanted: int, is_candidate: Callable[[int], bool]
+    ) -> list[tuple[int, float]]:
+        """The ``wanted`` candidates with the best TF-IDF score above 0, best first, with their scores."""
+        if not self.tfidf_vectorizer or self.tfidf_matrix is None:
+            return []
+        try:
+            query_vec = self.tfidf_vectorizer.transform([query])
+            # Calculate cosine similarity between query and all docs
+            from sklearn.metrics.pairwise import cosine_similarity  # deferred, see _update_tfidf
+
+            sparse_scores = cosine_similarity(query_vec, self.tfidf_matrix).flatten()
+        except Exception as e:
+            logger.warning("TF-IDF search failed, falling back to dense only", error=str(e))
+            return []
+
+        # We look at all docs because sparse search is fast
+        found: list[tuple[int, float]] = []
+        for sparse_idx in sparse_scores.argsort()[::-1]:
+            score = float(sparse_scores[sparse_idx])
+            if len(found) >= wanted or score <= 0:
+                break
+            if is_candidate(int(sparse_idx)):
+                found.append((int(sparse_idx), score))
+        return found
+
     async def get_table_embeddings(self, table_names: List[str], database_type: DatabaseType) -> Dict[str, np.ndarray]:
         """Get embeddings for specific tables."""
         if self.embedding_provider is None or self.index is None:
@@ -386,14 +474,20 @@ class SchemaEmbeddingManager:
         return embeddings
 
     async def find_related_tables(
-        self, table_name: str, database_type: DatabaseType, top_k: int = 5
+        self,
+        table_name: str,
+        database_type: DatabaseType,
+        top_k: int = 5,
+        *,
+        only_tables: Collection[str] | None = None,
     ) -> List[Tuple[str, float]]:
-        """Find tables related to a given table."""
+        """Find tables related to a given table, among ``only_tables`` when given."""
         # Search using table name as query
         results = await self.search_similar(
             f"Table {table_name}",
             top_k=top_k * 2,  # Get more results to filter
             database_type=database_type,
+            only_tables=only_tables,
         )
 
         # Filter to only tables (not columns) and exclude self

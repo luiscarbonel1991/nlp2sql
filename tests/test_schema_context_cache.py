@@ -50,9 +50,13 @@ async def test_cached_tables_are_not_fetched_again():
 
 
 @pytest.mark.asyncio
-async def test_a_table_missing_from_the_cache_is_fetched_from_the_repository():
+async def test_a_table_missing_from_the_cache_is_neither_fetched_nor_sent() -> None:
+    # The cached list is the one the schema filters keep (issue #162): a table outside it
+    # may be one they exclude, which an index built without them still finds
     manager = _manager(cached=["users"], relevant=["users", "new_table"])
 
     await manager.get_optimal_schema_context("How many users?", DatabaseType.POSTGRES)
 
-    manager.repository.get_table_info.assert_awaited_once_with("new_table")
+    manager.repository.get_table_info.assert_not_awaited()
+    table_details = manager.analyzer.build_context.await_args.args[1]
+    assert [table["name"] for table in table_details] == ["users"]

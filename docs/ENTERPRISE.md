@@ -80,7 +80,9 @@ schema_filters = {
 }
 ```
 
-Filters are applied before indexing, which improves speed and prompt quality.
+Filters are applied before indexing, which improves speed and prompt quality. Each set of
+filters has its own schema index, and a table they exclude never reaches the model (see
+[Schema Filters](CONFIGURATION.md#schema-filters)).
 
 ### 2. Add Semantic Context
 

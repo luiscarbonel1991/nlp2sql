@@ -10,8 +10,11 @@ and the ``nlp2sql cache`` commands, which must look where the library writes.
 
 import hashlib
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+from ..schema.filters import schema_filters_key
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -21,9 +24,22 @@ EMBEDDINGS_LOCATION = ("NLP2SQL_EMBEDDINGS_DIR", "embeddings", "nlp2sql_embeddin
 EXAMPLES_LOCATION = ("NLP2SQL_EXAMPLES_DIR", "examples_index", "nlp2sql_examples")
 
 
-def index_directory_name(database_url: str, schema_name: str) -> str:
-    """Directory of one database and schema's schema index and example index."""
-    return hashlib.md5(f"{database_url}:{schema_name}".encode(), usedforsecurity=False).hexdigest()
+def index_directory_name(database_url: str, schema_name: str, schema_filters: Mapping[str, Any] | None = None) -> str:
+    """Directory of one database and schema's schema index and example index.
+
+    The schema index holds only the tables its filters keep, so one built with other
+    filters must not be reused: with ``schema_filters`` that change which tables are kept,
+    the name is that of the index without filters, a dash and a digest of the filters
+    (``schema_filters_key()``: the order of keys and names does not count). Without
+    filters, or with filters that keep what no filters keep, it is the name 0.2.4 used,
+    so that index is still found. The example index does not depend on the filters and is
+    named without them.
+    """
+    name = hashlib.md5(f"{database_url}:{schema_name}".encode(), usedforsecurity=False).hexdigest()
+    filters_key = schema_filters_key(schema_filters)
+    if not filters_key:
+        return name
+    return f"{name}-{hashlib.md5(filters_key.encode(), usedforsecurity=False).hexdigest()[:12]}"
 
 
 def tables_cache_directory_name(database_url: str) -> str:

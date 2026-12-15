@@ -631,6 +631,10 @@ nlp2sql cache clear --tables         # table lists, re-read on the next connect
 nlp2sql cache clear --all --database-url postgresql://...   # one database only
 ```
 
+With `--database-url`, the schema indexes built with schema filters are included: each set of
+filters that changes which tables are kept has its own index (see
+[Schema Filters](CONFIGURATION.md#schema-filters)).
+
 Clearing embeddings is required when switching embedding models or providers for an existing on-disk index.
 There is no query cache on disk; `--queries` is kept for compatibility.
 

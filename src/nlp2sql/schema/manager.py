@@ -1,5 +1,6 @@
 """Schema manager that coordinates all schema strategies."""
 
+import hashlib
 import pickle
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from ..utils.logger import get_logger
 from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_directory_name
 from .analyzer import RELEVANCE_THRESHOLD, SchemaAnalyzer
 from .embedding_manager import SchemaEmbeddingManager
-from .filters import filter_tables
+from .filters import filter_tables, schema_filters_key
 
 logger = get_logger(__name__)
 
@@ -30,14 +31,19 @@ _MIN_TABLE_TOKENS = 10
 _METADATA_FILE = "schema_metadata.pkl"
 
 
+def _digest(text: str) -> str:
+    return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
 def tables_refresh_due(database_url: str, schema_name: str) -> bool:
     """Whether SchemaManager.initialize() would refresh the repository's tables first.
 
     It does when no refresh is recorded with the schema index of this database and schema
-    (where SchemaEmbeddingManager keeps it by default), or the last one is older than
-    NLP2SQL_SCHEMA_REFRESH_HOURS. Leaves no file behind (without NLP2SQL_EMBEDDINGS_DIR,
-    get_data_directory() creates ./embeddings if it is missing and probes it with a file it
-    removes, or creates its /tmp fallback when ./embeddings is not writable).
+    without filters (where SchemaManager keeps it whatever its filters: the repository's
+    table cache serves them all), or the last one is older than NLP2SQL_SCHEMA_REFRESH_HOURS.
+    Leaves no file behind (without NLP2SQL_EMBEDDINGS_DIR, get_data_directory() creates
+    ./embeddings if it is missing and probes it with a file it removes, or creates its /tmp
+    fallback when ./embeddings is not writable).
     """
     last_refresh = _read_last_refresh(_schema_metadata_file(database_url, schema_name))
     return last_refresh is None or datetime.now() - last_refresh > _refresh_interval()
@@ -125,15 +131,36 @@ class SchemaManager:
         self.embedding_provider = embedding_provider
         self.schema_name = schema_name
 
+        self.schema_filters = schema_filters or {}
+        self.included_schemas = self.schema_filters.get("include_schemas", None)
+        self.excluded_schemas = self.schema_filters.get("exclude_schemas", [])
+        self.included_tables = self.schema_filters.get("include_tables", None)
+        self.excluded_tables = self.schema_filters.get("exclude_tables", [])
+        self.exclude_system_tables = self.schema_filters.get("exclude_system_tables", True)
+        # Added to the keys of the cache, which callers may share between managers
+        filters_key = schema_filters_key(self.schema_filters)
+        self._cache_suffix = f":{_digest(filters_key)}" if filters_key else ""
+
         if embedding_manager is None:
+            # The index holds only the tables the filters keep: filters that keep other
+            # tables have an index of their own
             self.embedding_manager = SchemaEmbeddingManager(
                 database_url=repository.database_url,
                 embedding_provider=embedding_provider,
                 cache=cache,
                 schema_name=schema_name,
+                schema_filters=self.schema_filters,
+            )
+            # The last refresh of the repository's tables, whose cache all filters share,
+            # stays where tables_refresh_due() looks for it: next to the index without filters
+            self._refresh_state_file = (
+                self.embedding_manager.index_path.parent
+                / index_directory_name(repository.database_url, schema_name)
+                / _METADATA_FILE
             )
         else:
             self.embedding_manager = embedding_manager
+            self._refresh_state_file = self.embedding_manager.index_path / _METADATA_FILE
 
         if analyzer is None:
             self.analyzer = SchemaAnalyzer(embedding_provider=embedding_provider)
@@ -143,13 +170,6 @@ class SchemaManager:
         self.max_schema_tokens = settings.max_schema_tokens
         self.cache_enabled = settings.schema_cache_enabled
         self.refresh_interval = timedelta(hours=settings.schema_refresh_interval_hours)
-
-        self.schema_filters = schema_filters or {}
-        self.included_schemas = self.schema_filters.get("include_schemas", None)
-        self.excluded_schemas = self.schema_filters.get("exclude_schemas", [])
-        self.included_tables = self.schema_filters.get("include_tables", None)
-        self.excluded_tables = self.schema_filters.get("exclude_tables", [])
-        self.exclude_system_tables = self.schema_filters.get("exclude_system_tables", True)
 
         self._last_refresh = None
         # Set when the caller refreshed the repository's tables just before initialize()
@@ -235,7 +255,7 @@ class SchemaManager:
         """Get optimal schema context for a query."""
         max_tokens = max_tokens or self.max_schema_tokens
 
-        cache_key = f"schema_context:{query}:{database_type.value}:{max_tokens}"
+        cache_key = f"schema_context:{query}:{database_type.value}:{max_tokens}{self._cache_suffix}"
         if self.cache_enabled and self.cache:
             cached_context = await self.cache.get(cache_key)
             if cached_context:
@@ -253,18 +273,19 @@ class SchemaManager:
 
         # The bulk table list loaded at initialization already holds columns, keys and
         # descriptions; asking the repository again cost several queries per table, each
-        # on a fresh connection (one per operation by design, see issue #35).
+        # on a fresh connection (one per operation by design, see issue #35). It is also
+        # the list the schema filters keep: a table outside it is neither loaded nor sent.
         cached_tables = {table.name: table for table in await self._get_cached_tables()}
 
         table_details = []
         for table_name, relevance_score in relevant_tables:
-            try:
-                table_info = cached_tables.get(table_name) or await self.repository.get_table_info(table_name)
-                table_dict = self._table_info_to_dict(table_info)
-                table_dict["relevance_score"] = relevance_score
-                table_details.append(table_dict)
-            except Exception as e:
-                logger.warning("Failed to get table info", table=table_name, error=str(e))
+            table_info = cached_tables.get(table_name)
+            if table_info is None:
+                logger.debug("Relevant table not in the filtered table list, left out", table=table_name)
+                continue
+            table_dict = self._table_info_to_dict(table_info)
+            table_dict["relevance_score"] = relevance_score
+            table_details.append(table_dict)
 
         table_details = self._with_the_rest_if_it_fits(context, table_details, cached_tables)
 
@@ -315,12 +336,16 @@ class SchemaManager:
         return await self._find_relevant_tables(query, database_type, max_tables)
 
     async def get_table_relationships(self, table_name: str, database_type: DatabaseType) -> List[Dict[str, Any]]:
-        """Get relationships for a table."""
+        """Get relationships for a table, with the tables the schema filters keep."""
+        kept = {table.name for table in await self._get_cached_tables()}
+
         # Get direct relationships from repository
-        related_tables = await self.repository.get_related_tables(table_name)
+        related_tables = [table for table in await self.repository.get_related_tables(table_name) if table.name in kept]
 
         # Find semantically related tables
-        semantic_relations = await self.embedding_manager.find_related_tables(table_name, database_type)
+        semantic_relations = await self.embedding_manager.find_related_tables(
+            table_name, database_type, only_tables=kept
+        )
 
         # Combine and deduplicate
         all_relations = {}
@@ -336,7 +361,7 @@ class SchemaManager:
 
         # Add semantic relationships
         for rel_table, confidence in semantic_relations:
-            if rel_table not in all_relations:
+            if rel_table not in all_relations and rel_table in kept:
                 all_relations[rel_table] = {
                     "name": rel_table,
                     "relationship_type": "semantic",
@@ -406,7 +431,9 @@ class SchemaManager:
     ) -> List[Tuple[str, float]]:
         """Find relevant tables using multiple strategies including batch scoring.
 
-        Uses batch scoring when analyzing multiple tables to minimize API calls.
+        Uses batch scoring when analyzing multiple tables to minimize API calls. Only the
+        tables the schema filters keep are found, whatever the schema index holds: an index
+        built with other filters (or none, before 0.2.5) may hold the others.
         """
         # Check in-memory cache first (faster than external cache)
         mem_cache_key = f"{query}:{database_type.value}:{max_tables}"
@@ -418,34 +445,30 @@ class SchemaManager:
         # This prevents unbounded memory growth while enabling per-query caching
         self.analyzer.clear_query_embedding_cache()
 
+        all_tables = await self._get_cached_tables()
+        kept = {table.name for table in all_tables}
+
         # Check external cache (Redis, etc.)
-        cache_key = f"relevant_tables:{query}:{database_type.value}:{max_tables}"
+        cache_key = f"relevant_tables:{query}:{database_type.value}:{max_tables}{self._cache_suffix}"
         if self.cache_enabled and self.cache:
             cached_tables = await self.cache.get(cache_key)
             if cached_tables:
+                cached_tables = [(name, score) for name, score in cached_tables if name in kept]
                 # Also store in memory cache for faster repeated access
                 self._table_relevance_cache[mem_cache_key] = cached_tables
                 return cached_tables
 
         # Strategy 1: Embedding similarity (uses FAISS index)
-        # Use search_similar_with_embedding to capture query_embedding for reuse downstream
+        # Use search_similar_with_embedding to capture query_embedding for reuse downstream.
+        # Only elements of the kept tables are searched, so those of other tables take no
+        # place among the top_k
         embedding_results, query_embedding = await self.embedding_manager.search_similar_with_embedding(
-            query, top_k=max_tables * 2, database_type=database_type
+            query, top_k=max_tables * 2, database_type=database_type, only_tables=kept
         )
 
-        table_scores = {}
-        for element, score in embedding_results:
-            if element.get("type") == "table":
-                table_scores[element["name"]] = max(table_scores.get(element["name"], 0), score)
-            elif element.get("type") == "column":
-                # Column relevance contributes to table relevance
-                table_name = element.get("table_name")
-                if table_name:
-                    table_scores[table_name] = max(table_scores.get(table_name, 0), score * 0.8)
+        table_scores = self._embedding_table_scores(embedding_results, kept)
 
         # Strategy 2: Batch schema analysis
-        all_tables = await self._get_cached_tables()
-
         # Identify tables to analyze with batch scoring
         query_tokens = set(self.analyzer.tokenize(query.lower()))
         normalized_query_tokens = {self.analyzer._normalize_word(t) for t in query_tokens}
@@ -518,6 +541,27 @@ class SchemaManager:
 
         return relevant_tables
 
+    @staticmethod
+    def _embedding_table_scores(
+        embedding_results: list[tuple[dict[str, Any], float]], kept: set[str]
+    ) -> dict[str, float]:
+        """The best score of each kept table among the embedding hits of it and of its columns.
+
+        A table outside ``kept`` scores nothing, even when its hit is in the results.
+        """
+        table_scores: dict[str, float] = {}
+        for element, score in embedding_results:
+            if element.get("type") == "table":
+                table_name, weighted = element.get("name"), score
+            elif element.get("type") == "column":
+                # Column relevance contributes to table relevance
+                table_name, weighted = element.get("table_name"), score * 0.8
+            else:
+                continue
+            if table_name in kept:
+                table_scores[table_name] = max(table_scores.get(table_name, 0), weighted)
+        return table_scores
+
     async def _refresh_schema_if_needed(self) -> None:
         """Refresh schema if the refresh interval has passed."""
         if self._refreshed_before_initialize:
@@ -533,21 +577,18 @@ class SchemaManager:
 
     def _load_refresh_state_early(self) -> None:
         """Load refresh state early in initialization if index exists."""
-        metadata_file = self.embedding_manager.index_path / "schema_metadata.pkl"
-        if metadata_file.exists():
+        if self._refresh_state_file.exists():
             self._last_refresh = self._load_refresh_state()
 
     def _load_refresh_state(self) -> Optional[datetime]:
         """Load last refresh time from metadata file."""
-        return _read_last_refresh(self.embedding_manager.index_path / _METADATA_FILE)
+        return _read_last_refresh(self._refresh_state_file)
 
     def _save_refresh_state(self) -> None:
         """Save refresh state to metadata file."""
         if self._last_refresh is None:
             return
-        _write_last_refresh(
-            self.embedding_manager.index_path / _METADATA_FILE, self._last_refresh, self.refresh_interval
-        )
+        _write_last_refresh(self._refresh_state_file, self._last_refresh, self.refresh_interval)
 
     def _record_refresh(self) -> None:
         """Record a refresh of the repository's tables done just now."""
