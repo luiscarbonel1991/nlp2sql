@@ -51,7 +51,7 @@ def test_a_verb_that_changes_data_gives_a_warning(question: str, verb: str) -> N
     "question",
     [
         "How many orders were placed last month?",
-        # A paraphrase: left to a prompt rule (0.3.0)
+        # A paraphrase: left to the read-only rule of the system prompt
         "Give every barista a 10% raise.",
         # Whole words only
         "Which orders were deleted or updated last week?",
