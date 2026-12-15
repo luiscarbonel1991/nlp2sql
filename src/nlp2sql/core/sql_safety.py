@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import NamedTuple
@@ -83,6 +84,14 @@ MYSQL_DANGEROUS_SQL_FUNCTIONS = [
 
 ALLOWED_QUERY_PREFIXES = ("SELECT", "WITH", "EXPLAIN")
 
+# Statements that change data, the schema or permissions: a query rejected with one of
+# them asked for a write, which no new query can make allowed. has_write_keyword skips
+# the reads that use two of them, row locks such as FOR UPDATE and MySQL's INSERT()
+# string function, and any of them used as a name: an alias (AS drop), part of a
+# qualified name (t.update) or an alias used again (ORDER BY drop).
+_WRITE_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE")
+_WRITE_KEYWORD = re.compile(rf"\b({'|'.join(_WRITE_KEYWORDS)})\b", re.IGNORECASE)
+
 MAX_QUERY_ROWS = 1000
 DEFAULT_QUERY_ROWS = 100
 
@@ -111,6 +120,8 @@ class _Dialect:
     comments_that_run: tuple[str, ...] = ()
     # CHARACTER SET names an encoding (CAST(x AS CHAR CHARACTER SET utf8mb4)); it sets nothing
     character_set_clause: bool = False
+    # INSERT(str, pos, len, newstr) is a string function
+    insert_function: bool = False
 
 
 _POSTGRES = _Dialect(patterns=tuple(DANGEROUS_SQL_PATTERNS), functions=frozenset(DANGEROUS_SQL_FUNCTIONS))
@@ -124,6 +135,7 @@ _MYSQL = _Dialect(
     dash_comment_needs_space=True,
     comments_that_run=("/*!", "/*M!", "/*+"),
     character_set_clause=True,
+    insert_function=True,
 )
 
 
@@ -312,6 +324,125 @@ def _code_text(code: list[_Token], dialect: _Dialect) -> str:
         elif not (dialect.character_set_clause and _is_character_set(previous, token)):
             parts.append(token.text)
     return " ".join(parts)
+
+
+def _shows_something(text: str) -> bool:
+    """Whether ``text`` has a character that is neither whitespace nor a format character."""
+    return any(not ch.isspace() and unicodedata.category(ch) != "Cf" for ch in text)
+
+
+def has_statement(sql: str, *, dialect: object = None) -> bool:
+    """Whether ``sql`` holds anything but whitespace and comments.
+
+    An empty answer, or one with only comments, is not a query: the model wrote no SQL.
+    Characters that show nothing count as whitespace: Unicode spaces such as a no-break
+    space, and format characters such as a zero-width space or a byte-order mark.
+    PostgreSQL reads them as part of a name, but no query is made of them alone.
+    Text the check cannot read, such as ``I can't answer`` (an unterminated literal),
+    counts as a statement, and so does any query that can run.
+
+    Args:
+        sql: The text the model gave as SQL.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query:
+            ``# text`` is a comment under MySQL rules only.
+    """
+    try:
+        tokens = _tokenize(sql, _dialect_of(dialect))
+    except _UnreadableQueryError:
+        return True
+    # The token's text as written: a quoted name keeps its quotes
+    return any(token.kind != "comment" and _shows_something(sql[token.start : token.end]) for token in tokens)
+
+
+def _is_word(token: _Token | None, *words: str) -> bool:
+    return token is not None and token.kind == "word" and token.text.upper() in words
+
+
+def _is_symbol(token: _Token | None, symbol: str) -> bool:
+    return token is not None and token.kind == "symbol" and token.text == symbol
+
+
+def _writes(previous: _Token | None, token: _Token, following: _Token | None, dialect: _Dialect) -> bool:
+    """Whether the code token ``token`` has a write keyword that is not part of a read."""
+    if token.kind != "word":
+        return False
+    for match in _WRITE_KEYWORD.finditer(token.text):
+        keyword = match.group(1).upper()
+        # SELECT ... FOR UPDATE and FOR NO KEY UPDATE lock rows, they do not change them
+        if keyword == "UPDATE" and _is_word(previous, "FOR", "KEY"):
+            continue
+        # MySQL's INSERT(str, pos, len, newstr) returns a string
+        if keyword == "INSERT" and dialect.insert_function and _is_symbol(following, "("):
+            continue
+        return True
+    return False
+
+
+def _starts_statement(before: _Token | None, previous: _Token | None) -> bool:
+    """Whether a statement can start after the code tokens ``before`` and ``previous``.
+
+    First in the query, after ``;``, after ``)`` (``WITH ... ) DELETE``, ``EXPLAIN (ANALYZE)
+    DELETE``), at the start of a CTE (``AS (DELETE``, ``AS MATERIALIZED (DELETE``) and after
+    EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE. Not after any other ``(``: ``MAX(drop)`` uses
+    a name.
+    """
+    if previous is None or _is_symbol(previous, ";") or _is_symbol(previous, ")"):
+        return True
+    if _is_symbol(previous, "("):
+        return _is_word(before, "AS", "MATERIALIZED")
+    return _is_word(previous, "EXPLAIN", "ANALYZE", "ANALYSE", "VERBOSE")
+
+
+def _is_name(
+    before: _Token | None, previous: _Token | None, token: _Token, following: _Token | None, aliases: set[str]
+) -> bool:
+    """Whether the word ``token`` is used as a name, not as a keyword.
+
+    Part of a qualified name (``t.update``, ``drop.col``), or a word the query defines with
+    AS, where no statement can start: right after AS (``a - b AS drop``) and where it is
+    used again (``ORDER BY drop``). In ``SELECT 1 AS delete; DELETE FROM t`` the second
+    DELETE writes.
+    """
+    if _is_symbol(previous, ".") or _is_symbol(following, "."):
+        return True
+    return token.text.upper() in aliases and not _starts_statement(before, previous)
+
+
+def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
+    """Whether the code of ``sql`` has a keyword of a statement that writes.
+
+    INSERT, UPDATE, DELETE, MERGE, DROP, TRUNCATE, ALTER, CREATE, GRANT or REVOKE, read the
+    way is_safe_query reads a query: a word inside a literal, a quoted name or a comment
+    does not count. Nor does UPDATE right after the word FOR or KEY (``SELECT ... FOR
+    UPDATE``, ``FOR NO KEY UPDATE``), or, under MySQL rules, INSERT right before ``(``
+    (the ``INSERT()`` string function): those are reads. Nor does one of these words used
+    as a name: an alias (``a - b AS drop``), part of a qualified name (``t.update``,
+    ``drop.col``), or a word the query defines with AS, used again where no statement can
+    start (``ORDER BY drop``). A statement can start first, after ``;`` or ``)``, at the
+    start of a CTE (``AS (DELETE``) and after EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE, so
+    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text the check
+    cannot read does not count. A write with none of these keywords, such as
+    ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    rules = _dialect_of(dialect)
+    try:
+        tokens = _tokenize(sql, rules)
+    except _UnreadableQueryError:
+        return False
+    code = [token for token in tokens if token.kind != "comment"]
+    # The names the query gives with AS, quoted or not: ORDER BY drop can use AS "drop"
+    aliases = {
+        name.text.upper() for as_, name in pairwise(code) if _is_word(as_, "AS") and name.kind in ("word", "identifier")
+    }
+    padded = [None, None, *code, None]
+    return any(
+        _writes(previous, token, following, rules) and not _is_name(before, previous, token, following, aliases)
+        for before, previous, token, following in zip(padded[:-3], padded[1:-2], code, padded[3:], strict=True)
+    )
 
 
 def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:

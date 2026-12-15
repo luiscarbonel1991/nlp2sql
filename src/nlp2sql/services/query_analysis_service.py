@@ -82,6 +82,11 @@ _DIMENSION_KEYWORDS = {
     "year",
 }
 
+# Verbs that ask to change data or the schema, as whole words in any case. English only,
+# paraphrases are missed and a noun matches too ("the biggest drop in revenue"), so a
+# match only warns: it never changes the verdict on the SQL.
+_CHANGE_VERBS = re.compile(r"\b(delete|remove|drop|truncate|update|insert|alter)\b", re.IGNORECASE)
+
 _TIME_KEYWORDS = {
     "daily",
     "day",
@@ -157,6 +162,20 @@ class QueryAnalysisService:
                 "dimensions": intent_context.dimensions,
                 "time_grains": intent_context.time_grains,
             },
+        )
+
+    def change_request_warning(self, question: str) -> str | None:
+        """A warning when the question asks to change data, else None.
+
+        nlp2sql only runs read-only queries, so a SELECT that comes back in place of the
+        change, or for only the part that reads, can pass every check of the SQL.
+        """
+        match = _CHANGE_VERBS.search(question)
+        if match is None:
+            return None
+        return (
+            f'The question asks to change data ("{match.group(1).lower()}"). '
+            "nlp2sql only runs read-only queries, so nothing was changed."
         )
 
     def _normalize_question(self, question: str) -> str:

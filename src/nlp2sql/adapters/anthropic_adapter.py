@@ -430,7 +430,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
             # Replace newlines and tabs in SQL strings to avoid JSON parsing errors
             import re
 
-            content = re.sub(r"\\n\s+", " ", content)  # Replace \n followed by spaces with single space
+            # Drop the indentation after an escaped \n but keep the line break: a -- comment
+            # ends there, and a space would make the SQL after it part of the comment
+            content = re.sub(r"\\n\s+", r"\\n", content)
             content = re.sub(r"\n\s+", " ", content)  # Replace actual newlines with spaces
             content = re.sub(r"\s+", " ", content)  # Normalize multiple spaces to single space
 
@@ -441,6 +443,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
                 raise ProviderResponseFormatError(
                     f"Response missing required 'sql' field{self._stop_reason_note(response)}"
                 )
+            # "sql": null is no SQL, like "": the service reports it as no query
+            if result["sql"] is None:
+                result["sql"] = ""
 
             # Set defaults
             result.setdefault("explanation", "")

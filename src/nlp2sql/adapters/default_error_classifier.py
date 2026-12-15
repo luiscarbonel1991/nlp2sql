@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from ..core.entities import DatabaseType, ExecutionErrorInfo
+from ..core.sql_safety import has_write_keyword
 from ..ports.error_classifier import ErrorClassifierPort
 
 # PyMySQL writes an error as "(1054, \"Unknown column ...\")". The number says what failed;
@@ -58,10 +59,11 @@ class DefaultErrorClassifier(ErrorClassifierPort):
     ) -> ExecutionErrorInfo:
         lowered = error_message.lower()
 
-        if database_type == DatabaseType.MYSQL:
+        known = self._refused_write(error_message, database_type, sql)
+        if known is None and database_type == DatabaseType.MYSQL:
             known = self._classify_mysql(error_message)
-            if known is not None:
-                return known
+        if known is not None:
+            return known
 
         # Before the words below: "cannot execute CREATE TABLE in a read-only transaction"
         # names a table, and asking the model again cannot make a write allowed
@@ -125,6 +127,24 @@ class DefaultErrorClassifier(ErrorClassifierPort):
             retryable=True,
             hints=["Regenerate the SQL with a simpler query shape and stricter adherence to the schema context."],
             metadata={"sql_preview": sql[:120]},
+        )
+
+    @staticmethod
+    def _refused_write(error_message: str, database_type: DatabaseType, sql: str) -> ExecutionErrorInfo | None:
+        """nlp2sql's own read-only check refused a query with a write keyword, or None.
+
+        execute_query raises "Query rejected: ..." before the query reaches the database.
+        Asking the model again cannot make a write allowed, and a SELECT in its place would
+        pass. has_write_keyword says which queries count. Other rejections, such as a
+        prohibited function in a SELECT, stay retryable.
+        """
+        if not error_message.startswith("Query rejected:") or not has_write_keyword(sql, dialect=database_type):
+            return None
+        return ExecutionErrorInfo(
+            category="read_only",
+            message=error_message,
+            retryable=False,
+            hints=["nlp2sql runs read-only queries: only SELECT statements can run."],
         )
 
     @staticmethod

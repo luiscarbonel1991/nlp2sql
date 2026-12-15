@@ -271,7 +271,9 @@ async def ask_database(
         limit: Maximum rows to return when executing (default: 100, max: 1000)
 
     Returns:
-        JSON with SQL query, explanation, confidence, and optionally results
+        JSON with SQL query, explanation, confidence, and optionally results. When the
+        model wrote no SQL, no_query_reason says why, and nothing is executed. When the
+        question asks to change data, warning says that nothing was changed.
 
     Examples:
         - ask_database("Show me top 10 customers by revenue")
@@ -299,9 +301,18 @@ async def ask_database(
             "confidence": result.get("confidence", 0.0),
             "schema": schema,
         }
+        validation = result.get("validation")
+        validation = validation if isinstance(validation, dict) else {}
+        # The question asks to change data: nlp2sql only reads, so nothing was changed
+        if validation.get("change_request_warning"):
+            response["warning"] = validation["change_request_warning"]
+        # The model wrote no SQL: the service says why, and there is nothing to execute
+        no_query_reason = validation.get("no_query_reason")
+        if no_query_reason is not None:
+            response["no_query_reason"] = no_query_reason
 
         # Execute query if requested
-        if execute:
+        if execute and no_query_reason is None:
             try:
                 repository = await _get_repository(database_url, schema)
                 query_result = await repository.execute_query(

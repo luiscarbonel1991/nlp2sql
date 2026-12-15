@@ -203,6 +203,16 @@ else:
     print(result.validation["errors"])
 ```
 
+nlp2sql only runs read-only queries. When the question asks to change data, with `delete`,
+`remove`, `drop`, `truncate`, `update`, `insert` or `alter` as a word, in any case,
+`validation["warnings"]` ends with this warning, whatever SQL came back:
+`The question asks to change data ("delete"). nlp2sql only runs read-only queries, so nothing was changed.`
+It does not change `is_valid`: a SELECT that came back in place of the change, or for only
+the part of the question that reads, is still valid. The check reads English words only, so
+it misses a paraphrase such as "Give every barista a 10% raise.", and it also matches a noun,
+as in "the biggest drop in revenue". `nlp2sql query` prints the warning on its own line after
+the validation verdict, and the MCP tool `ask_database` returns it in a `warning` field.
+
 
 ### `QueryResult.metadata`
 
@@ -423,7 +433,14 @@ Raising `max_tokens` does not help: send a smaller prompt, for example with a lo
 Anthropic answer that stops with `pause_turn`, `tool_use` or `stop_sequence`, which nlp2sql does
 not expect because it sends no tools and no stop sequences, fails with a `ProviderException` and
 is not asked for again. `validate()` reports both cases as `LLM validation unavailable: ...`.
-Queries that are not read-only come back with `is_valid=False` and are never executed.
+Queries that are not read-only come back with `is_valid=False` and are never executed. With
+`repair=True`, a query that nlp2sql's read-only check refused is not sent back to the model
+when its code, outside literals, quoted names and comments, has `INSERT`, `UPDATE`, `DELETE`,
+`MERGE`, `DROP`, `TRUNCATE`, `ALTER`, `CREATE`, `GRANT` or `REVOKE`. `UPDATE` right after
+`FOR` or `KEY` (`SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`) does not count, nor, on MySQL
+and MariaDB, `INSERT` right before `(` (the `INSERT()` string function). Other refused
+queries are still repaired: a SELECT that calls a prohibited function, and also a write with
+none of these keywords, such as `SELECT ... INTO` or MySQL's `REPLACE INTO`.
 
 ## CLI Reference
 

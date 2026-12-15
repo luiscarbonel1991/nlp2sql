@@ -16,9 +16,10 @@ from ..core.entities import (
     DatabaseType,
     RepairContext,
     SemanticContext,
+    SemanticValidationResult,
     SqlIntentPlan,
 )
-from ..core.sql_safety import is_safe_query
+from ..core.sql_safety import has_statement, is_safe_query
 from ..exceptions import QueryGenerationException, SchemaNotFoundException, ValidationException
 from ..ports.ai_provider import (
     AIProviderPort,
@@ -50,6 +51,29 @@ from .semantic_validation_service import SemanticValidationService
 from .sql_intent_planning_service import SqlIntentPlanningService
 
 logger = get_logger(__name__)
+
+_NO_QUERY = "No query: the model did not write SQL for this question"
+_NO_REASON = "The model gave no reason."
+
+
+def _no_query_validation(response: QueryResponse, llm_validation: bool) -> dict[str, Any]:
+    """The verdict on an answer with no SQL (empty, blank, comments only or null).
+
+    It is not valid, and its one error carries the model's reason. ``no_query_reason``
+    marks the result, so a caller such as the MCP tool ``ask_database`` can tell it from
+    a query that failed without reading the error text. No check ran on it.
+    """
+    reason = str(response.explanation or "").strip()
+    return {
+        "is_valid": False,
+        "errors": [f"{_NO_QUERY}: {reason}" if reason else _NO_QUERY],
+        "warnings": [],
+        "llm_validation": llm_validation,
+        "column_errors": [],
+        "dialect_issues": [],
+        "semantic_validation": SemanticValidationResult().to_metadata(),
+        "no_query_reason": reason or _NO_REASON,
+    }
 
 
 @dataclass
@@ -311,6 +335,8 @@ class QueryGenerationService:
                     f"Execution failed: {execution_validation.get('error') or 'unknown error'}"
                 )
                 validation_result["is_valid"] = False
+            # After the pipeline, whatever the SQL: it survives the column retry and the repairs
+            self._warn_on_change_request(question, validation_result)
 
             result_metadata = {
                 **(response.metadata or {}),
@@ -483,7 +509,9 @@ class QueryGenerationService:
         token_usage.add_generation(response)
         repair_attempts: list[dict[str, Any]] = []
 
-        while True:
+        # The first answer, and each one after a retry or repair, goes through the loop only
+        # if it holds a statement
+        while has_statement(response.sql or "", dialect=database_type):
             validation_result = await self._validate_generated_sql(
                 response.sql,
                 query_context.schema_context,
@@ -563,6 +591,10 @@ class QueryGenerationService:
 
             response = execution_validation["repaired_response"]
             token_usage.add_generation(response)
+
+        # An answer with no SQL is not a query: not checked, reviewed, executed or repaired
+        execution_validation = {"enabled": execution_mode != "generate_only", "success": None}
+        return response, _no_query_validation(response, self.llm_validation), execution_validation, repair_attempts
 
     async def _execute_or_repair(
         self,
@@ -695,6 +727,17 @@ class QueryGenerationService:
             validation_result["is_valid"] = False
 
         return validation_result
+
+    def _warn_on_change_request(self, question: str, validation_result: dict[str, Any]) -> None:
+        """Warn when the question asks to change data. ``is_valid`` does not change.
+
+        ``change_request_warning`` holds the warning, which is also in ``warnings``, so the
+        CLI and the MCP tool ``ask_database`` can show it without reading every warning.
+        """
+        warning = self.query_analysis_service.change_request_warning(question)
+        if warning:
+            validation_result["warnings"].append(warning)
+            validation_result["change_request_warning"] = warning
 
     async def _find_relevant_examples(
         self,

@@ -806,6 +806,8 @@ def query(
                     click.echo("[OK] SQL validation: Passed")
                 else:
                     click.echo(f"[WARNING] SQL validation issues: {validation.get('errors', [])}")
+                if validation.get("change_request_warning"):
+                    click.echo(f"[WARNING] {validation['change_request_warning']}")
 
             echo_runtime_metadata(
                 result,
