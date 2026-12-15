@@ -126,6 +126,7 @@ async def main():
     await call("ask_database not executed", server.ask_database, question="Events?")
     server.settings.max_rows = None
     await call("run_sql no ceiling", server.run_sql, sql=SQL, limit=5000)
+    await call("run_sql above a bigint", server.run_sql, sql=SQL, limit=2**63)
     print(json.dumps(results))
 
 
@@ -191,6 +192,16 @@ def test_with_no_ceiling_the_limit_is_kept(results: dict[str, Any]) -> None:
     assert run["limits"] == [5000]
     assert run["output"]["row_limit"] == 5000  # noqa: PLR2004
     assert "row_limit_note" not in run["output"]
+
+
+def test_a_limit_too_large_for_the_database_names_no_value_the_tool_refuses(results: dict[str, Any]) -> None:
+    # With no ceiling, LIMIT limit + 1 must still be a bigint. The tool's limit is an
+    # integer: the error must not ask for None, which the tool's schema refuses
+    run = results["run_sql above a bigint"]
+
+    assert run["limits"] == []
+    assert run["output"]["error_type"] == "ValueError"
+    assert run["output"]["error"] == ("limit must be at most 9223372036854775806; got 9223372036854775808")
 
 
 def test_executed_sql_only_when_nlp2sql_changed_it(results: dict[str, Any]) -> None:

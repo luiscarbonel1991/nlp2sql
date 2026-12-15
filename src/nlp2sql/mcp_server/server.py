@@ -65,7 +65,7 @@ from nlp2sql import (
     create_repository,
 )
 from nlp2sql.config.settings import settings
-from nlp2sql.core.row_limit import check_max_rows
+from nlp2sql.core.row_limit import MAX_ROWS_CEILING
 from nlp2sql.exceptions import SecurityException
 from nlp2sql.factories import RepositoryFactory
 from nlp2sql.mcp_server.provider import provider_config, provider_label, service_cache_key
@@ -195,8 +195,11 @@ def _row_cap(limit: int) -> tuple[int, str | None]:
             f"limit {limit} is above this server's maximum of {ceiling} rows (NLP2SQL_MAX_ROWS): "
             f"at most {ceiling} rows were read"
         )
-    # Above 2**63 - 2, LIMIT limit + 1 is not a bigint: an error, as in execute_query()
-    return check_max_rows(limit, name="limit"), None
+    # Above 2**63 - 2, LIMIT limit + 1 is not a bigint: an error, as in execute_query(). Its
+    # words are the tool's: the tool's limit cannot be None, which check_max_rows() offers
+    if limit > MAX_ROWS_CEILING:
+        raise ValueError(f"limit must be at most {MAX_ROWS_CEILING}; got {limit}")
+    return limit, None
 
 
 def _row_cap_fields(query_result: dict[str, Any], effective: int, note: str | None, sql: str) -> dict[str, Any]:
