@@ -172,6 +172,21 @@ def test_the_cut_line_says_why_the_database_had_more_rows(sql: str, executed_sql
     assert ("[INFO] Executed SQL" in outcome.stdout) is (executed_sql != sql)
 
 
+def test_a_cap_of_one_row_is_one_row() -> None:
+    result = _result(executed_sql=f"{SQL} LIMIT 2", row_limit=1)
+    result["metadata"]["execution_validation"]["result"]["row_count"] = 1
+
+    outcome, _ = _query("--validate", "--max-rows", "1", result=result)
+
+    assert outcome.exit_code == 0, outcome.output
+    lines = outcome.stdout.splitlines()
+    assert f"[INFO] Executed SQL (LIMIT 2 added by nlp2sql to read at most 1 row): {SQL} LIMIT 2" in lines
+    assert (
+        "[INFO] Read 1 row: the result was cut at --max-rows 1 (the SQL has no LIMIT). "
+        "Use --max-rows all for every row."
+    ) in lines
+
+
 def test_a_result_that_was_not_cut_has_only_the_executed_sql() -> None:
     outcome, _ = _query("--validate", result=_result(truncated=False))
 

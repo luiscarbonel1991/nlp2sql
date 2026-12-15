@@ -609,12 +609,17 @@ def _added_limit(sql: str, executed_sql: str) -> int | None:
     return None
 
 
+def _rows(count: int) -> str:
+    """``1 row``, ``1,000 rows``."""
+    return f"{count:,} row" if count == 1 else f"{count:,} rows"
+
+
 def echo_executed_sql(sql: str, executed_sql: str | None) -> None:
     """The line with the SQL that ran, when it is not the SQL printed above it."""
     if not executed_sql or executed_sql == sql:
         return
     added = _added_limit(sql, executed_sql)
-    how = f" (LIMIT {added} added by nlp2sql to read at most {added - 1:,} rows)" if added else ""
+    how = f" (LIMIT {added} added by nlp2sql to read at most {_rows(added - 1)})" if added else ""
     click.echo(f"[INFO] Executed SQL{how}: {executed_sql}")
 
 
@@ -659,7 +664,7 @@ def echo_row_cap(result: dict, *, option: int | str | None, dialect: DatabaseTyp
     count = run.get("row_count")
     count = count if isinstance(count, int) else row_limit
     click.echo(
-        f"[INFO] Read {count:,} rows: the result was cut at {describe_row_cap(option, row_limit)} ({why}). "
+        f"[INFO] Read {_rows(count)}: the result was cut at {describe_row_cap(option, row_limit)} ({why}). "
         "Use --max-rows all for every row."
     )
 
