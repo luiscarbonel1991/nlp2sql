@@ -12,6 +12,10 @@ TIMEOUTS_REPAIRED = "timeouts_repaired"
 # and says "canceling statement due to user request"
 POSTGRES_QUERY_CANCELED = "57014"
 
+# What Redshift says when its statement_timeout stops a query, "Query (150) canceled on user's
+# request" in AWS's documentation of statement_timeout, and when another user cancels it
+_CANCELED_ON_REQUEST = re.compile(r"\bcancell?ed on user's request", re.IGNORECASE)
+
 # Only the Python API has a way to change the limit: the timeout_seconds argument of ask(),
 # generate_sql() and the repositories' execute_query(). The CLI and the MCP server use their
 # default, 30 s, and the error must not send their users to an option they do not have.
@@ -29,16 +33,28 @@ _NAMES_THE_LIMIT = re.compile(
 )
 
 
-def is_postgres_statement_timeout(error: BaseException) -> bool:
+def is_postgres_statement_timeout(
+    error: BaseException,
+    *,
+    elapsed_seconds: float | None = None,
+    timeout_seconds: float | None = None,
+) -> bool:
     """Whether ``error``, raised by psycopg2, is a query cancelled at statement_timeout.
 
     Read from the error's SQLSTATE and its primary message, not from ``str(error)``, which
-    can quote the query.
+    can quote the query. PostgreSQL says "canceling statement due to statement timeout", but
+    in the language of its lc_messages, and Redshift says "Query (150) canceled on user's
+    request", the words of a cancel request too. So a cancel that came at or after the limit,
+    ``elapsed_seconds`` after the query was sent, is the limit's: the server would have
+    stopped the query at the limit before any other cancel.
     """
-    if getattr(error, "pgcode", None) != POSTGRES_QUERY_CANCELED:
-        return False
     message = getattr(getattr(error, "diag", None), "message_primary", None) or ""
-    return "statement timeout" in message
+    cancelled = getattr(error, "pgcode", None) == POSTGRES_QUERY_CANCELED
+    if cancelled and "statement timeout" in message:
+        return True
+    if not (cancelled or _CANCELED_ON_REQUEST.search(message)):
+        return False
+    return elapsed_seconds is not None and timeout_seconds is not None and 0 < timeout_seconds <= elapsed_seconds
 
 
 def statement_timeout_error(timeout_seconds: float, server_error: str) -> str:

@@ -447,9 +447,13 @@ A query that runs longer than `timeout_seconds` is cancelled, and its error name
 statement timeout. The Python API sets the limit with timeout_seconds; the CLI and the MCP
 server have no option for it.` The server's own words come after the limit: on MySQL
 `(3024, 'Query execution was interrupted, maximum statement execution time exceeded')`, on
-MariaDB `(1969, 'Query execution was interrupted (max_statement_time exceeded)')`. The Redshift
-repository names the limit only when Redshift's error says `statement timeout`, as PostgreSQL's
-does; its wording has not been checked against a cluster. `ask()`,
+MariaDB `(1969, 'Query execution was interrupted (max_statement_time exceeded)')`, on Redshift
+`Query (150) canceled on user's request`. Those words of Redshift, and a PostgreSQL server's
+in a language other than English, do not say that the limit stopped the query, and a cancel by
+another user says the same, so the PostgreSQL and Redshift repositories take a cancel that came
+at or after the limit for the timeout; one before the limit keeps its error. The Redshift
+wording comes from AWS's documentation of `statement_timeout` and has not been checked against
+a cluster. `ask()`,
 `generate_sql()` and the repositories' `execute_query()` take `timeout_seconds`; `nlp2sql query`
 and the MCP tools `run_sql` and `ask_database` always use 30 s. With `repair=True`, the
 timeouts of a question are repaired once: a query that times out after an earlier timeout was

@@ -582,6 +582,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         # Apply row limit
         limited_sql = apply_row_limit(sql, limit)
+        # When the query was sent: a cancel at or after the limit is the statement timeout's
+        sent: List[float] = []
 
         def _run_query() -> Dict[str, Any]:
             start_time = time.time()
@@ -597,6 +599,7 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
 
                 # Execute the actual query
                 cursor = conn.cursor(cursor_factory=RealDictCursor)
+                sent.append(time.monotonic())
                 cursor.execute(limited_sql)
                 rows = cursor.fetchall()
                 columns = [desc[0] for desc in cursor.description] if cursor.description else []
@@ -629,6 +632,7 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             raise
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
-            if is_postgres_statement_timeout(e):
+            elapsed = time.monotonic() - sent[0] if sent else None
+            if is_postgres_statement_timeout(e, elapsed_seconds=elapsed, timeout_seconds=timeout_seconds):
                 raise SchemaException(statement_timeout_error(timeout_seconds, str(e))) from e
             raise SchemaException(f"Query execution failed: {e!s}")

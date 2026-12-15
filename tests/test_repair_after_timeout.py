@@ -7,6 +7,7 @@ LLM here: tests/test_repair_after_timeout_against_postgres.py and
 tests/test_repair_after_timeout_against_mysql.py run real timeouts.
 """
 
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -356,17 +357,30 @@ class FakeQueryCanceledError(Exception):
         self.diag = SimpleNamespace(message_primary=message)
 
 
-class FakePostgresConnection:
-    """Accepts the session settings, then raises ``error`` for the query."""
+# A cancel whose words do not say "statement timeout": Redshift's, in the example of AWS's
+# documentation of statement_timeout, which another user's CANCEL also gives, and PostgreSQL
+# 16's own text for a statement timeout and for a cancel request when lc_messages is Spanish
+CANCELS_IN_OTHER_WORDS = {
+    "redshift": "Query (150) canceled on user's request",
+    "redshift-cancelled": "Query (168) cancelled on user's request",
+    "postgres-es-timeout": "cancelando la sentencia debido a que se agotó el tiempo de espera de sentencias",
+    "postgres-es-cancel": "cancelando la sentencia debido a una petición del usuario",
+}
 
-    def __init__(self, error: Exception) -> None:
+
+class FakePostgresConnection:
+    """Accepts the session settings, then raises ``error`` for the query, after ``seconds``."""
+
+    def __init__(self, error: Exception, seconds: float = 0.0) -> None:
         self.error = error
+        self.seconds = seconds
 
     def cursor(self, cursor_factory: object = None) -> "FakePostgresConnection":
         return self
 
     def execute(self, statement: object) -> None:
         if isinstance(statement, str) and statement.startswith("SELECT"):
+            time.sleep(self.seconds)
             raise self.error
 
     def close(self) -> None:
@@ -408,6 +422,60 @@ class TestPostgresAndRedshiftTimeouts:
             pytest.raises(SchemaException, match=r"^Query execution failed: canceling statement due to user request"),
         ):
             await repository.execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=7)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("words", CANCELS_IN_OTHER_WORDS.values(), ids=CANCELS_IN_OTHER_WORDS.keys())
+    async def test_a_cancel_at_the_limit_in_other_words_names_the_limit(
+        self, repository_class: type, url: str, words: str
+    ) -> None:
+        # Before, only "statement timeout" in the server's words named the limit: Redshift's
+        # timeouts were a generic execution_error, repaired three times with the same SQL
+        repository = repository_class(url)
+        repository._initialized = True
+        connection = FakePostgresConnection(FakeQueryCanceledError(words), seconds=0.1)
+
+        with (
+            patch.object(repository, "_get_connection", return_value=connection),
+            pytest.raises(SchemaException) as error,
+        ):
+            await repository.execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=0.05)
+
+        assert str(error.value) == statement_timeout_error(0.05, words)
+        assert DefaultErrorClassifier().classify(str(error.value), DatabaseType.REDSHIFT, "").category == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_redshifts_words_name_the_limit_with_any_sqlstate(self, repository_class: type, url: str) -> None:
+        # Which SQLSTATE Redshift gives its cancel is not documented
+        error = FakeQueryCanceledError("Query (150) canceled on user's request")
+        error.pgcode = "XX000"
+        repository = repository_class(url)
+        repository._initialized = True
+        connection = FakePostgresConnection(error, seconds=0.1)
+
+        with (
+            patch.object(repository, "_get_connection", return_value=connection),
+            pytest.raises(SchemaException) as raised,
+        ):
+            await repository.execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=0.05)
+
+        assert str(raised.value) == statement_timeout_error(0.05, "Query (150) canceled on user's request")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("words", CANCELS_IN_OTHER_WORDS.values(), ids=CANCELS_IN_OTHER_WORDS.keys())
+    async def test_a_cancel_before_the_limit_in_other_words_is_not_a_timeout(
+        self, repository_class: type, url: str, words: str
+    ) -> None:
+        repository = repository_class(url)
+        repository._initialized = True
+        connection = FakePostgresConnection(FakeQueryCanceledError(words))
+
+        with (
+            patch.object(repository, "_get_connection", return_value=connection),
+            pytest.raises(SchemaException) as error,
+        ):
+            await repository.execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=7)
+
+        assert str(error.value) == f"Query execution failed: {words}\n"
 
 
 class FakeMySQLError(Exception):
