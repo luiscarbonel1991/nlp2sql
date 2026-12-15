@@ -58,9 +58,9 @@ class SchemaEmbeddingManager:
             cache: Optional cache port for caching results
             index_path: Optional custom path for index storage
             schema_name: Database schema name (default: "public"). Used to isolate embeddings per schema.
-            schema_filters: The schema filters of the tables this index holds. Filters that
-                change which tables are kept get an index of their own (see
-                index_directory_name()); without them the index is the one 0.2.4 used.
+            schema_filters: The schema filters of the tables this index holds. Filters other
+                than the defaults get an index of their own (see index_directory_name());
+                without them, or with only the defaults, the index is the one 0.2.4 used.
 
         Note:
             If embedding_provider is None, the manager will work but search_similar() will

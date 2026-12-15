@@ -80,8 +80,8 @@ schema_filters = {
 }
 ```
 
-Filters are applied before indexing, which improves speed and prompt quality. Filters that
-change which tables are kept have a schema index of their own, and a table they exclude is
+Filters are applied before indexing, which improves speed and prompt quality. Filters other
+than the defaults have a schema index of their own, and a table they exclude is
 not described to the model (see [Schema Filters](CONFIGURATION.md#schema-filters), which
 says where its name can still appear).
 

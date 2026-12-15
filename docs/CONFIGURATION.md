@@ -426,12 +426,13 @@ the filters keep (`customer_id -> customers.customer_id`), and in what you give:
 examples (their SQL, and the tables of their metadata, which also go in the
 `Supporting tables` line) and a `SemanticContext`.
 
-Filters that change which tables are kept have a schema index of their own under
+Filters other than the defaults have a schema index of their own under
 `NLP2SQL_EMBEDDINGS_DIR`, built on the first connect with them: changing the filters builds
-another one. The order of the keys and of the names in the lists does not count. Without
-filters, or with filters that keep what no filters keep (`"exclude_system_tables": True`, the
-default, or empty exclude lists), the index is the one nlp2sql 0.2.4 and earlier built, so it
-is not built again. An index built by 0.2.4 with filters is under that same name: a connect
+another one. Filters are told apart by what they say, not by the tables they keep: the order
+of the keys and of the names in the lists does not count, but `"include_schemas": ["public"]`
+has its own index even when `public` is the only schema. Without filters, or with only the
+defaults (`"exclude_system_tables": True`, empty exclude lists, include lists set to `None`),
+the index is the one nlp2sql 0.2.4 and earlier built, so it is not built again. An index built by 0.2.4 with filters is under that same name: a connect
 with the same filters builds its own index once, a connect without filters keeps using it as
 0.2.4 did, though it holds only the tables those filters kept, and
 `nlp2sql cache clear --embeddings --database-url ...` removes both. The few-shot example

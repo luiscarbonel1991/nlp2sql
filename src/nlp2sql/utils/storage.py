@@ -28,12 +28,12 @@ def index_directory_name(database_url: str, schema_name: str, schema_filters: Ma
     """Directory of one database and schema's schema index and example index.
 
     The schema index holds only the tables its filters keep, so one built with other
-    filters must not be reused: with ``schema_filters`` that change which tables are kept,
+    filters must not be reused: with ``schema_filters`` other than the defaults,
     the name is that of the index without filters, a dash and a digest of the filters
-    (``schema_filters_key()``: the order of keys and names does not count). Without
-    filters, or with filters that keep what no filters keep, it is the name 0.2.4 used,
-    so that index is still found. The example index does not depend on the filters and is
-    named without them.
+    (``schema_filters_key()``: the order of keys and names does not count, but filters
+    are compared by what they say, not by the tables they keep). Without filters, or with
+    only the defaults, it is the name 0.2.4 used, so that index is still found. The
+    example index does not depend on the filters and is named without them.
     """
     name = hashlib.md5(f"{database_url}:{schema_name}".encode(), usedforsecurity=False).hexdigest()
     filters_key = schema_filters_key(schema_filters)
