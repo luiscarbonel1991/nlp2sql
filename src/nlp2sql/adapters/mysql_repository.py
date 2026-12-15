@@ -152,14 +152,18 @@ def _close_without_draining(reader: Any, conn: Connection, *, drain: bool) -> No
     """Close ``conn`` without reading the rows the unbuffered cursor ``reader`` left.
 
     With the appended LIMIT the server sent at most limit + 1 rows, all read, so only the
-    end of the result is left, and ``drain`` lets close() read it. Otherwise the rest can
-    be millions of rows, which PyMySQL's close() would read one by one: the result is
-    marked finished and the connection is closed instead, and the server stops the query
-    when it can no longer send. Errors here never replace the error of the query.
+    end of the result is left, and ``drain`` lets one more fetch read it: the server then
+    ends the query cleanly. Otherwise the rest can be millions of rows, which PyMySQL's
+    close() would read one by one: the result is marked finished and the connection is
+    closed instead, and the server stops the query when it can no longer send. That also
+    happens when the fetch for the end gets a row, because the server did not apply the
+    LIMIT. Errors here never replace the error of the query.
     """
     result = getattr(reader, "_result", None)
     try:
         if reader is not None:
+            if drain and getattr(result, "unbuffered_active", False) and reader.fetchmany(1):
+                drain = False
             if not drain and getattr(result, "unbuffered_active", False):
                 result.unbuffered_active = False
             reader.close()

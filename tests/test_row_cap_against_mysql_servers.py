@@ -28,6 +28,9 @@ BASE = f"{DIGITS} SELECT a.n * 50 + b.n + 1 AS g FROM d AS a CROSS JOIN d AS b O
 MARKER = "nlp2sql_cut_probe"
 # 312.5 million rows; the query's own LIMIT, the largest MySQL takes, keeps nlp2sql's out
 HUGE = f"{DIGITS} SELECT a.n AS {MARKER} FROM d a, d b, d c, d e, d f LIMIT 18446744073709551615"  # noqa: S608
+# MySQL and MariaDB end a # comment at a line feed only: after the lone carriage return,
+# the WHERE, and a LIMIT appended to it, are part of the comment. 312.5 million rows.
+CARRIAGE_RETURN = f"{DIGITS} SELECT a.n AS {MARKER} FROM d a, d b, d c, d e, d f # every row\r WHERE 1 = 1"  # noqa: S608
 # The 8 users of docker/mysql/init-schema.sql, three times over: 512 rows
 USERS_CUBED = (
     "SELECT u1.id AS a, u2.id AS b, u3.id AS c FROM users u1 CROSS JOIN users u2 CROSS JOIN users u3 ORDER BY a, b, c"
@@ -149,6 +152,21 @@ async def test_the_rest_of_a_huge_result_is_never_read(mysql_available: str) -> 
     assert (result["row_count"], result["truncated"]) == (1000, True)
     assert result["executed_sql"] == HUGE
     # The server stops the query at its next write to the closed connection
+    time.sleep(1)
+    assert _sessions_running(mysql_available, MARKER) == 0
+
+
+@pytest.mark.asyncio
+async def test_code_after_a_carriage_return_in_a_comment_gets_no_limit(mysql_available: str) -> None:
+    started = time.monotonic()
+
+    result = await MySQLRepository(mysql_available).execute_query(CARRIAGE_RETURN, limit=1000, timeout_seconds=20)
+
+    # Before, the LIMIT went into the comment, and closing the cursor read every row left
+    # until the statement timeout stopped the query
+    assert time.monotonic() - started < 5  # noqa: PLR2004
+    assert (result["row_count"], result["truncated"]) == (1000, True)
+    assert result["executed_sql"] == CARRIAGE_RETURN
     time.sleep(1)
     assert _sessions_running(mysql_available, MARKER) == 0
 

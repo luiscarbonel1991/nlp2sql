@@ -621,6 +621,25 @@ def _body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
     )
 
 
+def _code_in_a_mysql_line_comment(sql: str, tokens: list[_Token]) -> bool:
+    """Whether code follows a # or -- comment on its line as MySQL reads lines.
+
+    The tokenizer ends a line comment at a carriage return or a line feed, as PostgreSQL
+    does. MySQL and MariaDB end it at a line feed only, so the code after a lone carriage
+    return is part of the comment there, and so is a LIMIT appended after that code.
+    """
+    # Where MySQL ends the last line comment
+    comment_end = -1
+    for token in tokens:
+        if token.kind != "comment":
+            if token.start < comment_end:
+                return True
+        elif not token.text.startswith("/*"):
+            line_feed = sql.find("\n", token.end)
+            comment_end = len(sql) if line_feed == -1 else line_feed
+    return False
+
+
 def _limit_position(sql: str, dialect: object) -> int | None:
     """Where `` LIMIT n`` goes in ``sql``, or None when it cannot be appended.
 
@@ -630,6 +649,8 @@ def _limit_position(sql: str, dialect: object) -> int | None:
     rules = _dialect_of(dialect)
     code = _code_of(sql, rules)
     if not code or _is_word(code[0], "EXPLAIN"):
+        return None
+    if rules is _MYSQL and _code_in_a_mysql_line_comment(sql, _tokenize(sql, rules)):
         return None
     depths = _depths(code)
     if depths is None:
@@ -650,7 +671,9 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
     False when the outer query (outside every parenthesis) has a LIMIT, FETCH or OFFSET,
     a row lock, MariaDB's FOR SYSTEM_TIME, Redshift's SELECT TOP or, under MySQL rules,
     PROCEDURE; for EXPLAIN; when the body is one query in parentheses, alone or before an
-    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; and when the check
+    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; under MySQL rules, when code
+    follows a lone carriage return that ends a # or -- comment (MySQL reads that code as
+    part of the comment); and when the check
     cannot read the query or its parentheses do not match. A LIMIT inside a CTE or a
     subquery, a literal, a quoted name or a comment does not count, and neither does a
     word after a dot (``t.offset``).

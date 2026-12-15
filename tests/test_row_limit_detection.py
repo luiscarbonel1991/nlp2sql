@@ -194,6 +194,25 @@ def test_locks_top_and_procedure_are_left_alone(sql: str, dialect: object) -> No
     assert apply_row_limit(sql, 1001, dialect=dialect) == sql
 
 
+@pytest.mark.parametrize("comment", ["# note", "-- note"], ids=["hash", "dashes"])
+def test_code_after_a_lone_carriage_return_in_a_comment_is_doubt_under_mysql_rules(comment: str) -> None:
+    # MySQL and MariaDB end a # or -- comment at a line feed only: there the code after the
+    # carriage return, and a LIMIT appended to it, are part of the comment
+    sql = f"SELECT a FROM t {comment}\r WHERE a > 1"  # noqa: S608 - fixed SQL
+
+    assert apply_row_limit(sql, 1001, dialect=MYSQL_RULES) == sql
+    # A line feed ends the comment on every server
+    assert apply_row_limit(sql.replace("\r", "\r\n"), 1001, dialect=MYSQL_RULES).endswith("WHERE a > 1 LIMIT 1001")
+    at_the_end = f"SELECT a FROM t\r{comment}\r"  # noqa: S608 - fixed SQL
+    assert apply_row_limit(at_the_end, 1001, dialect=MYSQL_RULES) == "SELECT a FROM t LIMIT 1001"
+
+
+def test_postgresql_ends_a_comment_at_a_carriage_return() -> None:
+    sql = "SELECT a FROM t -- note\r WHERE a > 1"
+
+    assert apply_row_limit(sql, 1001) == f"{sql} LIMIT 1001"
+
+
 @pytest.mark.parametrize("limit", [2.5, True], ids=["float", "bool"])
 def test_a_limit_that_is_not_a_whole_number_is_refused(limit: object) -> None:
     with pytest.raises(TypeError, match="limit must be a whole number"):

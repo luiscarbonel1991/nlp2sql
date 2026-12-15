@@ -58,8 +58,9 @@ class FakeCursor:
         elif "VERSION()" in query:
             self._rows = [{"version": self.driver.version}]
         else:
-            # The server sends no more rows than the LIMIT that ends the query
-            limit = re.search(r" LIMIT (\d+)$", query)
+            # The server sends no more rows than the LIMIT that ends the query, unless it
+            # reads that LIMIT as part of a comment
+            limit = None if self.driver.limit_ignored else re.search(r" LIMIT (\d+)$", query)
             self._rows = [dict(row) for row in self.driver.rows][: int(limit.group(1)) if limit else None]
         self._read = 0
         if self.cursorclass == "SSDictCursor":
@@ -73,6 +74,8 @@ class FakeCursor:
         self.driver.fetches.append(size)
         if self.driver.fetch_error is not None:
             raise self.driver.fetch_error
+        if self.driver.end_error is not None and self._read == len(self._rows):
+            raise self.driver.end_error
         batch = self._rows[self._read : self._read + size]
         self._read += len(batch)
         # Fewer rows than asked: the end of the result was read
@@ -111,6 +114,10 @@ class FakeDriver:
         # of the connection
         self.fetch_error: Exception | None = None
         self.close_error: Exception | None = None
+        # Raised by a fetchmany() that would read the end of the result
+        self.end_error: Exception | None = None
+        # The server sends every row, whatever LIMIT ends the query
+        self.limit_ignored = False
         self.connection_close_error: Exception | None = None
         # The cursor class asked for, None for the connection's own (DictCursor), and the cursor
         self.cursor_classes: list[str | None] = []
@@ -433,10 +440,27 @@ async def test_reads_the_cap_and_one_more_row_on_an_unbuffered_cursor(numbers: F
     assert (result["row_count"], result["truncated"], result["row_limit"]) == (1000, True, 1000)
     # The timeout is set on the buffered cursor, before the unbuffered one runs anything
     assert numbers.cursor_classes == [None, "SSDictCursor"]
-    assert numbers.fetches == [1001]
-    # The server sent 1001 rows, all read: close() reads the end of the result
-    assert numbers.closed_active == [True]
-    assert numbers.drained == [0]
+    # The server sent 1001 rows, all read: one more fetch reads the end of the result
+    assert numbers.fetches == [1001, 1]
+    assert numbers.closed_active == [False]
+    assert numbers.drained == []
+    assert numbers.closed_connections == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_past_an_appended_limit_the_server_did_not_apply_are_not_read(numbers: FakeDriver) -> None:
+    # As when the server reads the LIMIT as part of a comment: every row comes
+    numbers.limit_ignored = True
+    repository = await _initialized(numbers)
+
+    result = await repository.execute_query("SELECT n FROM numbers", limit=1000)
+
+    assert result["executed_sql"] == "SELECT n FROM numbers LIMIT 1001"
+    assert (result["row_count"], result["truncated"]) == (1000, True)
+    # The fetch after the LIMIT's rows got a row, not the end: the 1498 rows left are not read
+    assert numbers.fetches == [1001, 1]
+    assert numbers.closed_active == [False]
+    assert numbers.drained == []
     assert numbers.closed_connections == 1
 
 
@@ -514,14 +538,16 @@ async def test_a_broken_connection_while_reading_keeps_its_error(numbers: FakeDr
 @pytest.mark.asyncio
 async def test_a_connection_that_breaks_at_the_end_of_the_result_keeps_the_rows(numbers: FakeDriver) -> None:
     repository = await _initialized(numbers)
-    # What PyMySQL raises when it reads from a connection that is gone, and closes it twice
-    numbers.close_error = AttributeError("'NoneType' object has no attribute 'settimeout'")
+    # What PyMySQL raises when the connection breaks while it reads the end, and when it is
+    # closed twice
+    numbers.end_error = ServerError(2013, "Lost connection to MySQL server during query")
     numbers.connection_close_error = ServerError(0, "Already closed")
 
     result = await repository.execute_query("SELECT n FROM numbers", limit=1000)
 
     assert (result["row_count"], result["truncated"]) == (1000, True)
-    assert numbers.closed_active == [True]
+    assert numbers.fetches == [1001, 1]
+    assert numbers.drained == []
     # Or PyMySQL would try to read the rest again when the result is garbage-collected
     assert numbers.opened[-1]._result.unbuffered_active is False
     assert numbers.closed_connections == 1
