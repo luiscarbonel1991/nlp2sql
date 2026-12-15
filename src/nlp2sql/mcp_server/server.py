@@ -64,6 +64,8 @@ from nlp2sql import (
     create_and_initialize_service,
     create_repository,
 )
+from nlp2sql.config.settings import settings
+from nlp2sql.core.row_limit import check_max_rows
 from nlp2sql.exceptions import SecurityException
 from nlp2sql.factories import RepositoryFactory
 from nlp2sql.mcp_server.provider import provider_config, provider_label, service_cache_key
@@ -154,16 +156,61 @@ def _hide_database_url(text: str, database: str) -> str:
     return text
 
 
-def _format_error(error: Exception, context: str = "", database: str = "") -> str:
-    """Format error as JSON response, without the connection URL of ``database``."""
-    return json.dumps(
-        {
-            "error": _hide_database_url(str(error), database),
-            "error_type": type(error).__name__,
-            "context": _hide_database_url(context, database),
-        },
-        indent=2,
-    )
+def _format_error(error: Exception, context: str = "", database: str = "", sql: str = "") -> str:
+    """Format error as JSON response, without the connection URL of ``database``.
+
+    When the repository ran other SQL than ``sql`` (it added a LIMIT), that SQL is
+    ``executed_sql``: the database error can quote it.
+    """
+    payload = {
+        "error": _hide_database_url(str(error), database),
+        "error_type": type(error).__name__,
+        "context": _hide_database_url(context, database),
+    }
+    executed_sql = _executed_sql_of(error, sql)
+    if executed_sql:
+        payload["executed_sql"] = executed_sql
+    return json.dumps(payload, indent=2)
+
+
+def _executed_sql_of(error: Exception, sql: str) -> str | None:
+    """The SQL the repository ran when ``error`` happened, if it is not ``sql``."""
+    details = getattr(error, "details", None)
+    executed_sql = details.get("executed_sql") if isinstance(details, dict) else None
+    return executed_sql if isinstance(executed_sql, str) and sql and executed_sql != sql else None
+
+
+def _row_cap(limit: int) -> tuple[int, str | None]:
+    """The rows a tool reads for its ``limit``, and a note when that is less than asked.
+
+    The server's ceiling is NLP2SQL_MAX_ROWS (1000 by default; ``all`` for none), read at
+    each call. A larger ``limit`` is lowered to it. A ``limit`` below 1 is an error, as it
+    is for the repositories: it used to give no rows, or a database error.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be a whole number of 1 or more; got {limit!r}")
+    ceiling = settings.max_rows
+    if ceiling is not None and limit > ceiling:
+        return ceiling, (
+            f"limit {limit} is above this server's maximum of {ceiling} rows (NLP2SQL_MAX_ROWS): "
+            f"at most {ceiling} rows were read"
+        )
+    # Above 2**63 - 2, LIMIT limit + 1 is not a bigint: an error, as in execute_query()
+    return check_max_rows(limit, name="limit"), None
+
+
+def _row_cap_fields(query_result: dict[str, Any], effective: int, note: str | None, sql: str) -> dict[str, Any]:
+    """The keys a tool adds to its rows: whether they were cut, the cap, and the SQL that ran."""
+    fields: dict[str, Any] = {
+        "truncated": bool(query_result.get("truncated", False)),
+        "row_limit": query_result.get("row_limit", effective),
+    }
+    executed_sql = query_result.get("executed_sql")
+    if executed_sql and executed_sql != sql:
+        fields["executed_sql"] = executed_sql
+    if note:
+        fields["row_limit_note"] = note
+    return fields
 
 
 async def _get_cached_service(
@@ -268,12 +315,16 @@ async def ask_database(
         database: Database alias (default, demo, local, test, prod) or connection URL
         schema: Database schema to query (default: "public"). Use this for non-public schemas.
         execute: If True, executes the SQL and returns actual data results
-        limit: Maximum rows to return when executing (default: 100, max: 1000)
+        limit: Maximum rows to return when executing (default: 100). At most the server's
+            NLP2SQL_MAX_ROWS (1000 by default); a larger limit is lowered to it, and
+            row_limit_note says so.
 
     Returns:
         JSON with SQL query, explanation, confidence, and optionally results. When the
         model wrote no SQL, no_query_reason says why, and nothing is executed. When the
-        question asks to change data, warning says that nothing was changed.
+        question asks to change data, warning says that nothing was changed. With
+        results: truncated is true when the query had more rows than row_limit, which
+        were not read; executed_sql is the SQL that ran, when nlp2sql added a LIMIT to it.
 
     Examples:
         - ask_database("Show me top 10 customers by revenue")
@@ -285,6 +336,9 @@ async def ask_database(
         # Resolve database
         database_url = _resolve_database(database)
         database_type = RepositoryFactory.detect_database_type(database_url)
+
+        # A bad limit fails before the model is asked
+        effective, note = _row_cap(limit) if execute else (limit, None)
 
         # Get cached service (fast after first call)
         service = await _get_cached_service(database_url, database_type, schema_name=schema)
@@ -317,17 +371,21 @@ async def ask_database(
                 repository = await _get_repository(database_url, schema)
                 query_result = await repository.execute_query(
                     sql=result["sql"],
-                    limit=min(limit, 1000),
+                    limit=effective,
                 )
                 response["results"] = query_result["results"]
                 response["row_count"] = query_result["row_count"]
                 response["execution_time_ms"] = query_result["execution_time_ms"]
+                response.update(_row_cap_fields(query_result, effective, note, result["sql"]))
             except SecurityException as e:
                 response["execution_error"] = str(e)
                 response["results"] = None
             except Exception as e:
                 response["execution_error"] = _hide_database_url(f"Failed to execute: {e}", database)
                 response["results"] = None
+                executed_sql = _executed_sql_of(e, result["sql"])
+                if executed_sql:
+                    response["executed_sql"] = executed_sql
 
         return json.dumps(response, indent=2, default=str)
 
@@ -451,10 +509,14 @@ async def run_sql(
         sql: The SQL query to execute (SELECT only)
         database: Database alias or connection URL
         schema: Database schema context (default: "public")
-        limit: Maximum rows to return (default: 100, max: 1000)
+        limit: Maximum rows to return (default: 100). At most the server's
+            NLP2SQL_MAX_ROWS (1000 by default); a larger limit is lowered to it, and
+            row_limit_note says so.
 
     Returns:
-        JSON with query results, columns, and execution time
+        JSON with query results, columns, and execution time. truncated is true when the
+        query had more rows than row_limit, which were not read; executed_sql is the SQL
+        that ran, when nlp2sql added a LIMIT to it (also on an error).
 
     Examples:
         - run_sql("SELECT * FROM users WHERE active = true LIMIT 10")
@@ -462,12 +524,13 @@ async def run_sql(
         - run_sql("SELECT name, email FROM customers", database="prod")
     """
     try:
+        effective, note = _row_cap(limit)
         database_url = _resolve_database(database)
         repository = await _get_repository(database_url, schema)
 
         result = await repository.execute_query(
             sql=sql,
-            limit=min(limit, 1000),
+            limit=effective,
         )
 
         return json.dumps(
@@ -476,6 +539,7 @@ async def run_sql(
                 "columns": result["columns"],
                 "row_count": result["row_count"],
                 "execution_time_ms": result["execution_time_ms"],
+                **_row_cap_fields(result, effective, note, sql),
             },
             indent=2,
             default=str,
@@ -492,7 +556,7 @@ async def run_sql(
             indent=2,
         )
     except Exception as e:
-        return _format_error(e, f"SQL: {sql[:100]}...", database)
+        return _format_error(e, f"SQL: {sql[:100]}...", database, sql=sql)
 
 
 # =============================================================================
