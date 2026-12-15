@@ -190,7 +190,8 @@ def test_unreadable_sql_is_left_alone(sql: str) -> None:
     ids=["for-share", "lock-in-share-mode", "for-system-time", "select-top", "procedure-analyse"],
 )
 def test_locks_top_and_procedure_are_left_alone(sql: str, dialect: object) -> None:
-    # MySQL and MariaDB refuse a LIMIT after a lock clause, FOR SYSTEM_TIME or PROCEDURE
+    # MySQL and MariaDB refuse a LIMIT after a lock clause or PROCEDURE, and Redshift with
+    # TOP. MariaDB takes one after FOR SYSTEM_TIME, but FOR is not told apart: in doubt
     assert apply_row_limit(sql, 1001, dialect=dialect) == sql
 
 

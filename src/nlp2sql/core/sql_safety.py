@@ -110,8 +110,9 @@ DEFAULT_QUERY_ROWS = DEFAULT_MAX_ROWS
 # A LIMIT, FETCH or OFFSET of the outer query: a second LIMIT after it is a syntax error,
 # or would change what the query returns
 _LIMIT_WORDS = frozenset({"LIMIT", "FETCH", "OFFSET"})
-# Row locks (FOR UPDATE, FOR SHARE, MySQL's LOCK IN SHARE MODE) and MariaDB's FOR
-# SYSTEM_TIME: MySQL and MariaDB refuse a LIMIT after them
+# Row locks (FOR UPDATE, FOR SHARE, MySQL's LOCK IN SHARE MODE): MySQL and MariaDB refuse
+# a LIMIT after them. MariaDB 11.4 parses one after FOR SYSTEM_TIME, but FOR is not told
+# apart, so such a query gets no LIMIT and is cut while reading
 _AFTER_LIMIT_WORDS = frozenset({"FOR", "LOCK"})
 # MariaDB's SELECT ... PROCEDURE ANALYSE(): its LIMIT goes before PROCEDURE. A reserved
 # word in MySQL and MariaDB only: PostgreSQL allows a column named procedure.
