@@ -15,12 +15,14 @@ import psycopg2
 from psycopg2 import sql as psycopg2_sql
 from psycopg2.extras import RealDictCursor
 
-from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
+from ..core.row_limit import check_max_rows
+from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_explain, is_safe_query
 from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
+from ._psycopg2_rows import read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
 
 logger = get_logger(__name__)
@@ -806,23 +808,34 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
     async def execute_query(
         self,
         sql: str,
-        limit: int = DEFAULT_QUERY_ROWS,
+        limit: int | None = DEFAULT_QUERY_ROWS,
         timeout_seconds: int = 30,
     ) -> Dict[str, Any]:
         """Execute a read-only SQL query and return results.
 
+        With a limit, at most ``limit + 1`` rows are read and ``limit`` are returned; the
+        rest of the result is not read. ``LIMIT limit + 1`` is appended when the outer
+        query has no LIMIT, FETCH or OFFSET; then the query runs on a client cursor.
+        Otherwise it runs on a server-side cursor, except EXPLAIN, whose output is small.
+
         Args:
             sql: The SQL query to execute (must be SELECT/WITH/EXPLAIN)
-            limit: Maximum number of rows to return (max: 1000)
+            limit: Most rows to return, 1000 by default. None returns every row and runs
+                the SQL unchanged.
             timeout_seconds: Query timeout in seconds (default: 30)
 
         Returns:
-            Dictionary with results, columns, row_count, and execution_time_ms
+            Dictionary with results, columns, row_count and execution_time_ms; truncated,
+            True when the query had more than ``limit`` rows; row_limit, the limit; and
+            executed_sql, the SQL that ran
 
         Raises:
+            TypeError: If limit is not a whole number or None
+            ValueError: If limit is below 1
             SecurityException: If query contains prohibited operations
             SchemaException: If query execution fails
         """
+        limit = check_max_rows(limit, name="limit")
         if not self._initialized:
             await self.initialize()
 
@@ -832,8 +845,10 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             logger.warning("Unsafe query rejected", sql=sql[:100], reason=error_message)
             raise SecurityException(f"Query rejected: {error_message}")
 
-        # Apply row limit
-        limited_sql = apply_row_limit(sql, limit)
+        # LIMIT limit + 1 lets the database stop early, and shows whether rows were left out
+        executed_sql = sql if limit is None else apply_row_limit(sql, limit + 1)
+        # A server-side cursor reads no more than it fetches, but never runs in parallel
+        server_side = limit is not None and executed_sql == sql and not is_explain(sql)
         # When the query was sent: a cancel at or after the limit is the statement timeout's
         sent: List[float] = []
 
@@ -853,23 +868,23 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                 cursor.close()
 
                 # Execute the actual query
-                cursor = conn.cursor(cursor_factory=RealDictCursor)
                 sent.append(time.monotonic())
-                cursor.execute(limited_sql)
-                rows = cursor.fetchall()
-                columns = [desc[0] for desc in cursor.description] if cursor.description else []
-                cursor.close()
+                rows, columns, truncated = read_rows(conn, executed_sql, limit, server_side=server_side)
 
                 execution_time_ms = round((time.time() - start_time) * 1000, 2)
 
                 return {
-                    "results": [dict(row) for row in rows],
+                    "results": rows,
                     "columns": columns,
                     "row_count": len(rows),
                     "execution_time_ms": execution_time_ms,
+                    "truncated": truncated,
+                    "row_limit": limit,
+                    "executed_sql": executed_sql,
                 }
             finally:
-                # Closing rolls the transaction back and ends the session with its settings
+                # Closing rolls the transaction back and ends the session with its settings,
+                # and drops a server-side cursor with the rows it did not read
                 conn.close()
 
         try:

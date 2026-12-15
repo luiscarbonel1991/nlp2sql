@@ -22,6 +22,7 @@ REPOSITORIES = [
 def connection(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     conn = MagicMock()
     conn.cursor.return_value.fetchall.return_value = [{"id": 1}]
+    conn.cursor.return_value.fetchmany.return_value = [{"id": 1}]
     conn.cursor.return_value.description = [("id",)]
     monkeypatch.setattr(psycopg2, "connect", MagicMock(return_value=conn))
     return conn

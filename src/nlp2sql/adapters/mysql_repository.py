@@ -20,6 +20,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from ..core.row_limit import check_max_rows, cut_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
 from ..core.statement_timeout import client_timeout_error, statement_timeout_error
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
@@ -141,6 +142,38 @@ def _error_code(error: BaseException) -> int | None:
     """The server's error number of a PyMySQL error, None for any other exception."""
     code = error.args[0] if error.args else None
     return code if isinstance(code, int) else None
+
+
+def _columns(cursor: Any) -> list[str]:  # noqa: ANN401 - a PyMySQL cursor
+    return [column[0] for column in cursor.description] if cursor.description else []
+
+
+def _close_without_draining(reader: Any, conn: Connection, *, drain: bool) -> None:  # noqa: ANN401 - a PyMySQL cursor
+    """Close ``conn`` without reading the rows the unbuffered cursor ``reader`` left.
+
+    With the appended LIMIT the server sent at most limit + 1 rows, all read, so only the
+    end of the result is left, and ``drain`` lets close() read it. Otherwise the rest can
+    be millions of rows, which PyMySQL's close() would read one by one: the result is
+    marked finished and the connection is closed instead, and the server stops the query
+    when it can no longer send. Errors here never replace the error of the query.
+    """
+    result = getattr(reader, "_result", None)
+    try:
+        if reader is not None:
+            if not drain and getattr(result, "unbuffered_active", False):
+                result.unbuffered_active = False
+            reader.close()
+    except Exception as error:
+        # A connection that broke (2013) cannot be read to the end
+        logger.debug("Closing the query's cursor failed", error=str(error))
+        # Or the result tries the same read again when it is garbage-collected
+        if result is not None:
+            result.unbuffered_active = False
+    finally:
+        try:
+            conn.close()
+        except Exception as error:
+            logger.debug("Closing the query's connection failed", error=str(error))
 
 
 class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
@@ -551,23 +584,35 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
     async def execute_query(
         self,
         sql: str,
-        limit: int = DEFAULT_QUERY_ROWS,
+        limit: int | None = DEFAULT_QUERY_ROWS,
         timeout_seconds: int = 30,
     ) -> dict[str, Any]:
         """Execute a read-only SQL query and return results.
 
+        With a limit, the query runs on an unbuffered cursor: at most ``limit + 1`` rows
+        are read and ``limit`` are returned. ``LIMIT limit + 1`` is appended when the outer
+        query has no LIMIT, FETCH or OFFSET. Otherwise the rows past ``limit + 1`` are not
+        read: the connection is closed under them, and the server stops the query when it
+        can no longer send, which it counts in Aborted_clients.
+
         Args:
             sql: The SQL query to execute (must be SELECT/WITH/EXPLAIN)
-            limit: Maximum number of rows to return (max: 1000)
+            limit: Most rows to return, 1000 by default. None returns every row and runs
+                the SQL unchanged.
             timeout_seconds: Query timeout in seconds (default: 30)
 
         Returns:
-            Dictionary with results, columns, row_count, and execution_time_ms
+            Dictionary with results, columns, row_count and execution_time_ms; truncated,
+            True when the query had more than ``limit`` rows; row_limit, the limit; and
+            executed_sql, the SQL that ran
 
         Raises:
+            TypeError: If limit is not a whole number or None
+            ValueError: If limit is below 1
             SecurityException: If query contains prohibited operations
             SchemaException: If query execution fails
         """
+        limit = check_max_rows(limit, name="limit")
         if not self._initialized:
             await self.initialize()
 
@@ -576,32 +621,49 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             logger.warning("Unsafe query rejected", sql=sql[:100], reason=error_message)
             raise SecurityException(f"Query rejected: {error_message}")
 
-        limited_sql = apply_row_limit(sql, limit, dialect=DIALECT)
+        # LIMIT limit + 1 lets the server stop early, and shows whether rows were left out
+        executed_sql = sql if limit is None else apply_row_limit(sql, limit + 1, dialect=DIALECT)
         timeout_seconds = int(timeout_seconds)
 
         def _run_query() -> dict[str, Any]:
             start_time = time.time()
             conn = self._get_connection(read_timeout=timeout_seconds + CLIENT_TIMEOUT_MARGIN_SECONDS)
+            reader = None
+            # Read the end of the result only when the server sent at most limit + 1 rows, all read
+            drain = False
             try:
+                # Buffered, and done before the unbuffered cursor runs anything
                 with conn.cursor() as cursor:
                     if self._is_mariadb:
                         cursor.execute(f"SET SESSION max_statement_time = {timeout_seconds}")
                     else:
                         cursor.execute(f"SET SESSION max_execution_time = {timeout_seconds * 1000}")
-                    # No arguments: a % in the query is SQL, not a placeholder
-                    cursor.execute(limited_sql)
-                    rows = cursor.fetchall()
-                    columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                if limit is None:
+                    with conn.cursor() as cursor:
+                        # No arguments: a % in the query is SQL, not a placeholder
+                        cursor.execute(executed_sql)
+                        rows, truncated = list(cursor.fetchall()), False
+                        columns = _columns(cursor)
+                else:
+                    reader = conn.cursor(self._driver.cursors.SSDictCursor)
+                    reader.execute(executed_sql)
+                    # fetchmany() gives () when there are no rows
+                    rows, truncated = cut_rows(list(reader.fetchmany(limit + 1)), limit)
+                    columns = _columns(reader)
+                    drain = executed_sql != sql
 
                 return {
                     "results": [dict(row) for row in rows],
                     "columns": columns,
                     "row_count": len(rows),
                     "execution_time_ms": round((time.time() - start_time) * 1000, 2),
+                    "truncated": truncated,
+                    "row_limit": limit,
+                    "executed_sql": executed_sql,
                 }
             finally:
                 # Closing rolls the transaction back and ends the session with its settings
-                conn.close()
+                _close_without_draining(reader, conn, drain=drain)
 
         try:
             result = await asyncio.to_thread(_run_query)

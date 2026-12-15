@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..core.row_limit import DEFAULT_MAX_ROWS
 from ..ports.query_execution import QueryExecutionPort
 from ..ports.schema_repository import SchemaRepositoryPort
 
@@ -16,5 +17,6 @@ class SchemaRepositoryExecutionAdapter(QueryExecutionPort):
         self,
         sql: str,
         timeout_seconds: int = 30,
+        limit: int | None = DEFAULT_MAX_ROWS,
     ) -> dict[str, object]:
-        return await self.repository.execute_query(sql=sql, timeout_seconds=timeout_seconds)
+        return await self.repository.execute_query(sql=sql, limit=limit, timeout_seconds=timeout_seconds)

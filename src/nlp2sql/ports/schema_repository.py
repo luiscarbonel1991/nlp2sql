@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from ..core.row_limit import DEFAULT_MAX_ROWS
+
 
 @dataclass
 class TableInfo:
@@ -77,14 +79,16 @@ class SchemaRepositoryPort(ABC):
     async def execute_query(
         self,
         sql: str,
-        limit: int = 100,
+        limit: int | None = DEFAULT_MAX_ROWS,
         timeout_seconds: int = 30,
     ) -> Dict[str, Any]:
         """Execute a read-only SQL query and return results.
 
         Args:
             sql: The SQL query to execute (must be SELECT/WITH/EXPLAIN)
-            limit: Maximum number of rows to return (max: 1000)
+            limit: Most rows to return, 1000 by default: the first ``limit`` rows of the
+                result, which the built-in repositories cut while reading. None returns
+                every row and runs the SQL unchanged.
             timeout_seconds: Query timeout in seconds (default: 30)
 
         Returns:
@@ -93,8 +97,16 @@ class SchemaRepositoryPort(ABC):
                 - columns: List of column names
                 - row_count: Number of rows returned
                 - execution_time_ms: Query execution time
+            The built-in repositories also return:
+                - truncated: True when the query had more than ``limit`` rows, which
+                  were not returned
+                - row_limit: The limit the query ran with, None for none
+                - executed_sql: The SQL sent to the database, which can end in a
+                  LIMIT added to stop the database early
 
         Raises:
+            TypeError: If limit is not a whole number or None (built-in repositories)
+            ValueError: If limit is below 1 (built-in repositories)
             SecurityException: If query contains prohibited operations
             SchemaException: If query execution fails
         """
