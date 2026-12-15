@@ -192,7 +192,8 @@ result = await nlp.ask("Every order of 2024", validate=True, max_rows=None)  # e
 
 - **`LIMIT cap + 1` is added** to SQL whose outer query (outside every parenthesis) has no
   `LIMIT`, `FETCH` or `OFFSET`, so the database itself stops early: an `ORDER BY` becomes a
-  top-N sort. It is never added to `EXPLAIN`, to SQL whose whole body is in parentheses, after
+  top-N sort. It is never added to `EXPLAIN`, to SQL whose body is one query in parentheses
+  (`WITH x AS (...) (SELECT ... LIMIT 5) ORDER BY a`, where PostgreSQL would put it inside), after
   Redshift's `SELECT TOP`, MariaDB's `FOR SYSTEM_TIME` or `PROCEDURE ANALYSE()`, nor to SQL the
   check cannot read.
 - **Reading stops at the cap.** The built-in repositories read at most the cap plus one row

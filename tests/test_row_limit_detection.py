@@ -26,6 +26,8 @@ APPENDED_EVERYWHERE = {
     "intersect": "SELECT a FROM t INTERSECT SELECT b FROM u",
     "except": "SELECT a FROM t EXCEPT SELECT b FROM u",
     "union-with-a-parenthesized-last-branch": "SELECT a FROM t UNION (SELECT b FROM u LIMIT 5)",
+    # A set operation of parenthesized queries is a query of its own, which takes a LIMIT
+    "cte-then-parenthesized-union-branch": "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5) UNION SELECT 2",
     "trailing-semicolon": "SELECT * FROM t;",
     "trailing-dash-comment": "SELECT * FROM t -- note",
     "semicolon-then-comment": "SELECT * FROM t; -- done",
@@ -76,6 +78,13 @@ KEPT_EVERYWHERE = {
     "union-with-a-limit": "SELECT a FROM t UNION SELECT b FROM u LIMIT 10",
     "parenthesized-body": "(SELECT a FROM t LIMIT 5)",
     "cte-then-parenthesized-body": "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5)",
+    # PostgreSQL puts a LIMIT after the ORDER BY into the query in the parentheses
+    "parenthesized-body-then-order-by": "(SELECT a FROM t LIMIT 5) ORDER BY a",
+    "cte-then-parenthesized-body-then-order-by": "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5) ORDER BY a",
+    "cte-then-doubly-parenthesized-body": "WITH x AS (SELECT 1 AS a) ((SELECT a FROM x OFFSET 1)) ORDER BY a",
+    "cte-then-parenthesized-union-then-order-by": (
+        "WITH x AS (SELECT 1 AS a) ((SELECT a FROM x) UNION (SELECT 2) LIMIT 5) ORDER BY 1"
+    ),
     "explain": "EXPLAIN SELECT * FROM t",
     "explain-analyze": "explain analyze select 1",
     "for-share": "SELECT * FROM t FOR SHARE",

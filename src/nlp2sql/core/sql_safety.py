@@ -116,6 +116,8 @@ _AFTER_LIMIT_WORDS = frozenset({"FOR", "LOCK"})
 # MariaDB's SELECT ... PROCEDURE ANALYSE(): its LIMIT goes before PROCEDURE. A reserved
 # word in MySQL and MariaDB only: PostgreSQL allows a column named procedure.
 _MYSQL_AFTER_LIMIT_WORDS = frozenset({"PROCEDURE"})
+# A LIMIT after a set operation applies to all of it, whatever its parts hold
+_SET_OPERATIONS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 
 # PostgreSQL's whitespace. Other Unicode spaces are identifier characters to it.
 _WHITESPACE = " \t\n\r\f\v"
@@ -601,12 +603,22 @@ def _limits_the_rows(code: list[_Token], index: int, stop_words: frozenset[str])
     )
 
 
-def _whole_body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
-    """Whether the query ends in a ")" whose "(" starts the body: (SELECT ...), or WITH x AS (...) (SELECT ...)."""
-    if not _is_symbol(code[-1], ")"):
-        return False
-    start = max(index for index, token in enumerate(code[:-1]) if depths[index] == 0 and _is_symbol(token, "("))
-    return start == 0 or _is_symbol(code[start - 1], ")")
+def _body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
+    """Whether the body of the query is one query in parentheses, alone or before an ORDER BY.
+
+    (SELECT ...), WITH x AS (...) (SELECT ...) and WITH x AS (...) (SELECT ... LIMIT 5)
+    ORDER BY a: PostgreSQL puts a LIMIT after it into the query in the parentheses, which
+    can have one already ("multiple LIMIT clauses not allowed"). A set operation (UNION,
+    INTERSECT, EXCEPT) of queries in parentheses is a query of its own and takes a LIMIT.
+    """
+    outer = [index for index, depth in enumerate(depths) if depth == 0]
+    # The body starts at the start, or right after the ")" of the last CTE
+    starts_in_parentheses = any(
+        _is_symbol(code[index], "(") and (index == 0 or _is_symbol(code[index - 1], ")")) for index in outer
+    )
+    return starts_in_parentheses and not any(
+        _is_keyword(code, index) and code[index].text.upper() in _SET_OPERATIONS for index in outer
+    )
 
 
 def _limit_position(sql: str, dialect: object) -> int | None:
@@ -626,7 +638,7 @@ def _limit_position(sql: str, dialect: object) -> int | None:
     # Only the outer query counts: a LIMIT inside a CTE or a subquery bounds that part
     if any(depth == 0 and _limits_the_rows(code, index, stop_words) for index, depth in enumerate(depths)):
         return None
-    if _whole_body_in_parentheses(code, depths):
+    if _body_in_parentheses(code, depths):
         return None
     # After the last token, so a trailing semicolon or -- comment cannot swallow the LIMIT
     return code[-1].end
@@ -637,7 +649,8 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
 
     False when the outer query (outside every parenthesis) has a LIMIT, FETCH or OFFSET,
     a row lock, MariaDB's FOR SYSTEM_TIME, Redshift's SELECT TOP or, under MySQL rules,
-    PROCEDURE; for EXPLAIN; when the whole body is in parentheses; and when the check
+    PROCEDURE; for EXPLAIN; when the body is one query in parentheses, alone or before an
+    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; and when the check
     cannot read the query or its parentheses do not match. A LIMIT inside a CTE or a
     subquery, a literal, a quoted name or a comment does not count, and neither does a
     word after a dot (``t.offset``).

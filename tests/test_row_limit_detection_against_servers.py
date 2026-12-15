@@ -34,8 +34,10 @@ POSTGRES_QUERIES = [
     "WITH x AS MATERIALIZED (SELECT 1 AS a LIMIT 1) SELECT a FROM x",
     "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 5) SELECT n FROM r",
     "WITH x AS (SELECT 1 AS a) (SELECT a FROM x) UNION (SELECT a FROM x)",
+    "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5) UNION SELECT 2",
     "WITH x AS (SELECT 1 AS a) VALUES (1), (2)",
     "SELECT 1 AS a UNION (SELECT 2 LIMIT 1)",
+    "SELECT 1 AS a UNION (SELECT 2 LIMIT 1) ORDER BY 1",
     "SELECT 1 AS a UNION ALL SELECT 2 ORDER BY 1",
     "SELECT 1 AS a INTERSECT SELECT 1",
     "SELECT 1 AS a EXCEPT (SELECT 2)",
@@ -69,6 +71,8 @@ MYSQL_QUERIES = [
     "WITH x AS (SELECT 1 AS a LIMIT 1) SELECT a FROM x",
     "SELECT 1 AS a UNION SELECT 2",
     "SELECT 1 AS a UNION (SELECT 2 LIMIT 1)",
+    "SELECT 1 AS a UNION (SELECT 2 LIMIT 1) ORDER BY 1",
+    "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5) UNION SELECT 2",
     "SELECT 1 AS a INTERSECT SELECT 1",
     "SELECT a, COUNT(*) FROM (SELECT 1 AS a) s GROUP BY a WITH ROLLUP",
     "SELECT a FROM (SELECT 1 AS a) s WINDOW w AS (ORDER BY a)",
@@ -80,6 +84,15 @@ MYSQL_QUERIES = [
 
 # MariaDB's GROUP_CONCAT takes a LIMIT of its own; MySQL's does not
 MARIADB_QUERIES = ["SELECT GROUP_CONCAT(a ORDER BY a LIMIT 1) FROM (SELECT 1 AS a UNION SELECT 2) s"]
+
+# Queries that keep their SQL: the body is one query in parentheses with a limit of its own,
+# then an ORDER BY. PostgreSQL puts a LIMIT appended after it into that query, where it
+# was "multiple LIMIT clauses not allowed" (or OFFSET).
+KEPT_QUERIES = [
+    "WITH x AS (SELECT 1 AS a UNION ALL SELECT 2) (SELECT a FROM x LIMIT 5) ORDER BY a",
+    "WITH x AS (SELECT 1 AS a UNION ALL SELECT 2) ((SELECT a FROM x LIMIT 5)) ORDER BY a",
+]
+POSTGRES_KEPT_QUERIES = ["WITH x AS (SELECT 1 AS a UNION ALL SELECT 2) (SELECT a FROM x OFFSET 1) ORDER BY a"]
 
 
 def _same_rows(rows: list[dict]) -> list[str]:
@@ -96,6 +109,15 @@ async def _with_and_without_the_limit(repository: object, sql: str) -> None:
     assert capped["columns"] == as_written["columns"]
     assert _same_rows(capped["results"]) == _same_rows(as_written["results"])
     assert capped["truncated"] is as_written["truncated"] is False
+
+
+async def _kept_as_written(repository: object, sql: str) -> None:
+    capped = await repository.execute_query(sql, limit=1000)
+    as_written = await repository.execute_query(sql, limit=None)
+
+    assert capped["executed_sql"] == sql
+    assert capped["results"] == as_written["results"]
+    assert capped["truncated"] is False
 
 
 @pytest.mark.parametrize(
@@ -124,3 +146,18 @@ async def test_mysql_and_mariadb_return_the_same_rows(sql: str, mysql_available:
     if sql in MARIADB_QUERIES and not mysql_available.startswith("mariadb://"):
         pytest.skip("MySQL's GROUP_CONCAT takes no LIMIT")
     await _with_and_without_the_limit(MySQLRepository(mysql_available), sql)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", KEPT_QUERIES + POSTGRES_KEPT_QUERIES)
+async def test_postgres_runs_a_parenthesized_body_as_written(sql: str, postgres_available: str) -> None:
+    await _kept_as_written(PostgreSQLRepository(postgres_available), sql)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", KEPT_QUERIES)
+async def test_mysql_and_mariadb_run_a_parenthesized_body_as_written(sql: str, mysql_available: str) -> None:
+    pytest.importorskip("pymysql")
+    from nlp2sql.adapters.mysql_repository import MySQLRepository
+
+    await _kept_as_written(MySQLRepository(mysql_available), sql)
