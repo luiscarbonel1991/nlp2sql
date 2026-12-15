@@ -103,7 +103,8 @@ def test_the_rule_asks_for_no_sql_and_keeps_reads_answered() -> None:
     # Reads described with the same words are answered
     assert "the biggest drop in orders" in READ_ONLY_RULE
     assert "orders updated in November" in READ_ONLY_RULE
-    # explain() sends "Explain this SQL query: <sql>" through the same call, a DELETE too
+    # A question that asks to explain SQL, a DELETE too, is answered. explain() itself is sent
+    # without the rule (tests/test_explain_without_read_only_rule.py)
     assert "or asks to explain SQL" in READ_ONLY_RULE
     assert len(READ_ONLY_RULE) < MAX_RULE_LENGTH
 

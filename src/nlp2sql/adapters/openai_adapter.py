@@ -11,6 +11,7 @@ from openai.types.chat.chat_completion import Choice
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ..config.settings import settings
+from ..core.database_prompts import gets_read_only_rule
 from ..core.provider_config import ProviderConfig
 from ..exceptions import ProviderException, ProviderResponseFormatError, TokenLimitException
 from ..ports.ai_provider import AIProviderPort, AIProviderType, QueryContext, QueryResponse, validation_unavailable
@@ -305,7 +306,9 @@ class OpenAIAdapter(AIProviderPort):
 
             # Build prompt
             prompt = self._build_prompt(context)
-            system_prompt = self._get_system_prompt(context.database_type)
+            system_prompt = self._get_system_prompt(
+                context.database_type, read_only_rule=gets_read_only_rule(context.metadata)
+            )
 
             # Make API call; malformed output is asked for again once
             messages = [
@@ -464,8 +467,11 @@ class OpenAIAdapter(AIProviderPort):
         - estimated_performance: string indicating expected performance (fast/medium/slow)
         """
 
-    def _get_system_prompt(self, database_type: str) -> str:
-        """Get system prompt for the database type."""
+    def _get_system_prompt(self, database_type: str, *, read_only_rule: bool = True) -> str:
+        """Get system prompt for the database type.
+
+        ``read_only_rule=False`` leaves out READ_ONLY_RULE, for ``explain()``.
+        """
         base_prompt = """You are an expert SQL query generator specializing in converting natural language questions into accurate, optimized SQL queries.
 
 CRITICAL: You MUST respond with valid JSON only. No additional text, no markdown, no explanations outside the JSON.
@@ -484,6 +490,8 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
         specific_prompt = get_database_hint(database_type)
         prompt = f"{base_prompt} {specific_prompt}".rstrip()
 
+        if not read_only_rule:
+            return prompt
         return f"{prompt}\n\n{READ_ONLY_RULE}"
 
     @staticmethod
@@ -557,7 +565,9 @@ Ensure the JSON is properly formatted with no syntax errors. Escape any quotes i
         """Validate that context doesn't exceed token limits."""
         # Build prompt to count tokens
         prompt = self._build_prompt(context)
-        system_prompt = self._get_system_prompt(context.database_type)
+        system_prompt = self._get_system_prompt(
+            context.database_type, read_only_rule=gets_read_only_rule(context.metadata)
+        )
 
         # Count tokens
         prompt_tokens = self.get_token_count(prompt)
