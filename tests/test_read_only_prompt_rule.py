@@ -1,4 +1,4 @@
-"""The prompt says that nlp2sql only reads, and drops the default "Intent: select" (#NEW).
+"""The prompt says that nlp2sql only reads, and drops the default "Intent: select" (#158).
 
 The system prompts never said that nlp2sql only runs read-only queries, and the prompt
 labeled every question without an intent keyword "Intent: select", also "Delete all the
