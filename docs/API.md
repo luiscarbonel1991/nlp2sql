@@ -496,6 +496,18 @@ prints the two values resolved for the question and where each came from. The te
 printed for every model, but a model that takes none is not sent it; the models that take one
 are listed under [Generation Settings](CONFIGURATION.md#generation-settings).
 
+Without `--validate` or `--repair` the SQL is checked but not run: `[OK] SQL validation: Passed`
+means that the checks passed, and a line after it,
+`[INFO] SQL not executed (use --validate to run it)`, says that the SQL was not run. SQL that
+passes the checks can still fail when it runs. With either option, `[INFO] SQL not executed` is
+printed only for an answer that did not run. An answer with no SQL is never run, so its line
+has no hint, with or without the options.
+
+The validation lines come in this order: the verdict (`[OK] SQL validation: Passed` or
+`[WARNING] SQL validation issues: [...]`), then the warning for a question that asks to change
+data (`[WARNING] The question asks to change data ...`), if there is one, then
+`[INFO] SQL not executed`, if the SQL was not run.
+
 ### `nlp2sql benchmark`
 
 Benchmark one or more providers against the same workload.
