@@ -471,16 +471,32 @@ def echo_generation_parameters(parameters: GenerationParameters) -> None:
     click.echo(f"📏 Max tokens: {parameters.max_tokens} ({max_tokens_source})")
 
 
+# `--config` and `init` never did anything: no command reads a configuration file. They are
+# hidden from --help and warn on stderr until 0.3.0 removes them (#129, #140). click's own
+# `deprecated` argument on an option needs click 8.2, and nlp2sql allows click 8.0.
+_CONFIGURATION_INSTEAD = "Use environment variables and command options (docs/CONFIGURATION.md)."
+_CONFIG_OPTION_DEPRECATION = (
+    "[WARNING] --config is deprecated and has no effect: no command reads the file. "
+    f"It will be removed in 0.3.0. {_CONFIGURATION_INSTEAD}"
+)
+_INIT_DEPRECATION = (
+    "[WARNING] nlp2sql init is deprecated and has no effect: no command reads the file it writes. "
+    f"It will be removed in 0.3.0. {_CONFIGURATION_INSTEAD}"
+)
+
+
 @click.group()
 @click.version_option()
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
-@click.option("--config", type=click.Path(), help="Configuration file path")
+@click.option("--config", type=click.Path(), hidden=True, help="Deprecated, has no effect; removed in 0.3.0")
 @click.pass_context
 def cli(ctx, verbose, config):
     """nlp2sql - Advanced Natural Language to SQL converter with multiple AI providers."""
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
-    ctx.obj["config"] = config
+
+    if config is not None:
+        click.echo(_CONFIG_OPTION_DEPRECATION, err=True)
 
     setup_logging(verbose)
 
@@ -501,12 +517,10 @@ def version():
 def config(ctx):
     """Show the current configuration."""
     verbose = ctx.obj.get("verbose", False)
-    config_path = ctx.obj.get("config", "Not set")
 
     click.echo("[CONFIG] Current Configuration")
     click.echo("=" * 25)
     click.echo(f"Verbose mode: {'✅' if verbose else '❌'}")
-    click.echo(f"Config file: {config_path}")
 
     click.echo("\n🔑 API Keys Status:")
     for provider, name in PROVIDER_NAMES.items():
@@ -524,9 +538,10 @@ def config(ctx):
         click.echo("   [ERROR] DATABASE_URL: Not set")
 
 
-@cli.command(name="init")
+@cli.command(name="init", hidden=True)
 def init():
-    """Create a new configuration file."""
+    """Deprecated: write nplsql.toml, which no command reads. Removed in 0.3.0."""
+    click.echo(_INIT_DEPRECATION, err=True)
     config_path = Path("nplsql.toml")
     if config_path.exists():
         click.echo("[ERROR] Configuration file already exists.")
