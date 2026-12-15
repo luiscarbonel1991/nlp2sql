@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import numbers
 import re
 import string
 import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import NamedTuple
+
+from .row_limit import DEFAULT_MAX_ROWS
 
 # SQL patterns that are not allowed for security (read-only enforcement).
 # Checked on the query's code only: literals, quoted names and comments are left out.
@@ -30,6 +33,12 @@ DANGEROUS_SQL_PATTERNS = [
     r"\bVACUUM\b",
     # SELECT ... INTO creates a table
     r"\bINTO\b",
+    # Shared row locks: a query that only reads must not lock the rows it reads, and a
+    # read-only MySQL or MariaDB session takes them. FOR UPDATE and FOR NO KEY UPDATE are
+    # refused by UPDATE above.
+    r"\bFOR\s+SHARE\b",
+    r"\bFOR\s+KEY\s+SHARE\b",
+    r"\bLOCK\s+IN\s+SHARE\s+MODE\b",
 ]
 
 # Functions that run SQL on another connection or from a string the check cannot see
@@ -93,8 +102,20 @@ ALLOWED_QUERY_PREFIXES = ("SELECT", "WITH", "EXPLAIN")
 _WRITE_KEYWORDS = ("INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE")
 _WRITE_KEYWORD = re.compile(rf"\b({'|'.join(_WRITE_KEYWORDS)})\b", re.IGNORECASE)
 
+# Kept for code that imports it. apply_row_limit no longer lowers a limit to it.
 MAX_QUERY_ROWS = 1000
-DEFAULT_QUERY_ROWS = 100
+# The default limit of the repositories' execute_query()
+DEFAULT_QUERY_ROWS = DEFAULT_MAX_ROWS
+
+# A LIMIT, FETCH or OFFSET of the outer query: a second LIMIT after it is a syntax error,
+# or would change what the query returns
+_LIMIT_WORDS = frozenset({"LIMIT", "FETCH", "OFFSET"})
+# Row locks (FOR UPDATE, FOR SHARE, MySQL's LOCK IN SHARE MODE) and MariaDB's FOR
+# SYSTEM_TIME: MySQL and MariaDB refuse a LIMIT after them
+_AFTER_LIMIT_WORDS = frozenset({"FOR", "LOCK"})
+# MariaDB's SELECT ... PROCEDURE ANALYSE(): its LIMIT goes before PROCEDURE. A reserved
+# word in MySQL and MariaDB only: PostgreSQL allows a column named procedure.
+_MYSQL_AFTER_LIMIT_WORDS = frozenset({"PROCEDURE"})
 
 # PostgreSQL's whitespace. Other Unicode spaces are identifier characters to it.
 _WHITESPACE = " \t\n\r\f\v"
@@ -493,7 +514,8 @@ def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:
     The query is split into tokens first, so keywords, function names and semicolons
     inside string literals ('...', E'...', $$...$$), quoted names and comments do not count,
     and nothing a literal could hide is missed. Queries the check cannot read the way
-    every supported server would are rejected.
+    every supported server would are rejected. So are row locks (FOR UPDATE, FOR NO KEY
+    UPDATE, FOR SHARE, FOR KEY SHARE, LOCK IN SHARE MODE): a read must not lock rows.
 
     Args:
         sql: The SQL query to validate.
@@ -533,32 +555,143 @@ def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:
     return True, ""
 
 
-def apply_row_limit(sql: str, limit: int, *, dialect: object = None) -> str:
-    """Ensure query has a row limit applied.
+def _code_of(sql: str, rules: _Dialect) -> list[_Token] | None:
+    """The tokens of ``sql`` without comments and trailing semicolons; None if unreadable."""
+    try:
+        tokens = _tokenize(sql, rules)
+    except _UnreadableQueryError:
+        return None
+    code = [token for token in tokens if token.kind != "comment"]
+    while code and _is_symbol(code[-1], ";"):
+        code.pop()
+    return code
+
+
+def _is_keyword(code: list[_Token], index: int) -> bool:
+    """Whether the token at ``index`` is a word that is not the second part of a.name."""
+    return code[index].kind == "word" and not (index and _is_symbol(code[index - 1], "."))
+
+
+def _depths(code: list[_Token]) -> list[int] | None:
+    """How many parentheses each token is inside; None when they do not match.
+
+    A parenthesis has the depth of the code around it, so the outer query is depth 0.
+    """
+    depths: list[int] = []
+    depth = 0
+    for token in code:
+        if _is_symbol(token, ")"):
+            depth -= 1
+            if depth < 0:
+                return None
+        depths.append(depth)
+        if _is_symbol(token, "("):
+            depth += 1
+    return depths if depth == 0 else None
+
+
+def _limits_the_rows(code: list[_Token], index: int, stop_words: frozenset[str]) -> bool:
+    """Whether the outer-query token at ``index`` limits the rows or must come after a LIMIT."""
+    if not _is_keyword(code, index):
+        return False
+    word = code[index].text.upper()
+    # SELECT TOP n (Redshift) is a limit, and no LIMIT can follow it
+    return word in stop_words or (
+        word == "TOP" and index > 0 and _is_word(code[index - 1], "SELECT", "DISTINCT", "ALL")
+    )
+
+
+def _whole_body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
+    """Whether the query ends in a ")" whose "(" starts the body: (SELECT ...), or WITH x AS (...) (SELECT ...)."""
+    if not _is_symbol(code[-1], ")"):
+        return False
+    start = max(index for index, token in enumerate(code[:-1]) if depths[index] == 0 and _is_symbol(token, "("))
+    return start == 0 or _is_symbol(code[start - 1], ")")
+
+
+def _limit_position(sql: str, dialect: object) -> int | None:
+    """Where `` LIMIT n`` goes in ``sql``, or None when it cannot be appended.
+
+    None when in doubt: a LIMIT that is not appended only costs speed (the repositories
+    still stop reading at the cap), a second LIMIT is a syntax error.
+    """
+    rules = _dialect_of(dialect)
+    code = _code_of(sql, rules)
+    if not code or _is_word(code[0], "EXPLAIN"):
+        return None
+    depths = _depths(code)
+    if depths is None:
+        return None
+    stop_words = _LIMIT_WORDS | _AFTER_LIMIT_WORDS | (_MYSQL_AFTER_LIMIT_WORDS if rules is _MYSQL else frozenset())
+    # Only the outer query counts: a LIMIT inside a CTE or a subquery bounds that part
+    if any(depth == 0 and _limits_the_rows(code, index, stop_words) for index, depth in enumerate(depths)):
+        return None
+    if _whole_body_in_parentheses(code, depths):
+        return None
+    # After the last token, so a trailing semicolon or -- comment cannot swallow the LIMIT
+    return code[-1].end
+
+
+def can_append_limit(sql: str, *, dialect: object = None) -> bool:
+    """Whether ``sql LIMIT n`` is the same query with at most n rows, read as the server reads it.
+
+    False when the outer query (outside every parenthesis) has a LIMIT, FETCH or OFFSET,
+    a row lock, MariaDB's FOR SYSTEM_TIME, Redshift's SELECT TOP or, under MySQL rules,
+    PROCEDURE; for EXPLAIN; when the whole body is in parentheses; and when the check
+    cannot read the query or its parentheses do not match. A LIMIT inside a CTE or a
+    subquery, a literal, a quoted name or a comment does not count, and neither does a
+    word after a dot (``t.offset``).
 
     Args:
         sql: The SQL query.
-        limit: Maximum rows to return.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    return _limit_position(sql, dialect) is not None
+
+
+def is_explain(sql: str, *, dialect: object = None) -> bool:
+    """Whether the first word of the code of ``sql`` is EXPLAIN; False for text the check cannot read.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    code = _code_of(sql, _dialect_of(dialect))
+    return bool(code) and _is_word(code[0], "EXPLAIN")
+
+
+def has_limit_word(sql: str, *, dialect: object = None) -> bool:
+    """Whether the code of ``sql`` has the word LIMIT, FETCH or OFFSET at any depth.
+
+    A word inside a literal, a quoted name or a comment does not count, nor one after a
+    dot (``t.limit``). False for text the check cannot read.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    code = _code_of(sql, _dialect_of(dialect)) or []
+    return any(_is_keyword(code, index) and code[index].text.upper() in _LIMIT_WORDS for index in range(len(code)))
+
+
+def apply_row_limit(sql: str, limit: int, *, dialect: object = None) -> str:
+    """``sql`` with `` LIMIT {limit}`` appended, when can_append_limit says it can be.
+
+    Otherwise ``sql`` is returned unchanged: a LIMIT that the query already has is kept,
+    and so is any query the check is in doubt about. When the LIMIT is appended, trailing
+    semicolons and comments are dropped. The limit is used as given: it is not lowered.
+
+    Args:
+        sql: The SQL query.
+        limit: The number of rows of the LIMIT.
         dialect: The DatabaseType of the server, or its name, as in is_safe_query.
 
-    Returns:
-        SQL with LIMIT clause applied.
+    Raises:
+        TypeError: When ``limit`` is not a whole number.
     """
-    limit = min(limit, MAX_QUERY_ROWS)
-
-    try:
-        tokens = _tokenize(sql, _dialect_of(dialect))
-    except _UnreadableQueryError:
-        # is_safe_query rejects these; a new line keeps a trailing comment from hiding the limit
-        return f"{sql.rstrip().rstrip(';')}\nLIMIT {limit}"
-    code = [token for token in tokens if token.kind != "comment"]
-
-    # LIMIT inside a literal ('%LIMIT%'), a quoted name or a comment is not a clause
-    if any(token.kind == "word" and token.text.upper() == "LIMIT" for token in code):
+    if isinstance(limit, bool) or not isinstance(limit, numbers.Integral):
+        raise TypeError(f"limit must be a whole number; got {limit!r} ({type(limit).__name__})")
+    end = _limit_position(sql, dialect)
+    if end is None:
         return sql
-
-    while code and code[-1].kind == "symbol" and code[-1].text == ";":
-        code.pop()
-    # Cut after the last token, so a trailing semicolon or -- comment cannot swallow the LIMIT
-    end = code[-1].end if code else 0
-    return f"{sql[:end]} LIMIT {limit}"
+    return f"{sql[:end]} LIMIT {int(limit)}"
