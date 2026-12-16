@@ -1,9 +1,25 @@
-"""SQL dialect hints for AI providers.
+"""SQL dialect hints and shared rules for AI providers.
 
 Each entry provides database-specific guidance that helps AI providers
 generate syntactically correct SQL for the target database. Centralized
 here to avoid duplication across adapters.
 """
+
+# In the system prompt of every adapter. nlp2sql refuses a write before it reaches the
+# database, but a model that is not told so can answer a request to change data with a
+# SELECT, or with only the part that reads, and that SELECT passes every check. An empty
+# "sql" is reported as no query, with the explanation as the reason. The last sentence
+# keeps reads that use such words, as nouns or past tenses, answered, and explain(), which
+# sends "Explain this SQL query: <sql>" through the same call, explaining a write.
+READ_ONLY_RULE = (
+    "nlp2sql, the tool that runs your SQL, only runs read-only queries (SELECT, WITH or EXPLAIN). "
+    "If the question asks to change data, the schema or permissions, in whole or in part "
+    "(insert, update, delete, merge, create, alter, drop, truncate, grant, revoke...), "
+    'return "sql": "" and say in "explanation" that nlp2sql only runs read-only queries. '
+    "Never write a SELECT in place of the change, or for only the part that reads. "
+    "Answer as usual a question that only reads data or asks to explain SQL, even when it uses such words, "
+    'as in "the biggest drop in orders" or "orders updated in November".'
+)
 
 DATABASE_SQL_HINTS: dict[str, str] = {
     "postgres": (

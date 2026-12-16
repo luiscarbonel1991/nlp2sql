@@ -30,7 +30,11 @@ from ..exceptions import ProviderException, ProviderRequestError, ProviderRespon
 from ..ports.ai_provider import AIProviderPort, AIProviderType, QueryContext, QueryResponse, validation_unavailable
 from ..utils.helpers import first_not_none, resolve_max_tokens
 from ..utils.logger import get_logger
-from ..utils.semantic_prompt import format_semantic_context_lines, format_sql_intent_plan_lines
+from ..utils.semantic_prompt import (
+    format_intent_context_lines,
+    format_semantic_context_lines,
+    format_sql_intent_plan_lines,
+)
 from ._provider_errors import (
     RAISE_MAX_TOKENS,
     TRANSIENT_PROVIDER_ERRORS,
@@ -325,18 +329,7 @@ class GeminiAdapter(AIProviderPort):
 
         intent_context = metadata.get("intent_context")
         if isinstance(intent_context, dict):
-            prompt_parts.append("Intent Context:")
-            prompt_parts.append(f"- Intent: {intent_context.get('intent', 'unknown')}")
-            if intent_context.get("metrics"):
-                prompt_parts.append(f"- Metrics: {', '.join(intent_context['metrics'])}")
-            if intent_context.get("dimensions"):
-                prompt_parts.append(f"- Dimensions: {', '.join(intent_context['dimensions'])}")
-            if intent_context.get("time_grains"):
-                prompt_parts.append(f"- Time grains: {', '.join(intent_context['time_grains'])}")
-            if intent_context.get("filters"):
-                prompt_parts.append(f"- Filters: {', '.join(intent_context['filters'])}")
-            if intent_context.get("expected_operations"):
-                prompt_parts.append(f"- Expected operations: {', '.join(intent_context['expected_operations'])}")
+            prompt_parts.extend(format_intent_context_lines(intent_context))
 
         semantic_context = metadata.get("semantic_context")
         if isinstance(semantic_context, dict) and semantic_context:
@@ -393,11 +386,12 @@ Your response must be a valid JSON object with exactly these fields:
 
 Ensure the JSON is properly formatted with no syntax errors. Escape any quotes inside strings properly."""
 
-        from ..core.database_prompts import get_database_hint
+        from ..core.database_prompts import READ_ONLY_RULE, get_database_hint
 
         specific_prompt = get_database_hint(database_type)
+        prompt = f"{base_prompt} {specific_prompt}".rstrip()
 
-        return f"{base_prompt} {specific_prompt}"
+        return f"{prompt}\n\n{READ_ONLY_RULE}"
 
     @staticmethod
     def _strip_code_fence(content: str) -> str:

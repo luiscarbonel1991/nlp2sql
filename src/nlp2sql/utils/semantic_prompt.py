@@ -4,6 +4,35 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..core.entities import QueryIntent
+
+_INTENT_CONTEXT_LISTS = (
+    ("Metrics", "metrics"),
+    ("Dimensions", "dimensions"),
+    ("Time grains", "time_grains"),
+    ("Filters", "filters"),
+    ("Expected operations", "expected_operations"),
+)
+
+
+def format_intent_context_lines(intent_context: dict[str, Any]) -> list[str]:
+    """Render the question's intent context into prompt lines, or none.
+
+    "select" gets no line: QueryAnalysisService gives it when no keyword of another intent
+    is in the question, so it says nothing about the question, and a model read
+    "Intent: select" as an order to write a SELECT for a request to change data. A
+    missing intent gets no line either. The header comes only with a line under it.
+    """
+    lines: list[str] = []
+    intent = intent_context.get("intent")
+    if intent and intent != QueryIntent.SELECT.value:
+        lines.append(f"- Intent: {intent}")
+    for label, key in _INTENT_CONTEXT_LISTS:
+        if intent_context.get(key):
+            lines.append(f"- {label}: {', '.join(intent_context[key])}")
+
+    return ["Intent Context:", *lines] if lines else []
+
 
 def format_semantic_context_lines(semantic_context: dict[str, Any]) -> list[str]:
     """Render semantic context metadata into concise prompt lines."""
