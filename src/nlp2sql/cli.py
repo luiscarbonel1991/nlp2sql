@@ -1418,6 +1418,8 @@ class CacheFiles:
 def _index_directories(bases: list[Path], file_names: tuple[str, ...], name: Optional[str]) -> list[Path]:
     """Directories holding an index: ``base/name`` for one database, else every subdirectory.
 
+    For one database, the schema indexes built with schema filters are included: their
+    directories are ``base/name-<digest of the filters>`` (see index_directory_name()).
     Without a database, the base itself is included: an ExampleStore created without a
     database_url writes its index there.
     """
@@ -1425,6 +1427,7 @@ def _index_directories(bases: list[Path], file_names: tuple[str, ...], name: Opt
     for base in bases:
         if name is not None:
             candidates.append(base / name)
+            candidates.extend(sorted(path for path in base.glob(f"{name}-*") if path.is_dir()))
         else:
             candidates.extend([base, *sorted(path for path in base.iterdir() if path.is_dir())])
     return [directory for directory in candidates if any((directory / f).is_file() for f in file_names)]

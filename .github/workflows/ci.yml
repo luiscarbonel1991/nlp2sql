@@ -103,9 +103,10 @@ jobs:
     # back (no output, rows, validation reasons), the CLI against the database (row
     # counts, caches, the max_tokens and temperature of query, the URL setup prints), SQL
     # that hides code in literals never reaching the database, the database refusing
-    # writes the check misses, and a schema that does not exist or has no tables, or a
-    # database without "public" (CLI, connect() and the MCP tools), with the OpenAI and
-    # Gemini SDKs pointed at the fakes of tests/fakes (no keys, no cost).
+    # writes the check misses, a schema that does not exist or has no tables, or a
+    # database without "public" (CLI, connect() and the MCP tools), and tables outside
+    # schema_filters kept out of the prompt by a schema index built without them, with
+    # the OpenAI and Gemini SDKs pointed at the fakes of tests/fakes (no keys, no cost).
     - name: First-run regression tests
       env:
         PYTHONPATH: src
@@ -115,7 +116,7 @@ jobs:
         NLP2SQL_TEST_POSTGRES_USER: testuser
         NLP2SQL_TEST_POSTGRES_PASS: testpass
         NLP2SQL_TEST_POSTGRES_DB: testdb
-      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py -m integration -q
+      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py tests/test_schema_filters_index_against_postgres.py -m integration -q
 
   # MySQL 8.4 LTS and MariaDB 11.4 LTS, each with the e-commerce schema of
   # docker/mysql/init-schema.sql. NLP2SQL_TEST_MYSQL_SERVERS limits the fixtures to the

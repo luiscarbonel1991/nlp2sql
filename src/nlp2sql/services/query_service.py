@@ -264,9 +264,12 @@ class QueryGenerationService:
             )
 
             semantic_signature = self._semantic_signature(semantic_context)
+            # With schema filters, the key ends with their digest, as the SchemaManager's keys
+            # do: a service with other filters that shares the cache must not get this answer
             cache_key = (
                 f"query:{question}:{database_type.value}:{self.ai_provider.provider_type.value}:"
                 f"{execution_mode}:{resolved_max_tokens}:{resolved_temperature}:{semantic_signature}"
+                f"{self.schema_manager._cache_suffix}"
             )
             if self.cache and execution_mode == "generate_only" and not self.semantic_resolution_service.is_configured:
                 cached_result = await self.cache.get(cache_key)
