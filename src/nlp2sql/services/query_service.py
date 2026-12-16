@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import inspect
 import json
 import re
 from datetime import datetime
@@ -19,6 +20,7 @@ from ..core.entities import (
     SemanticValidationResult,
     SqlIntentPlan,
 )
+from ..core.row_limit import DEFAULT_MAX_ROWS, NOT_GIVEN, _NotGiven, check_max_rows, cut_rows
 from ..core.sql_safety import has_statement, is_safe_query, statement_key
 from ..core.statement_timeout import TIMEOUTS_REPAIRED
 from ..exceptions import QueryGenerationException, SchemaNotFoundException, ValidationException
@@ -66,6 +68,41 @@ def _timeouts_repaired(repair_attempts: list[dict[str, Any]]) -> int:
         for attempt in repair_attempts
         if attempt.get("type") == "execution_repair" and attempt.get("error_category") == "timeout"
     )
+
+
+def _takes_limit(method: Callable[..., Any]) -> bool:
+    """Whether an ``execute_readonly`` takes ``limit``: a parameter of that name, or ``**kwargs``.
+
+    Read at each call: tests and users replace ``service.execution_port`` after construction.
+    """
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(parameter.name == "limit" or parameter.kind is parameter.VAR_KEYWORD for parameter in parameters)
+
+
+def _row_limit_applied(max_rows: int | None, reported: object) -> int | None:
+    """The cap the rows of a port were cut at: ``max_rows``, or a smaller one the port reports.
+
+    A port that does not take ``limit`` and calls a repository's execute_query() without it
+    gets the repository's default cap of 1000 rows, whatever ``max_rows`` says, and the
+    repository's ``row_limit`` says so.
+    """
+    if isinstance(reported, bool) or not isinstance(reported, int):
+        return max_rows
+    return reported if max_rows is None or reported < max_rows else max_rows
+
+
+def _executed_sql_of(error: BaseException, sql: str) -> str | None:
+    """The SQL a repository ran when ``error`` happened, if it is not ``sql``.
+
+    The built-in repositories put it in ``details["executed_sql"]`` of their SchemaException:
+    with the LIMIT they added, a database error can quote SQL the model did not write.
+    """
+    details = getattr(error, "details", None)
+    executed_sql = details.get("executed_sql") if isinstance(details, dict) else None
+    return executed_sql if isinstance(executed_sql, str) and executed_sql != sql else None
 
 
 def _no_query_validation(response: QueryResponse, llm_validation: bool) -> dict[str, Any]:
@@ -260,8 +297,25 @@ class QueryGenerationService:
         execution_mode: str = "generate_only",
         timeout_seconds: int = 30,
         semantic_context: SemanticContext | None = None,
+        max_rows: int | _NotGiven | None = NOT_GIVEN,
     ) -> dict[str, Any]:
-        """Generate SQL query from natural language question."""
+        """Generate SQL query from natural language question.
+
+        Args:
+            max_rows: Most rows to keep when the SQL is executed (an execution mode other than
+                ``generate_only``). Not given: ``NLP2SQL_MAX_ROWS``, else 1000. None keeps every
+                row and runs the SQL as written. At most ``max_rows + 1`` rows are read; the
+                result's ``truncated`` is True when there were more. With the built-in
+                repositories, ``LIMIT max_rows + 1`` is added to SQL whose outer query has no
+                LIMIT, FETCH or OFFSET, and the SQL that ran is
+                ``metadata["execution_validation"]["result"]["executed_sql"]``.
+
+        Raises:
+            TypeError: If ``max_rows`` is not a whole number or None. Raised before the model
+                is called, and not wrapped in QueryGenerationException.
+            ValueError: If ``max_rows`` is below 1, likewise.
+        """
+        cap = check_max_rows(settings.max_rows if max_rows is NOT_GIVEN else max_rows)
         try:
             start_time = datetime.now()
             parameters = self._generation_parameters(max_tokens, temperature)
@@ -340,16 +394,21 @@ class QueryGenerationService:
                 semantic_context=semantic_context,
                 sql_intent_plan=sql_intent_plan,
                 token_usage=token_usage,
+                max_rows=cap,
             )
 
             rows = execution_validation.pop("_rows", None)
             columns = execution_validation.pop("_columns", None)
+            executed = execution_validation.get("success") is True
 
             if execution_validation.get("enabled") and execution_validation.get("success") is False:
                 validation_result["errors"].append(
                     f"Execution failed: {execution_validation.get('error') or 'unknown error'}"
                 )
                 validation_result["is_valid"] = False
+                # The error can quote the LIMIT that nlp2sql added: the SQL that failed goes with it
+                if execution_validation.get("executed_sql"):
+                    validation_result["executed_sql"] = execution_validation["executed_sql"]
             # After the pipeline, whatever the SQL: it survives the column retry and the repairs
             self._warn_on_change_request(question, validation_result)
 
@@ -378,6 +437,9 @@ class QueryGenerationService:
                 "validation": validation_result,
                 "rows": rows,
                 "columns": columns,
+                # The cap of an execution that succeeded; truncated: rows past it were not read
+                "truncated": bool(executed and (execution_validation.get("result") or {}).get("truncated")),
+                "row_limit": (execution_validation.get("result") or {}).get("row_limit", cap) if executed else None,
                 "schema_context_length": len(schema_context),
                 "examples_used": len(query_context.examples),
                 "metadata": result_metadata,
@@ -518,6 +580,7 @@ class QueryGenerationService:
         semantic_context: SemanticContext | None = None,
         sql_intent_plan: SqlIntentPlan | None = None,
         token_usage: _TokenUsage | None = None,
+        max_rows: int | None = DEFAULT_MAX_ROWS,
     ) -> tuple[QueryResponse, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         token_usage = token_usage if token_usage is not None else _TokenUsage()
         response = await self.ai_provider.generate_query(query_context)
@@ -597,6 +660,7 @@ class QueryGenerationService:
                 timeout_seconds=timeout_seconds,
                 repair_attempts=repair_attempts,
                 timed_out=timed_out,
+                max_rows=max_rows,
             )
             if execution_validation.get("success", False):
                 return response, validation_result, execution_validation, repair_attempts
@@ -623,6 +687,7 @@ class QueryGenerationService:
         timeout_seconds: int,
         repair_attempts: list[dict[str, Any]],
         timed_out: dict[tuple[tuple[str, str], ...], str] | None = None,
+        max_rows: int | None = DEFAULT_MAX_ROWS,
     ) -> dict[str, Any]:
         """Execute ``response.sql`` and, in repair mode, ask the model to repair a failure.
 
@@ -630,6 +695,11 @@ class QueryGenerationService:
         one of them (comments, whitespace and the case of keywords and unquoted names aside) is
         not run again, which would keep the database busy for the whole limit once more: its
         error is that timeout's.
+
+        ``max_rows`` goes to the execution port as ``limit`` when its ``execute_readonly``
+        takes one. Rows past it are cut here too, for a port that does not: it reads them all.
+        The ``row_limit`` of the result is the cap the rows were cut at: a smaller ``row_limit``
+        that the port returns wins, as from a repository called without ``limit``.
         """
         timed_out = timed_out if timed_out is not None else {}
         earlier_timeout = timed_out.get(statement_key(response.sql, dialect=database_type)) if timed_out else None
@@ -642,22 +712,36 @@ class QueryGenerationService:
                 "error_category": "timeout",
                 "decision": "same_sql_as_timeout",
             }
+        arguments: dict[str, Any] = {"timeout_seconds": timeout_seconds}
+        if _takes_limit(self.execution_port.execute_readonly):
+            arguments["limit"] = max_rows
         try:
-            result = await self.execution_port.execute_readonly(response.sql, timeout_seconds=timeout_seconds)
+            result = await self.execution_port.execute_readonly(response.sql, **arguments)
+            rows = result.get("results")
+            truncated = bool(result.get("truncated", False))
+            if rows is not None:
+                rows, cut_here = cut_rows(list(rows), max_rows)
+                truncated = truncated or cut_here
             return {
                 "enabled": True,
                 "success": True,
                 "result": {
-                    "row_count": result.get("row_count"),
+                    "row_count": len(rows) if rows is not None else result.get("row_count"),
                     "execution_time_ms": result.get("execution_time_ms"),
+                    "truncated": truncated,
+                    "row_limit": _row_limit_applied(max_rows, result.get("row_limit")),
+                    "executed_sql": result.get("executed_sql", response.sql),
                 },
                 # Popped by generate_sql into the result: rows stay out of the metadata
-                "_rows": result.get("results"),
+                "_rows": rows,
                 "_columns": result.get("columns"),
             }
         except Exception as exc:
+            # The error can quote SQL the model did not write: the LIMIT a repository added
+            executed_sql = _executed_sql_of(exc, response.sql)
+            ran: dict[str, Any] = {"executed_sql": executed_sql} if executed_sql else {}
             if execution_mode != "generate_validate_repair" or not self.error_classifier or not self.repair_policy:
-                return {"enabled": True, "success": False, "error": str(exc)}
+                return {"enabled": True, "success": False, "error": str(exc), **ran}
 
             error_info = self.error_classifier.classify(str(exc), database_type, response.sql)
             if error_info.category == "timeout":
@@ -675,6 +759,7 @@ class QueryGenerationService:
                     "error": error_info.message,
                     "error_category": error_info.category,
                     "decision": decision.reason,
+                    **ran,
                 }
 
             repair_context = RepairContext(
@@ -712,6 +797,7 @@ class QueryGenerationService:
                 "error_category": error_info.category,
                 "decision": decision.reason,
                 "repaired_response": repaired_response,
+                **ran,
             }
 
     async def _llm_validation(self, sql: str, schema_context: str) -> dict[str, Any]:

@@ -2,8 +2,11 @@
 
 import pytest
 
+from nlp2sql.adapters.default_error_classifier import DefaultErrorClassifier
+from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.core.sql_safety import apply_row_limit, has_statement, has_write_keyword, is_safe_query
+from nlp2sql.exceptions import SecurityException
 
 
 @pytest.mark.parametrize(
@@ -393,3 +396,50 @@ def test_a_write_word_used_as_a_name_is_not_a_write_keyword(sql: str, dialect: o
 )
 def test_a_write_still_has_a_write_keyword_when_its_word_is_also_a_name(sql: str, dialect: object) -> None:
     assert has_write_keyword(sql, dialect=dialect) is True
+
+
+# Shared row locks are refused like FOR UPDATE: a query that only reads must not lock rows,
+# and the read-only sessions of MySQL and MariaDB take them (#160)
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("SELECT * FROM orders FOR SHARE", None),
+        ("SELECT * FROM orders for key share", None),
+        ("SELECT id FROM orders FOR /* lock */ SHARE OF orders NOWAIT", None),
+        ("SELECT * FROM (SELECT * FROM orders FOR SHARE) AS locked", None),
+        ("SELECT * FROM orders FOR SHARE SKIP LOCKED", DatabaseType.MYSQL),
+        ("SELECT * FROM orders LOCK IN SHARE MODE", DatabaseType.MYSQL),
+        ("select * from orders lock in share mode", "mariadb"),
+    ],
+    ids=[
+        "for-share",
+        "for-key-share",
+        "for-share-after-a-comment",
+        "for-share-in-a-subquery",
+        "for-share-mysql",
+        "lock-in-share-mode-mysql",
+        "lock-in-share-mode-mariadb",
+    ],
+)
+def test_shared_row_locks_are_refused(sql: str, dialect: object) -> None:
+    assert is_safe_query(sql, dialect=dialect) == (False, "Query contains prohibited operation")
+
+
+def test_a_shared_lock_only_counts_in_the_code() -> None:
+    assert is_safe_query("SELECT 'FOR SHARE' AS note FROM orders -- FOR SHARE") == (True, "")
+    assert is_safe_query("SELECT 'FOR SHARE' AS note FROM orders FOR SHARE")[0] is False
+
+
+@pytest.mark.asyncio
+async def test_the_repository_refuses_a_shared_lock_and_a_new_query_can_do_without_it() -> None:
+    sql = "SELECT * FROM orders FOR SHARE"
+    repository = PostgreSQLRepository("postgresql://reader:s3cret@127.0.0.1:1/shop")
+    # Refused before any connection: nothing is reached
+    repository._initialized = True
+
+    with pytest.raises(SecurityException, match=r"^Query rejected: Query contains prohibited operation$") as raised:
+        await repository.execute_query(sql)
+
+    info = DefaultErrorClassifier().classify(str(raised.value), DatabaseType.POSTGRES, sql)
+    assert info.category != "read_only"
+    assert info.retryable is True

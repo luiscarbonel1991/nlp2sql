@@ -97,13 +97,13 @@ async def main():
     result = await nlp.ask("How many active users are there in each region?", validate=True)
     print(result.sql)       # the SQL the model wrote
     print(result.is_valid)  # True when the checks passed and the query ran
-    print(result.rows)      # the rows as a list of dicts, at most 100
+    print(result.rows)      # the rows as a list of dicts, at most 1,000 (max_rows=None for every row)
 
 
 asyncio.run(main())
 ```
 
-`connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`. Without `validate=True` it returns the SQL and does not run it.
+`connect()` loads the schema, initializes retrieval indexes, and returns a reusable `NLP2SQL` client. `ask()` returns a typed `QueryResult`. Without `validate=True` it returns the SQL and does not run it. `result.truncated` says when the query returned more rows than `max_rows` and the rest were not read ([Row cap](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#row-cap)).
 
 A `schema=` that does not exist raises `SchemaNotFoundException`, a `SchemaException`, with the schemas that do exist in the message. With the built-in adapters it is raised before the AI provider is called and before anything is embedded, indexed or cached. A schema with no tables raises `SchemaException`: there is nothing to ask about. Redshift does not check that the schema exists, and reports a missing one as having no tables ([Common Parameters](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/API.md#common-parameters)).
 

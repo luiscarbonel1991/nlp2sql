@@ -116,6 +116,7 @@ Only some models are sent a temperature: OpenAI's older models (`gpt-4`, `gpt-4o
 |----------|---------|-------------|
 | `NLP2SQL_LLM_VALIDATION` | `false` | Also ask the LLM to review each generated query (a second call per question) |
 | `NLP2SQL_LOG_LEVEL` | `WARNING` in the CLI | Level of the CLI logs, written to stderr. The library itself never configures logging: applications set the level of the `nlp2sql` logger |
+| `NLP2SQL_MAX_ROWS` | `1000` | Most rows `ask()` and `nlp2sql query --validate` keep when they run a query, and the largest `limit` of the MCP tools; `all` for no cap. An empty value counts as unset. 0, negative numbers and other words are an error when nlp2sql is imported |
 | `TOKENIZERS_PARALLELISM` | unset | Set to `false` to reduce tokenizer warnings |
 
 ## OpenAI-Compatible Endpoints
@@ -394,6 +395,25 @@ nlp2sql query --database-url "$DATABASE_URL" --question "Count active users by r
 - `generate_only` returns the first generated SQL
 - `generate_and_validate` can surface execution validation metadata
 - `generate_validate_repair` can retry after semantic or runtime failures
+
+### How Many Rows an Executed Question Keeps
+
+The two modes that run the query keep at most 1,000 rows by default: nlp2sql adds `LIMIT 1001` when the
+outer query has no LIMIT of its own and stops reading after the cap, and
+`QueryResult.truncated` says when rows were left out ([Row cap](API.md#row-cap)). Set the cap per
+client with `connect(..., max_rows=...)`, per question with `ask(..., max_rows=...)`, on the CLI
+with `--max-rows`, or for all of them with `NLP2SQL_MAX_ROWS`. `None` (`all` in the CLI and the
+variable) runs the SQL as written and keeps every row in memory:
+
+```python
+await nlp.ask("Every order of 2024", validate=True, max_rows=None)
+```
+
+```bash
+nlp2sql query --database-url "$DATABASE_URL" --question "Every order of 2024" --validate --max-rows all
+```
+
+The MCP tools keep 100 rows by default; `NLP2SQL_MAX_ROWS` is the largest `limit` they accept.
 
 ## Schema Filters
 

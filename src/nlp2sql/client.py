@@ -17,6 +17,7 @@ from typing import Any, Optional
 from .core.entities import DatabaseType, SemanticContext
 from .core.provider_config import ProviderConfig
 from .core.result import QueryResult
+from .core.row_limit import NOT_GIVEN, _NotGiven, check_max_rows
 from .core.runtime import ExecutionHooks, ExecutionMode, SemanticHooks
 from .factories import RepositoryFactory
 from .ports.ai_provider import AIProviderPort
@@ -45,10 +46,14 @@ class NLP2SQL:
         service: QueryGenerationService,
         database_type: DatabaseType,
         semantic_context: SemanticContext | None = None,
+        *,
+        max_rows: int | _NotGiven | None = NOT_GIVEN,
     ) -> None:
         self._service = service
         self._database_type = database_type
         self._semantic_context = semantic_context
+        # Not given: each question takes NLP2SQL_MAX_ROWS, else 1000, unless ask() gives one
+        self._max_rows = max_rows if max_rows is NOT_GIVEN else check_max_rows(max_rows)
 
     # ------------------------------------------------------------------
     # DSL methods
@@ -64,16 +69,29 @@ class NLP2SQL:
         repair: bool = False,
         timeout_seconds: int = 30,
         semantic_context: SemanticContext | None = None,
+        max_rows: int | _NotGiven | None = NOT_GIVEN,
     ) -> QueryResult:
         """Convert a natural language question to SQL.
 
         Args:
             question: Plain-English question about the database.
             explain: Whether to include an explanation of the SQL.
+            max_rows: Most rows to keep when the SQL runs (``validate=True`` or
+                ``repair=True``). Not given: the ``max_rows`` of ``connect()``, else
+                ``NLP2SQL_MAX_ROWS``, else 1000. None keeps every row and runs the SQL as
+                written. ``result.truncated`` says when the query had more rows; they were
+                not read.
 
         Returns:
             A ``QueryResult`` with ``.sql``, ``.confidence``, ``.explanation``, etc.
+
+        Raises:
+            TypeError: If ``max_rows`` is not a whole number or None, before the model is called.
+            ValueError: If ``max_rows`` is below 1, likewise.
         """
+        resolved = self._max_rows if max_rows is NOT_GIVEN else max_rows
+        # Left out when nobody gave one: the service reads NLP2SQL_MAX_ROWS
+        options: dict[str, Any] = {} if resolved is NOT_GIVEN else {"max_rows": check_max_rows(resolved)}
         raw = await self._service.generate_sql(
             question=question,
             database_type=self._database_type,
@@ -81,6 +99,7 @@ class NLP2SQL:
             execution_mode=self._resolve_execution_mode(execution_mode, validate=validate, repair=repair),
             timeout_seconds=timeout_seconds,
             semantic_context=semantic_context or self._semantic_context,
+            **options,
         )
         return QueryResult.from_dict(raw)
 
@@ -190,6 +209,7 @@ async def connect(
     semantic_validator: Optional[SemanticValidatorPort] = None,
     semantic_context: SemanticContext | None = None,
     llm_validation: Optional[bool] = None,
+    max_rows: int | _NotGiven | None = NOT_GIVEN,
 ) -> NLP2SQL:
     """Connect to a database and return a ready-to-use NLP2SQL client.
 
@@ -220,12 +240,19 @@ async def connect(
             question. If None, uses ``NLP2SQL_LLM_VALIDATION`` (default: off). Column, dialect,
             semantic and read-only checks always run, and execution modes validate against the
             database.
+        max_rows: Most rows ``ask()`` keeps when it runs a query (``validate=True``): at
+            most ``max_rows + 1`` rows are read, and ``result.truncated`` says when there
+            were more. If not given, uses ``NLP2SQL_MAX_ROWS`` (default: 1000). None keeps
+            every row and runs the SQL as written. ``ask(max_rows=...)`` overrides it for
+            one question.
 
     Returns:
         An initialized ``NLP2SQL`` client ready for ``ask()`` calls.
 
     Raises:
-        TypeError: If ``provider`` is neither a ``ProviderConfig`` nor an AI provider.
+        TypeError: If ``provider`` is neither a ``ProviderConfig`` nor an AI provider, or
+            ``max_rows`` is not a whole number or None. Raised before anything connects.
+        ValueError: If ``max_rows`` is below 1, likewise.
         SchemaNotFoundException: If ``schema`` does not exist; the message names the
             schemas that do. Raised before the AI provider is called and, with the
             built-in adapters, before anything is embedded, indexed or cached (with a
@@ -260,6 +287,8 @@ async def connect(
     if provider is not None and not isinstance(provider, (ProviderConfig, AIProviderPort)):
         msg = f"provider must be a ProviderConfig or an AI provider (AIProviderPort), not {type(provider).__name__}"
         raise TypeError(msg)
+    if max_rows is not NOT_GIVEN:
+        max_rows = check_max_rows(max_rows)
 
     # Auto-detect database type from URL if not provided
     if database_type is None:
@@ -331,4 +360,4 @@ async def connect(
         llm_validation=llm_validation,
     )
 
-    return NLP2SQL(service=service, database_type=database_type, semantic_context=semantic_context)
+    return NLP2SQL(service=service, database_type=database_type, semantic_context=semantic_context, max_rows=max_rows)

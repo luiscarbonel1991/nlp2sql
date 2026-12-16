@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional
 from pydantic import ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings
 
+from ..core.row_limit import DEFAULT_MAX_ROWS, check_max_rows, parse_max_rows
+
 
 class LogLevel(str, Enum):  # noqa: UP042 — StrEnum would change what str() returns
     """Log levels."""
@@ -32,6 +34,8 @@ class Settings(BaseSettings):
 
     # General settings
     log_level: LogLevel = Field(default=LogLevel.INFO, validation_alias="NLP2SQL_LOG_LEVEL")
+    # Most rows of an executed question, and the largest limit of the MCP tools; None (all) for no cap
+    max_rows: int | None = Field(default=DEFAULT_MAX_ROWS, validation_alias="NLP2SQL_MAX_ROWS")
 
     # AI Provider settings
     openai_api_key: Optional[str] = Field(default=None)
@@ -71,6 +75,23 @@ class Settings(BaseSettings):
         if v == "":
             return None
         return v
+
+    @field_validator("max_rows", mode="before")
+    @classmethod
+    def validate_max_rows(cls, v: object) -> int | None:
+        """NLP2SQL_MAX_ROWS: a whole number of 1 or more, or ``all`` for no cap.
+
+        An empty value counts as unset, as for the API keys: an MCP client that expands an
+        unset ``${NLP2SQL_MAX_ROWS}`` to nothing still starts the server. Every other value is
+        a ValueError, so a bad one stops ``import nlp2sql`` with a ValidationError that names
+        the variable (pydantic lets a TypeError of a validator escape as it is).
+        """
+        if isinstance(v, str):
+            return DEFAULT_MAX_ROWS if not v.strip() else parse_max_rows(v)
+        try:
+            return check_max_rows(v, name="NLP2SQL_MAX_ROWS")
+        except TypeError as error:
+            raise ValueError(str(error)) from error
 
     def get_provider_config(self, provider: str) -> Dict[str, Any]:
         """Get configuration for specific provider."""

@@ -164,11 +164,11 @@ class TestApplyRowLimit:
         assert result == sql
         assert "LIMIT 100" not in result
 
-    def test_respects_max_limit(self):
-        """Should cap limit at MAX_QUERY_ROWS (1000)."""
+    def test_does_not_clamp_the_limit(self) -> None:
+        """The limit is used as given: the MCP server lowers a tool's limit itself (#160)."""
         sql = "SELECT * FROM users"
         result = apply_row_limit(sql, 5000)
-        assert "LIMIT 1000" in result
+        assert result == "SELECT * FROM users LIMIT 5000"
 
     def test_removes_trailing_semicolon(self):
         """Should handle trailing semicolon."""

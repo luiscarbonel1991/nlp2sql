@@ -2,10 +2,11 @@
 
 It answers the statements PostgreSQLRepository sends: the connection test of
 initialize(), the schema lookup in pg_namespace, the bulk query of get_tables(), the
-session settings of execute_query(), and any other query with ``rows``. Each table has
-one column, ``id``. Patch it in with ``monkeypatch.setattr(psycopg2, "connect",
-fake.connect)``; install() does the same in a child process, such as the MCP server of
-tests/fakes/mcp_tools.py.
+session settings of execute_query(), and any other query with ``rows``, whatever LIMIT
+it has. Each table has one column, ``id``. It records the name of every cursor opened
+(None for a client cursor) and how each query was fetched. Patch it in with
+``monkeypatch.setattr(psycopg2, "connect", fake.connect)``; install() does the same in a
+child process, such as the MCP server of tests/fakes/mcp_tools.py.
 """
 
 from dataclasses import dataclass, field
@@ -27,6 +28,10 @@ class FakePostgres:
     rows: list[dict[str, Any]] = field(default_factory=lambda: [{"orders": 2}])
     statements: list[str] = field(default_factory=list)
     connections: int = 0
+    # The name of each cursor, None for a client cursor, and each fetch: the size asked
+    # of fetchmany(), or "all" for fetchall()
+    cursor_names: list[str | None] = field(default_factory=list)
+    fetches: list[int | str] = field(default_factory=list)
 
     def connect(self, **kwargs: Any) -> "_Connection":  # noqa: ANN401 - psycopg2.connect's parameters
         self.connections += 1
@@ -83,8 +88,9 @@ class _Connection:
     def __init__(self, server: FakePostgres) -> None:
         self.server = server
 
-    def cursor(self, cursor_factory: object = None) -> "_Cursor":
-        return _Cursor(self.server)
+    def cursor(self, name: str | None = None, cursor_factory: object = None) -> "_Cursor":
+        self.server.cursor_names.append(name)
+        return _Cursor(self.server, name)
 
     def set_session(self, **kwargs: Any) -> None:  # noqa: ANN401 - psycopg2's parameters
         return None
@@ -94,24 +100,41 @@ class _Connection:
 
 
 class _Cursor:
-    def __init__(self, server: FakePostgres) -> None:
+    def __init__(self, server: FakePostgres, name: str | None = None) -> None:
         self.server = server
+        self.name = name
         self.rows: list[Any] = []
+        self.position = 0
         self.description: list[tuple[str]] | None = None
+        self._description: list[tuple[str]] | None = None
 
     def execute(self, query: object, params: Any = None) -> None:  # noqa: ANN401 - psycopg2's parameters
         # SET search_path comes as a psycopg2.sql.Composed, which needs a real connection to render
         text = query if isinstance(query, str) else "SET search_path"
         self.server.statements.append(text)
         self.rows = self.server._answer(text, params)
+        self.position = 0
         first = self.rows[0] if self.rows else None
-        self.description = [(name,) for name in first] if isinstance(first, dict) else None
+        self._description = [(name,) for name in first] if isinstance(first, dict) else None
+        # A named cursor only DECLAREs the query: its description comes with the first FETCH
+        self.description = None if self.name else self._description
 
     def fetchone(self) -> Any:  # noqa: ANN401 - a row of any shape
         return self.rows[0] if self.rows else None
 
+    def fetchmany(self, size: int) -> list[Any]:
+        self.server.fetches.append(size)
+        self.description = self._description
+        batch = self.rows[self.position : self.position + size]
+        self.position += len(batch)
+        return list(batch)
+
     def fetchall(self) -> list[Any]:
-        return list(self.rows)
+        self.server.fetches.append("all")
+        self.description = self._description
+        rest = self.rows[self.position :]
+        self.position = len(self.rows)
+        return list(rest)
 
     def close(self) -> None:
         return None

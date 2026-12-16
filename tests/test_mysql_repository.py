@@ -5,6 +5,7 @@ run where PyMySQL is not installed. tests/test_mysql_repository_against_servers.
 the same repository against MySQL and MariaDB.
 """
 
+import re
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -26,11 +27,23 @@ from nlp2sql.factories import RepositoryFactory
 URL = "mysql://reader:s3cret@db.example.com/shop"
 
 
+class FakeResult:
+    """PyMySQL's MySQLResult of an unbuffered query: rows are left to read while it is active."""
+
+    def __init__(self) -> None:
+        self.unbuffered_active = True
+
+
 class FakeCursor:
-    def __init__(self, driver: "FakeDriver") -> None:
+    """A DictCursor, or with ``cursorclass`` "SSDictCursor" an unbuffered one."""
+
+    def __init__(self, driver: "FakeDriver", cursorclass: str | None = None) -> None:
         self.driver = driver
+        self.cursorclass = cursorclass
         self.description = (("n",),)
         self._rows: list[dict[str, Any]] = []
+        self._read = 0
+        self._result: FakeResult | None = None
 
     def __enter__(self) -> "FakeCursor":
         return self
@@ -42,11 +55,46 @@ class FakeCursor:
         self.driver.statements.append(query)
         if "SCHEMATA" in query:
             self._rows = [{"name": name} for name in self.driver.schemata]
+        elif "VERSION()" in query:
+            self._rows = [{"version": self.driver.version}]
         else:
-            self._rows = [{"version": self.driver.version}] if "VERSION()" in query else [{"n": 1}]
+            # The server sends no more rows than the LIMIT that ends the query, unless it
+            # reads that LIMIT as part of a comment
+            limit = None if self.driver.limit_ignored else re.search(r" LIMIT (\d+)$", query)
+            self._rows = [dict(row) for row in self.driver.rows][: int(limit.group(1)) if limit else None]
+        self._read = 0
+        if self.cursorclass == "SSDictCursor":
+            self._result = FakeResult()
 
     def fetchall(self) -> list[dict[str, Any]]:
+        self.driver.fetches.append("all")
         return self._rows
+
+    def fetchmany(self, size: int) -> list[dict[str, Any]] | tuple[()]:
+        self.driver.fetches.append(size)
+        if self.driver.fetch_error is not None:
+            raise self.driver.fetch_error
+        if self.driver.end_error is not None and self._read == len(self._rows):
+            raise self.driver.end_error
+        batch = self._rows[self._read : self._read + size]
+        self._read += len(batch)
+        # Fewer rows than asked: the end of the result was read
+        if len(batch) < size:
+            self._result.unbuffered_active = False
+        # As PyMySQL's SSCursor: () when there are no rows
+        return batch or ()
+
+    def close(self) -> None:
+        if self._result is None:
+            return
+        # PyMySQL's SSCursor.close() reads every row left while the result is active
+        self.driver.closed_active.append(self._result.unbuffered_active)
+        if self._result.unbuffered_active:
+            if self.driver.close_error is not None:
+                raise self.driver.close_error
+            self.driver.drained.append(len(self._rows) - self._read)
+            self._read = len(self._rows)
+            self._result.unbuffered_active = False
 
 
 class FakeDriver:
@@ -58,11 +106,42 @@ class FakeDriver:
         self.statements: list[str] = []
         # The databases of information_schema.SCHEMATA
         self.schemata: list[str] = []
-        self.cursors = SimpleNamespace(DictCursor="DictCursor")
+        self.cursors = SimpleNamespace(DictCursor="DictCursor", SSDictCursor="SSDictCursor")
+        # The rows of any other query, whatever LIMIT it has
+        self.rows: list[dict[str, Any]] = [{"n": 1}]
+        # Raised by fetchmany(), as PyMySQL raises a broken connection's error; by an
+        # unbuffered cursor's close() when it reads the rest of the result; and by close()
+        # of the connection
+        self.fetch_error: Exception | None = None
+        self.close_error: Exception | None = None
+        # Raised by a fetchmany() that would read the end of the result
+        self.end_error: Exception | None = None
+        # The server sends every row, whatever LIMIT ends the query
+        self.limit_ignored = False
+        self.connection_close_error: Exception | None = None
+        # The cursor class asked for, None for the connection's own (DictCursor), and the cursor
+        self.cursor_classes: list[str | None] = []
+        self.opened: list[FakeCursor] = []
+        # The size of each fetchmany(), "all" for fetchall()
+        self.fetches: list[int | str] = []
+        # For each unbuffered cursor closed: whether rows were left to read, and how many it read
+        self.closed_active: list[bool] = []
+        self.drained: list[int] = []
+        self.closed_connections = 0
 
     def connect(self, **kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 - mirrors pymysql.connect
         self.connections.append(kwargs)
-        return SimpleNamespace(cursor=lambda: FakeCursor(self), close=lambda: None)
+        return SimpleNamespace(cursor=self._cursor, close=self._close)
+
+    def _cursor(self, cursorclass: str | None = None) -> FakeCursor:
+        self.cursor_classes.append(cursorclass)
+        self.opened.append(FakeCursor(self, cursorclass))
+        return self.opened[-1]
+
+    def _close(self) -> None:
+        self.closed_connections += 1
+        if self.connection_close_error is not None:
+            raise self.connection_close_error
 
 
 @pytest.fixture
@@ -162,7 +241,7 @@ async def test_statement_timeout_uses_the_variable_of_the_server(
 
     result = await repository.execute_query("SELECT COUNT(*) AS n FROM users", limit=10, timeout_seconds=7)
 
-    assert driver.statements[-2:] == [timeout_statement, "SELECT COUNT(*) AS n FROM users LIMIT 10"]
+    assert driver.statements[-2:] == [timeout_statement, "SELECT COUNT(*) AS n FROM users LIMIT 11"]
     # The client gives up a little after the server should have
     assert driver.connections[-1]["read_timeout"] == 12  # noqa: PLR2004
     assert result["results"] == [{"n": 1}]
@@ -325,3 +404,161 @@ def test_factory_builds_the_mysql_repository_for_its_schemes(driver: FakeDriver,
     assert RepositoryFactory.unsupported_url_reason(url) is None
     assert RepositoryFactory.is_registered(DatabaseType.MYSQL)
     assert isinstance(RepositoryFactory.create(url), MySQLRepository)
+
+
+# ── The row cap (#160) ─────────────────────────────────────────────────
+
+NUMBERS = [{"n": n} for n in range(1, 2501)]
+# The largest LIMIT MySQL takes: the query has its own, so none is appended
+NOT_APPENDED = "SELECT n FROM numbers LIMIT 18446744073709551615"
+
+
+@pytest.fixture
+def numbers(driver: FakeDriver) -> FakeDriver:
+    driver.rows = NUMBERS
+    return driver
+
+
+async def _initialized(driver: FakeDriver) -> MySQLRepository:
+    """A repository past initialize(), whose own query is left out of what the driver saw."""
+    repository = MySQLRepository(URL)
+    await repository.initialize()
+    driver.cursor_classes.clear()
+    driver.fetches.clear()
+    driver.closed_connections = 0
+    return repository
+
+
+@pytest.mark.asyncio
+async def test_reads_the_cap_and_one_more_row_on_an_unbuffered_cursor(numbers: FakeDriver) -> None:
+    repository = await _initialized(numbers)
+
+    result = await repository.execute_query("SELECT n FROM numbers ORDER BY n", limit=1000)
+
+    assert result["executed_sql"] == "SELECT n FROM numbers ORDER BY n LIMIT 1001"
+    assert result["results"] == NUMBERS[:1000]
+    assert (result["row_count"], result["truncated"], result["row_limit"]) == (1000, True, 1000)
+    # The timeout is set on the buffered cursor, before the unbuffered one runs anything
+    assert numbers.cursor_classes == [None, "SSDictCursor"]
+    # The server sent 1001 rows, all read: one more fetch reads the end of the result
+    assert numbers.fetches == [1001, 1]
+    assert numbers.closed_active == [False]
+    assert numbers.drained == []
+    assert numbers.closed_connections == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_past_an_appended_limit_the_server_did_not_apply_are_not_read(numbers: FakeDriver) -> None:
+    # As when the server reads the LIMIT as part of a comment: every row comes
+    numbers.limit_ignored = True
+    repository = await _initialized(numbers)
+
+    result = await repository.execute_query("SELECT n FROM numbers", limit=1000)
+
+    assert result["executed_sql"] == "SELECT n FROM numbers LIMIT 1001"
+    assert (result["row_count"], result["truncated"]) == (1000, True)
+    # The fetch after the LIMIT's rows got a row, not the end: the 1498 rows left are not read
+    assert numbers.fetches == [1001, 1]
+    assert numbers.closed_active == [False]
+    assert numbers.drained == []
+    assert numbers.closed_connections == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_past_the_cap_are_not_read_when_no_limit_was_appended(numbers: FakeDriver) -> None:
+    repository = await _initialized(numbers)
+
+    result = await repository.execute_query(NOT_APPENDED, limit=1000)
+
+    assert result["executed_sql"] == NOT_APPENDED
+    assert (result["row_count"], result["truncated"]) == (1000, True)
+    assert numbers.fetches == [1001]
+    # The 1499 rows left are not read: the result is marked finished before close()
+    assert numbers.closed_active == [False]
+    assert numbers.drained == []
+    assert numbers.closed_connections == 1
+
+
+@pytest.mark.asyncio
+async def test_a_result_of_exactly_the_cap_is_not_truncated(numbers: FakeDriver) -> None:
+    numbers.rows = NUMBERS[:1000]
+
+    result = await MySQLRepository(URL).execute_query("SELECT n FROM numbers", limit=1000)
+
+    assert (result["row_count"], result["truncated"]) == (1000, False)
+    # fetchmany() read the end of the result: nothing is left for close()
+    assert numbers.closed_active == [False]
+
+
+@pytest.mark.asyncio
+async def test_no_rows(numbers: FakeDriver) -> None:
+    numbers.rows = []
+
+    result = await MySQLRepository(URL).execute_query("SELECT n FROM numbers WHERE n < 0")
+
+    assert result["results"] == []
+    assert (result["row_count"], result["truncated"], result["row_limit"]) == (0, False, 1000)
+
+
+@pytest.mark.asyncio
+async def test_no_cap_reads_every_row_on_a_buffered_cursor(numbers: FakeDriver) -> None:
+    sql = "SELECT n FROM numbers; # every row"
+    repository = await _initialized(numbers)
+
+    result = await repository.execute_query(sql, limit=None)
+
+    assert result["executed_sql"] == sql
+    assert numbers.statements[-1] == sql
+    assert (result["row_count"], result["truncated"], result["row_limit"]) == (2500, False, None)
+    assert "SSDictCursor" not in numbers.cursor_classes
+    assert numbers.fetches == ["all"]
+
+
+@pytest.mark.asyncio
+async def test_a_broken_connection_while_reading_keeps_its_error(numbers: FakeDriver) -> None:
+    repository = await _initialized(numbers)
+    numbers.fetch_error = ServerError(2013, "Lost connection to MySQL server during query (timed out)")
+
+    with pytest.raises(SchemaException) as raised:
+        await repository.execute_query("SELECT n FROM numbers", timeout_seconds=7)
+
+    # #161's error for the client's own timeout, not an error of the cleanup
+    assert str(raised.value).startswith(
+        "Query execution failed: stopped waiting after 12 s, because the server did not stop the query at the "
+        "7 s statement timeout: (2013, "
+    )
+    # The rest of a broken connection's result is not read, now or when it is garbage-collected
+    assert numbers.closed_active == [False]
+    assert numbers.opened[-1]._result.unbuffered_active is False
+    assert numbers.closed_connections == 1
+    # The SQL that ran, with the LIMIT added to it, goes with the error
+    assert raised.value.details == {"executed_sql": "SELECT n FROM numbers LIMIT 1001"}
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_breaks_at_the_end_of_the_result_keeps_the_rows(numbers: FakeDriver) -> None:
+    repository = await _initialized(numbers)
+    # What PyMySQL raises when the connection breaks while it reads the end, and when it is
+    # closed twice
+    numbers.end_error = ServerError(2013, "Lost connection to MySQL server during query")
+    numbers.connection_close_error = ServerError(0, "Already closed")
+
+    result = await repository.execute_query("SELECT n FROM numbers", limit=1000)
+
+    assert (result["row_count"], result["truncated"]) == (1000, True)
+    assert numbers.fetches == [1001, 1]
+    assert numbers.drained == []
+    # Or PyMySQL would try to read the rest again when the result is garbage-collected
+    assert numbers.opened[-1]._result.unbuffered_active is False
+    assert numbers.closed_connections == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limit", "error"), [(0, ValueError), (-1, ValueError), (2.5, TypeError), ("all", TypeError)])
+async def test_a_limit_below_1_or_not_a_number_is_refused_before_connecting(
+    driver: FakeDriver, limit: object, error: type[Exception]
+) -> None:
+    with pytest.raises(error, match=r"^limit must be"):
+        await MySQLRepository(URL).execute_query("SELECT n FROM numbers", limit=limit)
+
+    assert driver.connections == []

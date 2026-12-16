@@ -1,5 +1,6 @@
 """Contract of QueryGenerationService.generate_sql with fake collaborators (no DB, no LLM)."""
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -9,7 +10,7 @@ from nlp2sql.adapters.default_repair_policy import DefaultRepairPolicy
 from nlp2sql.config.settings import settings
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.core.sql_safety import is_safe_query
-from nlp2sql.exceptions import SecurityException
+from nlp2sql.exceptions import SchemaException, SecurityException
 from nlp2sql.ports.ai_provider import QueryResponse
 from nlp2sql.services.query_service import QueryGenerationService
 
@@ -433,9 +434,11 @@ CHANGE_WARNING = (
 )
 
 
-async def _execute_like_the_repository(sql: str, timeout_seconds: int = 30) -> dict[str, object]:
+async def _execute_like_the_repository(
+    sql: str, timeout_seconds: int = 30, limit: int | None = None
+) -> dict[str, object]:
     """The read-only check of execute_query, then a result for any query that passes it."""
-    del timeout_seconds
+    del timeout_seconds, limit
     is_safe, reason = is_safe_query(sql)
     if not is_safe:
         raise SecurityException(f"Query rejected: {reason}")
@@ -605,3 +608,248 @@ class TestRefusedWritesAreNotRepaired:
         assert [attempt["error_category"] for attempt in result["metadata"]["repair_attempts"]] == ["execution_error"]
         assert result["sql"] == answers[1]
         assert result["validation"]["is_valid"] is True
+
+
+ROWS = [{"id": number} for number in range(1, 6)]
+
+
+class _PortWithoutLimit:
+    """A custom execution port written before #160: it takes no limit and returns every row."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def execute_readonly(self, sql: str, timeout_seconds: int = 30) -> dict[str, object]:
+        self.calls.append({"sql": sql, "timeout_seconds": timeout_seconds})
+        return {"results": list(ROWS), "columns": ["id"], "row_count": len(ROWS), "execution_time_ms": 1.0}
+
+
+class _PortInFrontOfARepository:
+    """A port written before #160 that hands the SQL to a built-in repository without a limit.
+
+    It gets the repository's answer at its default cap of 1000, for a query with more rows.
+    """
+
+    async def execute_readonly(self, sql: str, timeout_seconds: int = 30) -> dict[str, object]:
+        rows = [{"id": number} for number in range(1, 1001)]
+        return {
+            "results": rows,
+            "columns": ["id"],
+            "row_count": len(rows),
+            "execution_time_ms": 1.0,
+            "truncated": True,
+            "row_limit": 1000,
+            "executed_sql": f"{sql} LIMIT 1001",
+        }
+
+
+class TestRowCap:
+    """The row cap of a question that runs its SQL (#160): max_rows, else NLP2SQL_MAX_ROWS."""
+
+    @staticmethod
+    def _executing(port_result: dict[str, object] | None = None) -> QueryGenerationService:
+        service = _service("SELECT id FROM users")
+        service.execution_port = MagicMock()
+        service.execution_port.execute_readonly = AsyncMock(
+            return_value=port_result
+            or {"results": [{"id": 1}], "columns": ["id"], "row_count": 1, "execution_time_ms": 1.0}
+        )
+        return service
+
+    @pytest.mark.asyncio
+    async def test_max_rows_goes_to_the_port_as_its_limit(self) -> None:
+        service = self._executing()
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=3
+        )
+
+        assert service.execution_port.execute_readonly.await_args.kwargs["limit"] == 3  # noqa: PLR2004
+        assert (result["row_limit"], result["truncated"]) == (3, False)
+        assert result["metadata"]["execution_validation"]["result"]["row_limit"] == 3  # noqa: PLR2004
+
+    @pytest.mark.asyncio
+    async def test_without_max_rows_the_setting_decides(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "max_rows", 7)
+        service = self._executing()
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate"
+        )
+
+        assert service.execution_port.execute_readonly.await_args.kwargs["limit"] == 7  # noqa: PLR2004
+        assert result["row_limit"] == 7  # noqa: PLR2004
+
+    @pytest.mark.asyncio
+    async def test_none_keeps_every_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings, "max_rows", 2)
+        service = self._executing(
+            {"results": list(ROWS), "columns": ["id"], "row_count": len(ROWS), "execution_time_ms": 1.0}
+        )
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=None
+        )
+
+        assert service.execution_port.execute_readonly.await_args.kwargs["limit"] is None
+        assert (len(result["rows"]), result["truncated"], result["row_limit"]) == (len(ROWS), False, None)
+
+    @pytest.mark.asyncio
+    async def test_a_port_without_a_limit_is_cut_in_memory(self) -> None:
+        service = _service("SELECT id FROM users")
+        port = _PortWithoutLimit()
+        service.execution_port = port
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=3
+        )
+
+        assert port.calls == [{"sql": "SELECT id FROM users", "timeout_seconds": 30}]
+        assert result["rows"] == ROWS[:3]
+        assert (result["truncated"], result["row_limit"]) == (True, 3)
+        run = result["metadata"]["execution_validation"]["result"]
+        assert (run["row_count"], run["truncated"], run["executed_sql"]) == (3, True, "SELECT id FROM users")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_rows", [5000, None], ids=["above-the-repository-default", "no-cap"])
+    async def test_a_port_without_a_limit_reports_the_cap_its_repository_cut_at(self, max_rows: int | None) -> None:
+        # A port written before #160 calls execute_query() without limit: the repository cuts at
+        # its default of 1000, whatever max_rows says, and says so. The result was cut at 1000.
+        service = _service("SELECT id FROM users")
+        service.execution_port = _PortInFrontOfARepository()
+
+        result = await service.generate_sql(
+            "Which users are there?",
+            DatabaseType.POSTGRES,
+            execution_mode="generate_and_validate",
+            max_rows=max_rows,
+        )
+
+        assert (len(result["rows"]), result["truncated"], result["row_limit"]) == (1000, True, 1000)
+        run = result["metadata"]["execution_validation"]["result"]
+        assert (run["row_count"], run["truncated"], run["row_limit"]) == (1000, True, 1000)
+
+    @pytest.mark.asyncio
+    async def test_a_port_that_cut_at_more_than_max_rows_reports_max_rows(self) -> None:
+        service = _service("SELECT id FROM users")
+        service.execution_port = _PortInFrontOfARepository()
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=10
+        )
+
+        assert (len(result["rows"]), result["truncated"], result["row_limit"]) == (10, True, 10)
+
+    @pytest.mark.asyncio
+    async def test_the_port_s_cut_and_executed_sql_reach_the_result(self) -> None:
+        service = self._executing(
+            {
+                "results": [{"id": 1}, {"id": 2}],
+                "columns": ["id"],
+                "row_count": 2,
+                "execution_time_ms": 1.0,
+                "truncated": True,
+                "row_limit": 2,
+                "executed_sql": "SELECT id FROM users LIMIT 3",
+            }
+        )
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=2
+        )
+
+        assert result["sql"] == "SELECT id FROM users"
+        assert (result["truncated"], result["row_limit"]) == (True, 2)
+        run = result["metadata"]["execution_validation"]["result"]
+        assert (run["truncated"], run["row_limit"]) == (True, 2)
+        assert run["executed_sql"] == "SELECT id FROM users LIMIT 3"
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_capped_when_nothing_runs(self) -> None:
+        service = self._executing()
+
+        result = await service.generate_sql("Which users are there?", DatabaseType.POSTGRES, max_rows=3)
+
+        service.execution_port.execute_readonly.assert_not_awaited()
+        assert (result["rows"], result["truncated"], result["row_limit"]) == (None, False, None)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_execution_has_no_cap(self) -> None:
+        service = self._executing()
+        service.execution_port.execute_readonly = AsyncMock(side_effect=RuntimeError('relation "users" does not exist'))
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=3
+        )
+
+        assert (result["rows"], result["truncated"], result["row_limit"]) == (None, False, None)
+        assert "executed_sql" not in result["metadata"]["execution_validation"]
+        assert "executed_sql" not in result["validation"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "error"), [(0, ValueError), (-3, ValueError), (True, TypeError), ("all", TypeError)]
+    )
+    async def test_a_bad_max_rows_raises_before_the_model_is_called(
+        self, value: object, error: type[Exception]
+    ) -> None:
+        service = self._executing()
+
+        with pytest.raises(error, match="max_rows must be"):
+            await service.generate_sql(
+                "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate", max_rows=value
+            )
+
+        service.ai_provider.generate_query.assert_not_awaited()
+
+
+class TestExecutedSqlOfAFailure:
+    """A database error can quote the LIMIT a repository added: the SQL that ran goes with it (#160)."""
+
+    ERROR = SchemaException(
+        'Query execution failed: syntax error at or near "LIMIT"',
+        {"executed_sql": "SELECT id FROM users LIMIT 1001"},
+    )
+
+    @staticmethod
+    async def _failing(sql: str, error: Exception) -> dict[str, Any]:
+        service = _service(sql)
+        service.execution_port = MagicMock()
+        service.execution_port.execute_readonly = AsyncMock(side_effect=error)
+        return await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_and_validate"
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_is_in_the_execution_metadata_and_the_validation(self) -> None:
+        changed = await self._failing("SELECT id FROM users", self.ERROR)
+        # Left out when the SQL ran as written: it is the SQL of the result
+        as_written = await self._failing(
+            "SELECT id FROM users LIMIT 5",
+            SchemaException("Query execution failed: boom", {"executed_sql": "SELECT id FROM users LIMIT 5"}),
+        )
+
+        assert changed["validation"]["is_valid"] is False
+        assert changed["metadata"]["execution_validation"]["executed_sql"] == "SELECT id FROM users LIMIT 1001"
+        assert changed["validation"]["executed_sql"] == "SELECT id FROM users LIMIT 1001"
+        assert "executed_sql" not in as_written["metadata"]["execution_validation"]
+        assert "executed_sql" not in as_written["validation"]
+
+    @pytest.mark.asyncio
+    async def test_it_comes_with_a_failure_that_is_not_repaired(self) -> None:
+        service = _service_with_execution("SELECT id FROM users")
+        service.execution_port.execute_readonly = AsyncMock(
+            side_effect=SchemaException(
+                "Query execution failed: permission denied for schema private",
+                {"executed_sql": "SELECT id FROM users LIMIT 1001"},
+            )
+        )
+
+        result = await service.generate_sql(
+            "Which users are there?", DatabaseType.POSTGRES, execution_mode="generate_validate_repair"
+        )
+
+        execution = result["metadata"]["execution_validation"]
+        assert execution["decision"] == "non_retryable:permission"
+        assert execution["executed_sql"] == "SELECT id FROM users LIMIT 1001"
+        assert result["validation"]["executed_sql"] == "SELECT id FROM users LIMIT 1001"

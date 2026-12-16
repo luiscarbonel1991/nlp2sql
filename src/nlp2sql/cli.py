@@ -22,6 +22,8 @@ from .config.settings import Settings, settings
 from .core.entities import DatabaseType
 from .core.runtime import ExecutionMode
 from .core.provider_config import ProviderConfig
+from .core.row_limit import DEFAULT_MAX_ROWS, parse_max_rows
+from .core.sql_safety import has_limit_word
 from .exceptions import (
     NLP2SQLException,
     ProviderAuthenticationError,
@@ -579,6 +581,94 @@ def echo_not_executed(result: dict, *, run_requested: bool) -> None:
     click.echo(f"[INFO] SQL not executed{hint}")
 
 
+class MaxRowsType(click.ParamType):
+    """``--max-rows``: a whole number of 1 or more, or ``all`` (any case), kept as ``"all"``.
+
+    ``all`` is not turned into None here: None is the option left out, which leaves the cap
+    to NLP2SQL_MAX_ROWS.
+    """
+
+    name = "integer|all"
+
+    def convert(self, value: object, param: click.Parameter | None, ctx: click.Context | None) -> int | str:
+        try:
+            rows = parse_max_rows(str(value), source="--max-rows")
+        except ValueError as error:
+            self.fail(str(error), param, ctx)
+        return "all" if rows is None else rows
+
+
+def _added_limit(sql: str, executed_sql: str) -> int | None:
+    """The n of `` LIMIT n`` when ``executed_sql`` is ``sql`` with that LIMIT appended.
+
+    apply_row_limit() appends it after the code, without a trailing semicolon or comment.
+    """
+    code, separator, count = executed_sql.rpartition(" LIMIT ")
+    if separator and code and count.isascii() and count.isdigit() and sql.startswith(code):
+        return int(count)
+    return None
+
+
+def _rows(count: int) -> str:
+    """``1 row``, ``1,000 rows``."""
+    return f"{count:,} row" if count == 1 else f"{count:,} rows"
+
+
+def echo_executed_sql(sql: str, executed_sql: str | None) -> None:
+    """The line with the SQL that ran, when it is not the SQL printed above it."""
+    if not executed_sql or executed_sql == sql:
+        return
+    added = _added_limit(sql, executed_sql)
+    how = f" (LIMIT {added} added by nlp2sql to read at most {_rows(added - 1)})" if added else ""
+    click.echo(f"[INFO] Executed SQL{how}: {executed_sql}")
+
+
+def describe_row_cap(option: int | str | None, row_limit: int) -> str:
+    """Where the cap of ``query`` came from: --max-rows, NLP2SQL_MAX_ROWS or the default."""
+    if option is not None:
+        return f"--max-rows {row_limit}"
+    if "max_rows" in settings.model_fields_set:
+        return f"NLP2SQL_MAX_ROWS={row_limit}"
+    return f"--max-rows {row_limit}, the default"
+
+
+def echo_row_cap(result: dict, *, option: int | str | None, dialect: DatabaseType) -> None:
+    """The lines ``query`` prints when nlp2sql changed the SQL it ran or cut its result.
+
+    They come after the verdict, the change-request warning and the not-executed line. The
+    first is the SQL that ran, when it is not ``result["sql"]``: with the LIMIT nlp2sql
+    added, also when the execution failed, since the database error can quote it. The
+    second, after a successful execution whose result was cut at the row cap, names the cap,
+    where it came from (``option`` is what ``--max-rows`` gave: None, a number or ``"all"``)
+    and why the database had more rows. ``query`` prints no rows.
+    """
+    execution = (result.get("metadata") or {}).get("execution_validation") or {}
+    sql = result.get("sql") or ""
+    if execution.get("success") is False:
+        echo_executed_sql(sql, execution.get("executed_sql"))
+        return
+    if execution.get("success") is not True:
+        return
+    run = execution.get("result") or {}
+    executed_sql = run.get("executed_sql") or sql
+    echo_executed_sql(sql, executed_sql)
+    row_limit = result.get("row_limit", run.get("row_limit"))
+    if not result.get("truncated") or row_limit is None:
+        return
+    if executed_sql == sql:
+        why = "the SQL returns more rows"
+    elif has_limit_word(sql, dialect=dialect):
+        why = "the SQL has no outer LIMIT"
+    else:
+        why = "the SQL has no LIMIT"
+    count = run.get("row_count")
+    count = count if isinstance(count, int) else row_limit
+    click.echo(
+        f"[INFO] Read {_rows(count)}: the result was cut at {describe_row_cap(option, row_limit)} ({why}). "
+        "Use --max-rows all for every row."
+    )
+
+
 def echo_runtime_metadata(
     result: dict,
     *,
@@ -851,6 +941,14 @@ def inspect(
 @click.option("--validate", "run_validation", is_flag=True, help="Execute generated SQL for validation")
 @click.option("--repair", is_flag=True, help="Retry with repair on execution or semantic failures")
 @click.option(
+    "--max-rows",
+    type=MaxRowsType(),
+    metavar="INTEGER|all",
+    default=None,
+    help="Most rows to read when the SQL is executed (--validate, --repair); 'all' reads every row. "
+    f"Default: NLP2SQL_MAX_ROWS, else {DEFAULT_MAX_ROWS}",
+)
+@click.option(
     "--embedding-provider",
     type=click.Choice(["auto", "local", "openai", "none"]),
     default="auto",
@@ -887,6 +985,7 @@ def query(
     show_selected_examples: bool,
     run_validation: bool,
     repair: bool,
+    max_rows: int | str | None,
     embedding_provider: str,
     llm_validation: bool,
 ):
@@ -965,6 +1064,8 @@ def query(
                 # The values the question is asked with, resolved where generate_sql resolves them
                 echo_generation_parameters(service._generation_parameters())
 
+            # Without --max-rows the service takes NLP2SQL_MAX_ROWS, else 1000
+            row_cap = {} if max_rows is None else {"max_rows": None if max_rows == "all" else max_rows}
             # Generate SQL
             result = await service.generate_sql(
                 question=question,
@@ -972,6 +1073,7 @@ def query(
                 include_explanation=explain,
                 execution_mode=resolve_execution_mode(run_validation, repair),
                 semantic_context=semantic_context,
+                **row_cap,
             )
 
             # Output results
@@ -993,6 +1095,7 @@ def query(
                 if validation.get("change_request_warning"):
                     click.echo(f"[WARNING] {validation['change_request_warning']}")
                 echo_not_executed(result, run_requested=run_validation or repair)
+                echo_row_cap(result, option=max_rows, dialect=database_type)
 
             echo_runtime_metadata(
                 result,

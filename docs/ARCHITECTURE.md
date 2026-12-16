@@ -78,11 +78,11 @@ The read-only check is not a port. It is `is_safe_query()` in `core/sql_safety.p
 
 - `QueryGenerationService` calls it in every mode, so a result that writes is never marked as valid.
 - Every built-in repository calls it again in `execute_query()` and raises `SecurityException` before anything runs. This is the call that blocks.
-- The query then runs in a read-only transaction with a statement timeout, `timeout_seconds` (30 s by default), whose error names the limit.
+- The query then runs in a read-only transaction with a statement timeout, `timeout_seconds` (30 s by default), whose error names the limit, and nlp2sql reads at most the row cap of its result ([Row cap](API.md#row-cap)).
 
 To add rules of your own:
 
-- Pass a `QueryExecutionPort` to `connect(execution_port=...)` that checks the SQL and then hands it to the repository. The built-in check still applies, so rules can be added and not removed.
+- Pass a `QueryExecutionPort` to `connect(execution_port=...)` that checks the SQL and then hands it to the repository. The built-in check still applies, so rules can be added and not removed. Its `execute_readonly()` should take `limit` and pass `limit=limit` to `execute_query()`. A port without it gets the repository's default of 1000 rows whatever `max_rows` says (`max_rows=None` then still stops at 1000, and `QueryResult.row_limit` says 1000), and the service cuts the rest in memory.
 - Pass a `SemanticValidatorPort` to `connect(semantic_validator=...)` to mark SQL that breaks a business rule as invalid.
 
 A `QueryExecutionPort` that runs the SQL on a connection of its own does not go through a repository: the read-only check is then its responsibility.

@@ -815,7 +815,9 @@ async def generate_sql_from_db(
         schema_name: Database schema name (default: 'public')
         example_store: Optional pre-loaded few-shot examples for better SQL generation
         provider_config: Optional ProviderConfig for full control over provider settings
-        **kwargs: Additional arguments passed to generate_sql()
+        **kwargs: Additional arguments passed to generate_sql(), such as execution_mode and
+            max_rows (most rows kept when the SQL is executed; default NLP2SQL_MAX_ROWS,
+            else 1000; None for every row)
 
     Returns:
         Dictionary with 'sql', 'confidence', 'explanation', etc.
