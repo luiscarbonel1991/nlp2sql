@@ -33,11 +33,12 @@ def read_rows(
     With ``cap`` None every row is read on a client cursor, as before #160. Otherwise at
     most ``cap + 1`` rows are fetched and ``cap`` are returned. Without ``server_side``
     that is a client cursor, which receives the whole result before the cut: the
-    caller uses it when the SQL ends in LIMIT cap + 1, for EXPLAIN, and on Redshift. With
-    ``server_side`` the query runs as a named cursor (DECLARE ... CURSOR, then FETCH),
-    which leaves the rest of the result unread: the caller closes the connection, which
-    ends the transaction and the cursor. PostgreSQL never plans a DECLAREd query in
-    parallel, so it is only for SQL that could not get LIMIT cap + 1.
+    caller uses it when the SQL ends in LIMIT cap + 1, or in a LIMIT of its own of at
+    most ``cap`` rows, for EXPLAIN, and on Redshift. With ``server_side`` the query runs
+    as a named cursor (DECLARE ... CURSOR, then FETCH), which leaves the rest of the
+    result unread: the caller closes the connection, which ends the transaction and the
+    cursor. PostgreSQL never plans a DECLAREd query in parallel, so the caller uses it
+    only for SQL with neither of those LIMITs.
 
     No arguments go with the SQL, so a % in it stays SQL.
 

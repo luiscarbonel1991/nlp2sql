@@ -16,7 +16,7 @@ from psycopg2 import sql as psycopg2_sql
 from psycopg2.extras import RealDictCursor
 
 from ..core.row_limit import check_max_rows
-from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_explain, is_safe_query
+from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_explain, is_safe_query, literal_outer_limit
 from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
@@ -815,8 +815,10 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         With a limit, at most ``limit + 1`` rows are read and ``limit`` are returned; the
         rest of the result is not read. ``LIMIT limit + 1`` is appended when the outer
-        query has no LIMIT, FETCH or OFFSET; then the query runs on a client cursor.
-        Otherwise it runs on a server-side cursor, except EXPLAIN, whose output is small.
+        query has no LIMIT, FETCH or OFFSET; then the query runs on a client cursor. So
+        does SQL whose outer LIMIT or FETCH FIRST is a whole number of at most ``limit``
+        rows, which bounds the result, and EXPLAIN, whose output is small. Any other SQL
+        runs unchanged on a server-side cursor, which PostgreSQL never plans in parallel.
 
         Args:
             sql: The SQL query to execute (must be SELECT/WITH/EXPLAIN)
@@ -850,6 +852,11 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         executed_sql = sql if limit is None else apply_row_limit(sql, limit + 1)
         # A server-side cursor reads no more than it fetches, but never runs in parallel
         server_side = limit is not None and executed_sql == sql and not is_explain(sql)
+        if server_side:
+            # An outer LIMIT of the SQL's own of at most the cap bounds the result as the
+            # appended one would: a client cursor keeps the parallel plans of a top-N query
+            own_limit = literal_outer_limit(sql)
+            server_side = own_limit is None or own_limit > limit
         # When the query was sent: a cancel at or after the limit is the statement timeout's
         sent: List[float] = []
 

@@ -198,9 +198,10 @@ result = await nlp.ask("Every order of 2024", validate=True, max_rows=None)  # e
   check cannot read.
 - **Reading stops at the cap.** The built-in repositories read at most the cap plus one row
   and return the cap; the extra row only says that there were more (`truncated`). When no
-  LIMIT could be added, the rest of the result is left unread: PostgreSQL reads it through a
-  server-side cursor, MySQL and MariaDB through an unbuffered one. Redshift reads such a
-  result whole and cuts it afterwards ([Redshift](Redshift.md#reading-at-most-the-row-cap)).
+  LIMIT could be added, the rest of the result is left unread: MySQL and MariaDB read it through
+  an unbuffered cursor, PostgreSQL through a server-side one unless the SQL is `EXPLAIN` or its
+  own LIMIT already bounds the result (see below). Redshift reads such a result whole and cuts
+  it afterwards ([Redshift](Redshift.md#reading-at-most-the-row-cap)).
 - **A LIMIT the SQL already has is kept**, such as the `LIMIT 10` of a "top 10" question: the
   cap only cuts, it never adds rows. A LIMIT inside a CTE or a subquery does not turn the cap off.
 - **The result says what happened.** `QueryResult.truncated` is True when the query had more
@@ -213,8 +214,12 @@ result = await nlp.ask("Every order of 2024", validate=True, max_rows=None)  # e
 - **The statement timeout is separate:** `timeout_seconds` (30 s by default) stops a query that
   runs too long, whatever its rows.
 - On PostgreSQL, SQL that gets the LIMIT runs on a client cursor and keeps its parallel plans.
-  SQL that cannot get it runs on a server-side cursor (`DECLARE ... CURSOR`), which PostgreSQL
-  never gives a parallel plan; the rows after the cap are never sent.
+  So does SQL whose own outer `LIMIT` or `FETCH FIRST` is a whole number at or below the cap,
+  such as the `LIMIT 10` of a "top 10" question: that LIMIT already bounds the result, and the
+  SQL runs as written. Other SQL that cannot get it (such as `LIMIT ALL`, a LIMIT above the cap,
+  a parameter or `FETCH ... WITH TIES`), except `EXPLAIN`, runs on a server-side cursor
+  (`DECLARE ... CURSOR`), which PostgreSQL never gives a parallel plan; the rows after the cap
+  are never sent.
 - Row locks (`FOR UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `FOR NO KEY UPDATE`,
   `LOCK IN SHARE MODE`) are refused before anything runs: a read-only tool must not hold them.
 - On MySQL and MariaDB a query cut before the end of its result closes its connection, which the

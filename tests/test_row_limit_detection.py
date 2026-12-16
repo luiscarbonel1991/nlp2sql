@@ -10,7 +10,7 @@ gets the LIMIT on PostgreSQL, MySQL and MariaDB, with and without it.
 import pytest
 
 from nlp2sql.core.entities import DatabaseType
-from nlp2sql.core.sql_safety import apply_row_limit, can_append_limit, has_limit_word, is_explain
+from nlp2sql.core.sql_safety import apply_row_limit, can_append_limit, has_limit_word, is_explain, literal_outer_limit
 
 POSTGRES_RULES = None
 MYSQL_RULES = DatabaseType.MYSQL
@@ -265,3 +265,147 @@ def test_has_no_limit_word(sql: str, dialect: object) -> None:
 )
 def test_is_explain(sql: str, expected: bool) -> None:
     assert is_explain(sql) is expected
+
+
+# The row count of the outer query's own limit, when it is a whole number written in digits.
+# The PostgreSQL repository reads SQL whose count is at most the cap on a client cursor
+# (parallel plans allowed): that LIMIT bounds the result.
+LITERAL_LIMITS = {
+    "limit": ("SELECT * FROM t LIMIT 10", 10),
+    "limit-zero": ("SELECT * FROM t LIMIT 0", 0),
+    "leading-zeros": ("SELECT * FROM t LIMIT 007", 7),
+    "limit-offset": ("SELECT * FROM t ORDER BY a LIMIT 10 OFFSET 5", 10),
+    "offset-limit": ("SELECT * FROM t ORDER BY a OFFSET 5 LIMIT 10", 10),
+    "limit-large-offset": ("SELECT * FROM t ORDER BY a LIMIT 3 OFFSET 3000000", 3),
+    "limit-offset-rows": ("SELECT * FROM t ORDER BY a LIMIT 10 OFFSET 5 ROWS", 10),
+    "offset-rows-limit": ("SELECT * FROM t ORDER BY a OFFSET 5 ROWS LIMIT 10", 10),
+    # The offset does not change how many rows come back, whatever it is
+    "limit-offset-parameter": ("SELECT * FROM t ORDER BY a LIMIT 10 OFFSET $1", 10),
+    "offset-subquery-limit": ("SELECT * FROM t ORDER BY a OFFSET (SELECT count(*) FROM u) LIMIT 10", 10),
+    "fetch-first": ("SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY", 5),
+    "fetch-next-row": ("SELECT * FROM t ORDER BY a FETCH NEXT 1 ROW ONLY", 1),
+    "offset-rows-fetch-first": ("SELECT * FROM t ORDER BY a OFFSET 1 ROWS FETCH FIRST 5 ROWS ONLY", 5),
+    "offset-row-fetch-next": ("SELECT * FROM t ORDER BY a OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY", 2),
+    "offset-fetch-first": ("SELECT * FROM t ORDER BY a OFFSET 1 FETCH FIRST 5 ROWS ONLY", 5),
+    "fetch-first-then-offset": ("SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY OFFSET 2", 5),
+    "fetch-first-row-without-a-number": ("SELECT * FROM t ORDER BY a FETCH FIRST ROW ONLY", 1),
+    "fetch-next-rows-without-a-number": ("SELECT * FROM t ORDER BY a FETCH NEXT ROWS ONLY", 1),
+    "lowercase": ("select * from t order by a limit 7 offset 1", 7),
+    "mixed-case": ("SeLeCt * FrOm t OrDeR bY a LiMiT 7 oFfSeT 1", 7),
+    "mixed-case-fetch": ("select * from t order by a Offset 1 Rows Fetch First 3 Rows Only", 3),
+    "comments-between-tokens": ("SELECT * FROM t LIMIT /* top */ 10 -- ten\n OFFSET /* skip */ 2", 10),
+    "comments-between-fetch-words": ("SELECT * FROM t FETCH /* a */ FIRST -- b\n 4 /* c */ ROWS ONLY", 4),
+    "line-breaks": ("SELECT *\nFROM t\nLIMIT\n10\n", 10),
+    # PostgreSQL ends a -- comment at a carriage return
+    "after-a-comment-ended-by-a-carriage-return": ("SELECT a FROM t -- note\r LIMIT 5", 5),
+    "trailing-semicolon": ("SELECT * FROM t LIMIT 10;", 10),
+    "trailing-semicolon-and-comment": ("SELECT * FROM t LIMIT 10; -- done", 10),
+    "limit-of-a-union": ("SELECT a FROM t UNION SELECT b FROM u LIMIT 10", 10),
+    "limit-after-a-cte-with-its-own": ("WITH x AS (SELECT * FROM t LIMIT 5000) SELECT * FROM x LIMIT 10", 10),
+    "limit-after-a-subquery-with-its-own": ("SELECT * FROM (SELECT * FROM t LIMIT 5000) s LIMIT 10", 10),
+    "limit-after-a-parenthesized-body": ("(SELECT a FROM t) LIMIT 5", 5),
+    "quoted-limit-column": ('SELECT "limit" FROM t LIMIT 3', 3),
+}
+
+NO_LITERAL_LIMIT = {
+    "no-limit": "SELECT * FROM t",
+    "limit-all": "SELECT * FROM t LIMIT ALL",
+    "limit-null": "SELECT * FROM t LIMIT NULL",
+    "dollar-parameter": "SELECT * FROM t LIMIT $1",
+    "format-parameter": "SELECT * FROM t LIMIT %s",
+    "named-format-parameter": "SELECT * FROM t LIMIT %(n)s",
+    "colon-parameter": "SELECT * FROM t LIMIT :n",
+    "question-mark-parameter": "SELECT * FROM t LIMIT ?",
+    "expression": "SELECT * FROM t LIMIT 10+1",
+    "expression-with-spaces": "SELECT * FROM t LIMIT 10 + 1",
+    "negative": "SELECT * FROM t LIMIT -1",
+    "plus-sign": "SELECT * FROM t LIMIT +5",
+    "parenthesized-value": "SELECT * FROM t LIMIT (10)",
+    "subquery": "SELECT * FROM t LIMIT (SELECT 10)",
+    "cast-operator": "SELECT * FROM t LIMIT 10::bigint",
+    "cast-function": "SELECT * FROM t LIMIT CAST(10 AS bigint)",
+    "function-call": "SELECT * FROM t LIMIT greatest(1, 2)",
+    "string": "SELECT * FROM t LIMIT '10'",
+    "decimal": "SELECT * FROM t LIMIT 10.5",
+    "decimal-zero": "SELECT * FROM t LIMIT 10.0",
+    "trailing-point": "SELECT * FROM t LIMIT 10.",
+    "exponent": "SELECT * FROM t LIMIT 1e3",
+    "hexadecimal": "SELECT * FROM t LIMIT 0x10",
+    "underscores": "SELECT * FROM t LIMIT 1_000",
+    "column": "SELECT * FROM t LIMIT n",
+    "limit-without-a-count": "SELECT * FROM t LIMIT",
+    "mysql-offset-count": "SELECT * FROM t LIMIT 2, 1500",
+    "fetch-with-ties": "SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS WITH TIES",
+    "offset-fetch-with-ties": "SELECT * FROM t ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS WITH TIES",
+    "fetch-row-with-ties": "SELECT * FROM t ORDER BY a FETCH FIRST ROW WITH TIES",
+    "fetch-percent": "SELECT * FROM t ORDER BY a FETCH FIRST 10 PERCENT ROWS ONLY",
+    "fetch-parameter": "SELECT * FROM t ORDER BY a FETCH FIRST $1 ROWS ONLY",
+    "fetch-parenthesized": "SELECT * FROM t ORDER BY a FETCH FIRST (5) ROWS ONLY",
+    "fetch-expression": "SELECT * FROM t ORDER BY a FETCH FIRST 2 + 3 ROWS ONLY",
+    "fetch-decimal": "SELECT * FROM t ORDER BY a FETCH FIRST 5.0 ROWS ONLY",
+    "fetch-without-only": "SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS",
+    "fetch-without-first": "SELECT * FROM t ORDER BY a FETCH 5 ROWS ONLY",
+    "offset-only": "SELECT * FROM t OFFSET 5",
+    "offset-rows-only": "SELECT * FROM t ORDER BY a OFFSET 5 ROWS",
+    "offset-without-a-value": "SELECT * FROM t OFFSET LIMIT 5",
+    "two-limits": "SELECT * FROM t LIMIT 5 LIMIT 6",
+    "limit-and-fetch": "SELECT * FROM t LIMIT 5 FETCH FIRST 3 ROWS ONLY",
+    "two-offsets": "SELECT * FROM t LIMIT 5 OFFSET 1 OFFSET 2",
+    "limit-then-a-row-lock": "SELECT * FROM t LIMIT 5 FOR UPDATE",
+    "offset-then-a-row-lock": "SELECT * FROM t LIMIT 5 OFFSET 1 FOR SHARE",
+    "offset-then-lock-in-share-mode": "SELECT * FROM t LIMIT 5 OFFSET 1 LOCK IN SHARE MODE",
+    "limit-then-a-second-statement": "SELECT 1 LIMIT 1; SELECT * FROM t",
+    "offset-then-a-second-statement": "SELECT 1 OFFSET 0; SELECT * FROM t LIMIT 5",
+    # The LIMIT bounds the last statement only: a client cursor would receive every row of the first
+    "limit-of-the-second-statement": "SELECT * FROM t; SELECT * FROM u LIMIT 5",
+    # More digits than int() reads (4300 by default): it raised ValueError
+    "more-digits-than-int-reads": f"SELECT * FROM t LIMIT 1{'0' * 5000}",  # noqa: S608 - fixed SQL
+    "limit-in-a-cte": "WITH x AS (SELECT * FROM t LIMIT 5) SELECT * FROM x",
+    "limit-in-a-subquery": "SELECT * FROM (SELECT * FROM t LIMIT 5) s",
+    "limit-in-an-in-subquery": "SELECT * FROM t WHERE id IN (SELECT id FROM u LIMIT 5)",
+    "limit-in-a-scalar-subquery": "SELECT (SELECT max(g) FROM t LIMIT 1)",
+    "parenthesized-body": "(SELECT a FROM t LIMIT 5)",
+    "parenthesized-body-then-order-by": "(SELECT a FROM t LIMIT 5) ORDER BY a",
+    "cte-then-parenthesized-body": "WITH x AS (SELECT 1 AS a) (SELECT a FROM x LIMIT 5)",
+    "union-with-a-parenthesized-last-branch": "SELECT a FROM t UNION (SELECT b FROM u LIMIT 5)",
+    "limit-in-a-block-comment": "SELECT * FROM t /* LIMIT 5 */",
+    "limit-in-a-line-comment": "SELECT * FROM t -- LIMIT 5",
+    "limit-in-a-literal": "SELECT 'LIMIT 5' AS a FROM t",
+    "qualified-limit-column": "SELECT t.limit FROM t",
+    "select-top": "SELECT TOP 10 * FROM t",
+    "explain": "EXPLAIN SELECT * FROM t LIMIT 5",
+    "explain-after-a-comment": "/* plan */ explain analyze select * from t limit 5",
+    "unbalanced": "SELECT (a FROM t LIMIT 5",
+    "unreadable": "SELECT 'x LIMIT 5",
+    "empty": "",
+    "only-a-comment": "-- LIMIT 5",
+}
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"), [pytest.param(sql, rows, id=name) for name, (sql, rows) in LITERAL_LIMITS.items()]
+)
+def test_literal_outer_limit_reads_a_whole_number(sql: str, expected: int) -> None:
+    assert literal_outer_limit(sql) == expected
+    # The SQL keeps its limit: nlp2sql appends none
+    assert can_append_limit(sql) is False
+
+
+@pytest.mark.parametrize("sql", _cases(NO_LITERAL_LIMIT))
+def test_literal_outer_limit_is_none_in_doubt(sql: str) -> None:
+    assert literal_outer_limit(sql) is None
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT * FROM t LIMIT 10 # ten", 10),
+        ("SELECT `limit` FROM t LIMIT 3", 3),
+        # MySQL and MariaDB end a # comment at a line feed only: the LIMIT is in the comment
+        ("SELECT a FROM t # note\r LIMIT 5", None),
+        ("SELECT a FROM t LIMIT 5 OFFSET 1 PROCEDURE ANALYSE()", None),
+    ],
+    ids=["hash-comment", "backtick-limit-column", "limit-after-a-lone-carriage-return", "offset-then-procedure"],
+)
+def test_literal_outer_limit_under_mysql_rules(sql: str, expected: int | None) -> None:
+    assert literal_outer_limit(sql, dialect=MYSQL_RULES) == expected
