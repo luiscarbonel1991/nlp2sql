@@ -124,6 +124,7 @@ _SET_OPERATIONS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 _WHITESPACE = " \t\n\r\f\v"
 _LINE_END = re.compile(r"[\r\n]")
 _NUMBER = re.compile(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_DIGITS = re.compile(r"[0-9]+")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
@@ -641,13 +642,12 @@ def _code_in_a_mysql_line_comment(sql: str, tokens: list[_Token]) -> bool:
     return False
 
 
-def _limit_position(sql: str, dialect: object) -> int | None:
-    """Where `` LIMIT n`` goes in ``sql``, or None when it cannot be appended.
+def _outer_code(sql: str, rules: _Dialect) -> tuple[list[_Token], list[int]] | None:
+    """The code of ``sql`` and how many parentheses each token is inside.
 
-    None when in doubt: a LIMIT that is not appended only costs speed (the repositories
-    still stop reading at the cap), a second LIMIT is a syntax error.
+    None for EXPLAIN and when in doubt: text the check cannot read, parentheses that do not
+    match and, under MySQL rules, code after a lone carriage return that ends a comment.
     """
-    rules = _dialect_of(dialect)
     code = _code_of(sql, rules)
     if not code or _is_word(code[0], "EXPLAIN"):
         return None
@@ -656,6 +656,20 @@ def _limit_position(sql: str, dialect: object) -> int | None:
     depths = _depths(code)
     if depths is None:
         return None
+    return code, depths
+
+
+def _limit_position(sql: str, dialect: object) -> int | None:
+    """Where `` LIMIT n`` goes in ``sql``, or None when it cannot be appended.
+
+    None when in doubt: a LIMIT that is not appended only costs speed (the repositories
+    still stop reading at the cap), a second LIMIT is a syntax error.
+    """
+    rules = _dialect_of(dialect)
+    outer = _outer_code(sql, rules)
+    if outer is None:
+        return None
+    code, depths = outer
     stop_words = _LIMIT_WORDS | _AFTER_LIMIT_WORDS | (_MYSQL_AFTER_LIMIT_WORDS if rules is _MYSQL else frozenset())
     # Only the outer query counts: a LIMIT inside a CTE or a subquery bounds that part
     if any(depth == 0 and _limits_the_rows(code, index, stop_words) for index, depth in enumerate(depths)):
@@ -684,6 +698,89 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
         dialect: The DatabaseType of the server, or its name, as in is_safe_query.
     """
     return _limit_position(sql, dialect) is not None
+
+
+def _whole_number(token: _Token) -> int | None:
+    """The value of a number written in digits only, such as 10 or 007; None for 1.5 or 1e3."""
+    return int(token.text) if token.kind == "number" and _DIGITS.fullmatch(token.text) else None
+
+
+def _fetch_count(clause: list[_Token]) -> int | None:
+    """The count of FIRST|NEXT [n] ROW|ROWS ONLY, the words after FETCH; 1 without n.
+
+    None for anything else, such as WITH TIES, which can return more than n rows.
+    """
+    if len(clause) == 3:  # noqa: PLR2004 - FIRST ROW ONLY
+        first, rows, only = clause
+        count = 1
+    elif len(clause) == 4:  # noqa: PLR2004 - FIRST n ROWS ONLY
+        first, number, rows, only = clause
+        count = _whole_number(number)
+    else:
+        return None
+    if _is_word(first, "FIRST", "NEXT") and _is_word(rows, "ROW", "ROWS") and _is_word(only, "ONLY"):
+        return count
+    return None
+
+
+def _limit_clauses(code: list[_Token], depths: list[int], rules: _Dialect) -> dict[str, list[_Token]] | None:
+    """The LIMIT, FETCH and OFFSET clauses that end the outer query: the tokens after each word.
+
+    Each clause runs from its word to the next one. None when there is none, when one comes
+    twice, and when something follows them: a second statement (a ; that is not the last
+    token), a row lock or, under MySQL rules, PROCEDURE.
+    """
+    starts = [
+        index
+        for index, depth in enumerate(depths)
+        if depth == 0 and _is_keyword(code, index) and code[index].text.upper() in _LIMIT_WORDS
+    ]
+    after_limit = _AFTER_LIMIT_WORDS | (_MYSQL_AFTER_LIMIT_WORDS if rules is _MYSQL else frozenset())
+    if not starts or any(
+        _is_symbol(code[index], ";")
+        or (depths[index] == 0 and _is_keyword(code, index) and code[index].text.upper() in after_limit)
+        for index in range(starts[0], len(code))
+    ):
+        return None
+    clauses: dict[str, list[_Token]] = {}
+    for start, end in pairwise([*starts, len(code)]):
+        word = code[start].text.upper()
+        if word in clauses:
+            return None
+        clauses[word] = code[start + 1 : end]
+    return clauses
+
+
+def literal_outer_limit(sql: str, *, dialect: object = None) -> int | None:
+    """How many rows the outer query's own LIMIT or FETCH allows, when it says so in digits.
+
+    10 for ``LIMIT 10``, ``LIMIT 10 OFFSET m`` and ``OFFSET m LIMIT 10``, whatever the
+    offset m, and for ``[OFFSET m ROWS] FETCH FIRST|NEXT 10 ROW|ROWS ONLY``; 1 for
+    ``FETCH FIRST ROW ONLY``; 0 for ``LIMIT 0``. Comments, the case of the words and
+    trailing semicolons do not count. Only the outer query counts, as in can_append_limit,
+    and these clauses must end it.
+
+    None when in doubt: no LIMIT or FETCH outside every parenthesis (one in a CTE, a
+    subquery or a body in parentheses does not count); a count that is not a whole number
+    written in digits (``LIMIT ALL``, ``LIMIT NULL``, a parameter, an expression, a value
+    in parentheses, a cast, a string, a decimal, an exponent); ``FETCH ... WITH TIES``,
+    which can return more rows; an OFFSET alone; a row lock, a second statement or
+    anything else after the count; EXPLAIN; and SQL the check cannot read.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    rules = _dialect_of(dialect)
+    outer = _outer_code(sql, rules)
+    clauses = None if outer is None else _limit_clauses(*outer, rules)
+    # Any offset: it changes which rows come back, not how many
+    if clauses is None or clauses.get("OFFSET") == [] or ("LIMIT" in clauses and "FETCH" in clauses):
+        return None
+    if "LIMIT" in clauses:
+        limit = clauses["LIMIT"]
+        return _whole_number(limit[0]) if len(limit) == 1 else None
+    return _fetch_count(clauses["FETCH"]) if "FETCH" in clauses else None
 
 
 def is_explain(sql: str, *, dialect: object = None) -> bool:

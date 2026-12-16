@@ -77,6 +77,62 @@ async def test_postgres_reads_sql_with_its_own_limit_on_a_server_side_cursor(dat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sql", "cursor"),
+    [
+        pytest.param(f"{BASE} LIMIT 10", None, id="limit-below-the-cap"),
+        pytest.param(f"{BASE} LIMIT 1000", None, id="limit-of-the-cap"),
+        pytest.param(f"{BASE} limit 5 /* top 5 */ offset 2000;", None, id="limit-offset"),
+        pytest.param(f"{BASE} OFFSET 2 ROWS FETCH FIRST 5 ROWS ONLY", None, id="offset-fetch-first"),
+        pytest.param(f"{BASE} LIMIT 1001", CURSOR_NAME, id="limit-above-the-cap"),
+        pytest.param(f"{BASE} LIMIT 3000000", CURSOR_NAME, id="large-limit"),
+        pytest.param(f"{BASE} LIMIT ALL", CURSOR_NAME, id="limit-all"),
+        pytest.param(f"{BASE} FETCH FIRST 5 ROWS WITH TIES", CURSOR_NAME, id="fetch-with-ties"),
+        pytest.param(f"{BASE} LIMIT 10 + 1", CURSOR_NAME, id="limit-expression"),
+        pytest.param("SELECT g FROM (SELECT g FROM events LIMIT 10) s ORDER BY g OFFSET 1", CURSOR_NAME, id="offset"),
+    ],
+)
+async def test_postgres_reads_its_own_limit_at_or_below_the_cap_on_a_client_cursor(
+    database: FakePostgres, sql: str, cursor: str | None
+) -> None:
+    # An outer LIMIT of at most the cap bounds the result as the appended one would, so a
+    # client cursor keeps PostgreSQL's parallel plans. Any other LIMIT of the SQL's own is
+    # read through a named cursor, which PostgreSQL never plans in parallel
+    result = await _repository(PostgreSQLRepository, "postgresql://r:s@db.example.com/shop").execute_query(
+        sql, limit=1000
+    )
+
+    # The SQL the model wrote is never rewritten, and the cut on read stays at cap + 1
+    assert result["executed_sql"] == sql
+    assert database.statements[-1] == sql
+    assert _query_cursor(database) == cursor
+    assert database.fetches == [1001]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", [f"{BASE} LIMIT 10", f"{BASE} LIMIT ALL"], ids=["small-limit", "limit-all"])
+async def test_postgres_reads_every_row_on_a_client_cursor_without_a_cap(database: FakePostgres, sql: str) -> None:
+    result = await _repository(PostgreSQLRepository, "postgresql://r:s@db.example.com/shop").execute_query(
+        sql, limit=None
+    )
+
+    assert result["executed_sql"] == sql
+    assert _query_cursor(database) is None
+    assert database.fetches == ["all"]
+
+
+@pytest.mark.asyncio
+async def test_postgres_compares_its_own_limit_with_the_cap_of_the_call(database: FakePostgres) -> None:
+    repository = _repository(PostgreSQLRepository, "postgresql://r:s@db.example.com/shop")
+
+    await repository.execute_query(f"{BASE} LIMIT 10", limit=10)
+    at_the_cap = _query_cursor(database)
+    await repository.execute_query(f"{BASE} LIMIT 10", limit=9)
+
+    assert (at_the_cap, _query_cursor(database)) == (None, CURSOR_NAME)
+
+
+@pytest.mark.asyncio
 async def test_redshift_never_uses_a_server_side_cursor(database: FakePostgres) -> None:
     # DECLARE ... WITHOUT HOLD, cursor materialization and single-node FETCH limits are
     # untested on a Redshift cluster: SQL with its own LIMIT is cut after a client fetch
