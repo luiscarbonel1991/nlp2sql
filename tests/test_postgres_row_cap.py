@@ -89,6 +89,8 @@ async def test_postgres_reads_sql_with_its_own_limit_on_a_server_side_cursor(dat
         pytest.param(f"{BASE} LIMIT ALL", CURSOR_NAME, id="limit-all"),
         pytest.param(f"{BASE} FETCH FIRST 5 ROWS WITH TIES", CURSOR_NAME, id="fetch-with-ties"),
         pytest.param(f"{BASE} LIMIT 10 + 1", CURSOR_NAME, id="limit-expression"),
+        # More digits than int() reads: the server, not a ValueError, says it is out of range
+        pytest.param(f"{BASE} LIMIT 1{'0' * 5000}", CURSOR_NAME, id="limit-longer-than-int-reads"),
         pytest.param("SELECT g FROM (SELECT g FROM events LIMIT 10) s ORDER BY g OFFSET 1", CURSOR_NAME, id="offset"),
     ],
 )

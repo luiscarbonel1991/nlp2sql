@@ -356,6 +356,10 @@ NO_LITERAL_LIMIT = {
     "offset-then-lock-in-share-mode": "SELECT * FROM t LIMIT 5 OFFSET 1 LOCK IN SHARE MODE",
     "limit-then-a-second-statement": "SELECT 1 LIMIT 1; SELECT * FROM t",
     "offset-then-a-second-statement": "SELECT 1 OFFSET 0; SELECT * FROM t LIMIT 5",
+    # The LIMIT bounds the last statement only: a client cursor would receive every row of the first
+    "limit-of-the-second-statement": "SELECT * FROM t; SELECT * FROM u LIMIT 5",
+    # More digits than int() reads (4300 by default): it raised ValueError
+    "more-digits-than-int-reads": f"SELECT * FROM t LIMIT 1{'0' * 5000}",  # noqa: S608 - fixed SQL
     "limit-in-a-cte": "WITH x AS (SELECT * FROM t LIMIT 5) SELECT * FROM x",
     "limit-in-a-subquery": "SELECT * FROM (SELECT * FROM t LIMIT 5) s",
     "limit-in-an-in-subquery": "SELECT * FROM t WHERE id IN (SELECT id FROM u LIMIT 5)",

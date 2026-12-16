@@ -701,8 +701,17 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
 
 
 def _whole_number(token: _Token) -> int | None:
-    """The value of a number written in digits only, such as 10 or 007; None for 1.5 or 1e3."""
-    return int(token.text) if token.kind == "number" and _DIGITS.fullmatch(token.text) else None
+    """The value of a number written in digits only, such as 10 or 007; None for 1.5 or 1e3.
+
+    None too for more digits than int() reads (4300 by default), which it refuses with a
+    ValueError.
+    """
+    if token.kind != "number" or not _DIGITS.fullmatch(token.text):
+        return None
+    try:
+        return int(token.text)
+    except ValueError:
+        return None
 
 
 def _fetch_count(clause: list[_Token]) -> int | None:
@@ -727,8 +736,8 @@ def _limit_clauses(code: list[_Token], depths: list[int], rules: _Dialect) -> di
     """The LIMIT, FETCH and OFFSET clauses that end the outer query: the tokens after each word.
 
     Each clause runs from its word to the next one. None when there is none, when one comes
-    twice, and when something follows them: a second statement (a ; that is not the last
-    token), a row lock or, under MySQL rules, PROCEDURE.
+    twice, when the code holds two statements (a ; that is not the last token, before the
+    clauses or after them) and when a row lock or, under MySQL rules, PROCEDURE follows them.
     """
     starts = [
         index
@@ -736,9 +745,11 @@ def _limit_clauses(code: list[_Token], depths: list[int], rules: _Dialect) -> di
         if depth == 0 and _is_keyword(code, index) and code[index].text.upper() in _LIMIT_WORDS
     ]
     after_limit = _AFTER_LIMIT_WORDS | (_MYSQL_AFTER_LIMIT_WORDS if rules is _MYSQL else frozenset())
-    if not starts or any(
-        _is_symbol(code[index], ";")
-        or (depths[index] == 0 and _is_keyword(code, index) and code[index].text.upper() in after_limit)
+    # A LIMIT of the second statement does not bound the first one
+    if not starts or any(_is_symbol(token, ";") for token in code):
+        return None
+    if any(
+        depths[index] == 0 and _is_keyword(code, index) and code[index].text.upper() in after_limit
         for index in range(starts[0], len(code))
     ):
         return None
@@ -763,9 +774,10 @@ def literal_outer_limit(sql: str, *, dialect: object = None) -> int | None:
     None when in doubt: no LIMIT or FETCH outside every parenthesis (one in a CTE, a
     subquery or a body in parentheses does not count); a count that is not a whole number
     written in digits (``LIMIT ALL``, ``LIMIT NULL``, a parameter, an expression, a value
-    in parentheses, a cast, a string, a decimal, an exponent); ``FETCH ... WITH TIES``,
-    which can return more rows; an OFFSET alone; a row lock, a second statement or
-    anything else after the count; EXPLAIN; and SQL the check cannot read.
+    in parentheses, a cast, a string, a decimal, an exponent) or has more digits than
+    int() reads; ``FETCH ... WITH TIES``, which can return more rows; an OFFSET alone; two
+    statements; a row lock or anything else after the count; EXPLAIN; and SQL the check
+    cannot read.
 
     Args:
         sql: The SQL query.

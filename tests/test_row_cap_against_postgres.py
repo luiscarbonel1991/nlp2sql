@@ -99,6 +99,13 @@ async def test_a_top_n_query_with_its_own_small_limit_is_read_on_a_client_cursor
 
 
 @pytest.mark.asyncio
+async def test_a_limit_with_more_digits_than_int_reads_gets_the_servers_error(postgres_available: str) -> None:
+    # 5001 digits, more than int() reads by default: the server says why, not a ValueError
+    with pytest.raises(SchemaException, match="bigint out of range"):
+        await PostgreSQLRepository(postgres_available).execute_query(f"{BASE} LIMIT 1{'0' * 5000}", limit=1000)
+
+
+@pytest.mark.asyncio
 async def test_a_limit_only_in_a_cte_does_not_turn_the_cap_off(postgres_available: str) -> None:
     sql = (
         "WITH firsts AS (SELECT g FROM generate_series(1, 2500) AS g ORDER BY g LIMIT 2000) "
