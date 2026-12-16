@@ -13,6 +13,7 @@ from typing import Any
 
 
 from ..config.settings import settings
+from ..core.database_prompts import EXPLAIN_SQL
 from ..core.entities import (
     DatabaseType,
     RepairContext,
@@ -553,6 +554,8 @@ class QueryGenerationService:
                 examples=[],
                 max_tokens=parameters.max_tokens,
                 temperature=parameters.temperature,
+                # Sent without READ_ONLY_RULE: it asks for no SQL to run
+                metadata={EXPLAIN_SQL: True},
             )
 
             response = await self.ai_provider.generate_query(explanation_context)

@@ -5,12 +5,16 @@ generate syntactically correct SQL for the target database. Centralized
 here to avoid duplication across adapters.
 """
 
-# In the system prompt of every adapter. nlp2sql refuses a write before it reaches the
-# database, but a model that is not told so can answer a request to change data with a
-# SELECT, or with only the part that reads, and that SELECT passes every check. An empty
-# "sql" is reported as no query, with the explanation as the reason. The last sentence
-# keeps reads that use such words, as nouns or past tenses, answered, and explain(), which
-# sends "Explain this SQL query: <sql>" through the same call, explaining a write.
+from collections.abc import Mapping
+from typing import Any
+
+# In the system prompt of every adapter, for every question. nlp2sql refuses a write before
+# it reaches the database, but a model that is not told so can answer a request to change
+# data with a SELECT, or with only the part that reads, and that SELECT passes every check.
+# An empty "sql" is reported as no query, with the explanation as the reason. The last
+# sentence keeps reads that use such words, as nouns or past tenses, answered, and a
+# question that asks to explain SQL, a write too, explained. explain() is sent without it
+# (EXPLAIN_SQL).
 READ_ONLY_RULE = (
     "nlp2sql, the tool that runs your SQL, only runs read-only queries (SELECT, WITH or EXPLAIN). "
     "If the question asks to change data, the schema or permissions, in whole or in part "
@@ -20,6 +24,23 @@ READ_ONLY_RULE = (
     "Answer as usual a question that only reads data or asks to explain SQL, even when it uses such words, "
     'as in "the biggest drop in orders" or "orders updated in November".'
 )
+
+# Set to True in QueryContext.metadata by QueryGenerationService.explain_query, which
+# explain() and the MCP tool explain_sql call. Its question, "Explain this SQL query: <sql>",
+# is written by nlp2sql and asks for no SQL to run, so the adapters send it the system
+# prompt without READ_ONLY_RULE. With the rule, models explained a DELETE as an EXPLAIN of
+# it, or added that nlp2sql will not run it, and prefixed a SELECT's explanation with a
+# sentence on what was asked.
+EXPLAIN_SQL = "_explain_sql"
+
+
+def gets_read_only_rule(metadata: Mapping[str, Any] | None) -> bool:
+    """Whether the system prompt of a request with this ``QueryContext.metadata`` ends with READ_ONLY_RULE.
+
+    Every question does, its column retry and its repairs too; ``explain()`` does not.
+    """
+    return not (metadata or {}).get(EXPLAIN_SQL)
+
 
 DATABASE_SQL_HINTS: dict[str, str] = {
     "postgres": (
