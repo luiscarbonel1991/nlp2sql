@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
     from .ports.schema_repository import TableInfo
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 # Silent unless the application configures logging (the logging HOWTO's advice for libraries)
 _logging.getLogger(__name__).addHandler(_logging.NullHandler())
