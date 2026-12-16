@@ -6,6 +6,7 @@ import re
 
 from ..core.entities import DatabaseType, ExecutionErrorInfo
 from ..core.sql_safety import has_write_keyword
+from ..core.statement_timeout import names_the_limit
 from ..ports.error_classifier import ErrorClassifierPort
 
 # PyMySQL writes an error as "(1054, \"Unknown column ...\")". The number says what failed;
@@ -18,6 +19,23 @@ _MYSQL_SYNTAX_HINTS = [
     "Avoid PostgreSQL idioms: :: casts, ILIKE, || concatenation, DATE_TRUNC, STRING_AGG, FULL OUTER JOIN, "
     "DISTINCT ON, NULLS LAST and INTERVAL '1 month'.",
 ]
+
+# Sent with a timeout. The query service does not run again the SQL that timed out, and
+# repairs a question's timeouts once
+_TIMEOUT_HINTS = [
+    "Prefer simpler aggregations, fewer joins, and explicit limits.",
+    "Write a query that reads less: the same SQL will not be run again.",
+]
+
+# How a timeout reads without a MySQL error number or a repository's words for it:
+# PostgreSQL's "canceling statement due to statement timeout", the texts of MySQL and
+# MariaDB, and PyMySQL's when its read_timeout passes
+_TIMEOUT_TEXTS = (
+    "timeout",
+    "maximum statement execution time exceeded",
+    "max_statement_time exceeded",
+    "during query (timed out)",
+)
 
 # code -> (category, retryable, hints)
 _MYSQL_ERRORS: dict[int, tuple[str, bool, list[str]]] = {
@@ -38,8 +56,8 @@ _MYSQL_ERRORS: dict[int, tuple[str, bool, list[str]]] = {
         True,
         ["Add every selected column that is not inside an aggregate function to GROUP BY."],
     ),
-    3024: ("timeout", True, ["Prefer simpler aggregations, fewer joins, and explicit limits."]),
-    1969: ("timeout", True, ["Prefer simpler aggregations, fewer joins, and explicit limits."]),
+    3024: ("timeout", True, _TIMEOUT_HINTS),  # MySQL's max_execution_time
+    1969: ("timeout", True, _TIMEOUT_HINTS),  # MariaDB's max_statement_time
     1044: ("permission", False, ["The database user cannot read this database."]),
     1045: ("permission", False, ["The database user or its password was refused."]),
     1142: ("permission", False, ["The database user cannot read this table."]),
@@ -59,9 +77,7 @@ class DefaultErrorClassifier(ErrorClassifierPort):
     ) -> ExecutionErrorInfo:
         lowered = error_message.lower()
 
-        known = self._refused_write(error_message, database_type, sql)
-        if known is None and database_type == DatabaseType.MYSQL:
-            known = self._classify_mysql(error_message)
+        known = self._known_error(error_message, database_type, sql)
         if known is not None:
             return known
 
@@ -113,13 +129,11 @@ class DefaultErrorClassifier(ErrorClassifierPort):
                     "Choose accessible tables and columns only when the schema/context indicates they are available."
                 ],
             )
-        if "timeout" in lowered:
-            return ExecutionErrorInfo(
-                category="timeout",
-                message=error_message,
-                retryable=True,
-                hints=["Prefer simpler aggregations, fewer joins, and explicit limits."],
-            )
+        # Checked last: an error that quotes the query, such as `column "timeout" does not
+        # exist`, can hold these words. The server's text of a timeout, without a repository's
+        # words before it, holds none of the words above unless it has a CONTEXT line
+        if any(text in lowered for text in _TIMEOUT_TEXTS):
+            return self._timeout(error_message)
 
         return ExecutionErrorInfo(
             category="execution_error",
@@ -127,6 +141,30 @@ class DefaultErrorClassifier(ErrorClassifierPort):
             retryable=True,
             hints=["Regenerate the SQL with a simpler query shape and stricter adherence to the schema context."],
             metadata={"sql_preview": sql[:120]},
+        )
+
+    @classmethod
+    def _known_error(cls, error_message: str, database_type: DatabaseType, sql: str) -> ExecutionErrorInfo | None:
+        """An error that the words below must not decide, or None.
+
+        A write that nlp2sql refused, a MySQL error by its number, and a query that the limit
+        stopped, by a repository's own words for it: the server's words that follow them can
+        hold "function", "column" or a quoted statement.
+        """
+        known = cls._refused_write(error_message, database_type, sql)
+        if known is None and database_type == DatabaseType.MYSQL:
+            known = cls._classify_mysql(error_message)
+        if known is None and names_the_limit(error_message):
+            known = cls._timeout(error_message)
+        return known
+
+    @staticmethod
+    def _timeout(error_message: str) -> ExecutionErrorInfo:
+        return ExecutionErrorInfo(
+            category="timeout",
+            message=error_message,
+            retryable=True,
+            hints=list(_TIMEOUT_HINTS),
         )
 
     @staticmethod

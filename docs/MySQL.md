@@ -85,7 +85,7 @@ Any other parameter raises `ConfigurationException`. Some PyMySQL options are da
 1. **The safety check** reads the query the way MySQL and MariaDB do. It rejects anything that is not a single `SELECT`, `WITH` or `EXPLAIN`, comments that the server runs (`/*! ... */`, `/*+ ... */`), `INTO OUTFILE`, and functions such as `load_file`, `sleep` and `benchmark`.
 2. **Every connection is read-only** for its whole session (`SET SESSION TRANSACTION READ ONLY`). The server refuses a write with error 1792.
 3. **One statement per query.** The driver does not ask the server for multiple statements, so a second statement after `;` is a syntax error.
-4. **A statement timeout**: `max_execution_time` on MySQL, `max_statement_time` on MariaDB. MySQL's does not interrupt every statement, so the client also stops waiting 5 seconds after the limit.
+4. **A statement timeout**: `max_execution_time` on MySQL, `max_statement_time` on MariaDB. MySQL's does not interrupt every statement, so the client also stops waiting 5 seconds after the limit. The error names the limit: `cancelled after 30 s (statement timeout)`, then the server's words, or `stopped waiting after 35 s, because the server did not stop the query at the 30 s statement timeout` when the client stopped waiting.
 
 The database user's own permissions are the guard that still holds if one of these is bypassed. Create a user that can only read:
 
@@ -124,7 +124,7 @@ The others fail with a syntax error, and `validate()` and `ask()` report them as
 
 MySQL also requires every selected column that is not inside an aggregate to be in `GROUP BY` (`ONLY_FULL_GROUP_BY`, on by default). MariaDB does not by default.
 
-With `repair=True`, a failed query is classified by the server's error number. An unknown column, an unknown table, a syntax error or a timeout goes back to the model with a hint. A refused write or a permission error does not.
+With `repair=True`, a failed query is classified by the server's error number. An unknown column, an unknown table, a syntax error or a timeout goes back to the model with a hint. A refused write or a permission error does not. A timeout is also recognized by its text without the number (`maximum statement execution time exceeded`, `max_statement_time exceeded`, or PyMySQL's `Lost connection to MySQL server during query (timed out)`). The timeouts of a question are repaired once, and the SQL that timed out is not run again, as on PostgreSQL ([Error Handling](API.md#error-handling)).
 
 ## Not supported
 

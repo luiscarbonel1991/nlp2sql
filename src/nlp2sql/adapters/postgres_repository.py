@@ -16,6 +16,7 @@ from psycopg2 import sql as psycopg2_sql
 from psycopg2.extras import RealDictCursor
 
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
+from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
@@ -833,6 +834,8 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         # Apply row limit
         limited_sql = apply_row_limit(sql, limit)
+        # When the query was sent: a cancel at or after the limit is the statement timeout's
+        sent: List[float] = []
 
         def _run_query() -> Dict[str, Any]:
             start_time = time.time()
@@ -851,6 +854,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
                 # Execute the actual query
                 cursor = conn.cursor(cursor_factory=RealDictCursor)
+                sent.append(time.monotonic())
                 cursor.execute(limited_sql)
                 rows = cursor.fetchall()
                 columns = [desc[0] for desc in cursor.description] if cursor.description else []
@@ -883,4 +887,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             raise
         except Exception as e:
             logger.error("Query execution failed", error=str(e), sql=sql[:100])
+            elapsed = time.monotonic() - sent[0] if sent else None
+            if is_postgres_statement_timeout(e, elapsed_seconds=elapsed, timeout_seconds=timeout_seconds):
+                raise SchemaException(statement_timeout_error(timeout_seconds, str(e))) from e
             raise SchemaException(f"Query execution failed: {e!s}")

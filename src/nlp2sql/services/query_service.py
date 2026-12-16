@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import re
@@ -19,7 +19,8 @@ from ..core.entities import (
     SemanticValidationResult,
     SqlIntentPlan,
 )
-from ..core.sql_safety import has_statement, is_safe_query
+from ..core.sql_safety import has_statement, is_safe_query, statement_key
+from ..core.statement_timeout import TIMEOUTS_REPAIRED
 from ..exceptions import QueryGenerationException, SchemaNotFoundException, ValidationException
 from ..ports.ai_provider import (
     AIProviderPort,
@@ -54,6 +55,17 @@ logger = get_logger(__name__)
 
 _NO_QUERY = "No query: the model did not write SQL for this question"
 _NO_REASON = "The model gave no reason."
+# Added to the error of a timeout when the repaired SQL is the SQL that timed out
+_SAME_SQL_AFTER_TIMEOUT = "The repaired SQL is the same, so it was not run again."
+
+
+def _timeouts_repaired(repair_attempts: list[dict[str, Any]]) -> int:
+    """How many of the question's execution repairs were for a timeout."""
+    return sum(
+        1
+        for attempt in repair_attempts
+        if attempt.get("type") == "execution_repair" and attempt.get("error_category") == "timeout"
+    )
 
 
 def _no_query_validation(response: QueryResponse, llm_validation: bool) -> dict[str, Any]:
@@ -511,6 +523,8 @@ class QueryGenerationService:
         response = await self.ai_provider.generate_query(query_context)
         token_usage.add_generation(response)
         repair_attempts: list[dict[str, Any]] = []
+        # The statement_key of each query that timed out, and its error: never run again
+        timed_out: dict[tuple[tuple[str, str], ...], str] = {}
 
         # The first answer, and each one after a retry or repair, goes through the loop only
         # if it holds a statement
@@ -582,6 +596,7 @@ class QueryGenerationService:
                 execution_mode=execution_mode,
                 timeout_seconds=timeout_seconds,
                 repair_attempts=repair_attempts,
+                timed_out=timed_out,
             )
             if execution_validation.get("success", False):
                 return response, validation_result, execution_validation, repair_attempts
@@ -607,7 +622,26 @@ class QueryGenerationService:
         execution_mode: str,
         timeout_seconds: int,
         repair_attempts: list[dict[str, Any]],
+        timed_out: dict[tuple[tuple[str, str], ...], str] | None = None,
     ) -> dict[str, Any]:
+        """Execute ``response.sql`` and, in repair mode, ask the model to repair a failure.
+
+        ``timed_out`` holds the queries of the question that timed out. SQL with the tokens of
+        one of them (comments, whitespace and the case of keywords and unquoted names aside) is
+        not run again, which would keep the database busy for the whole limit once more: its
+        error is that timeout's.
+        """
+        timed_out = timed_out if timed_out is not None else {}
+        earlier_timeout = timed_out.get(statement_key(response.sql, dialect=database_type)) if timed_out else None
+        if earlier_timeout is not None:
+            logger.info("Repaired SQL is the SQL that timed out, not run again", sql=response.sql[:100])
+            return {
+                "enabled": True,
+                "success": False,
+                "error": f"{earlier_timeout} {_SAME_SQL_AFTER_TIMEOUT}",
+                "error_category": "timeout",
+                "decision": "same_sql_as_timeout",
+            }
         try:
             result = await self.execution_port.execute_readonly(response.sql, timeout_seconds=timeout_seconds)
             return {
@@ -626,6 +660,13 @@ class QueryGenerationService:
                 return {"enabled": True, "success": False, "error": str(exc)}
 
             error_info = self.error_classifier.classify(str(exc), database_type, response.sql)
+            if error_info.category == "timeout":
+                timed_out[statement_key(response.sql, dialect=database_type)] = error_info.message
+            # The policy repairs a question's timeouts once: it is told how many were repaired
+            error_info = replace(
+                error_info,
+                metadata={**(error_info.metadata or {}), TIMEOUTS_REPAIRED: _timeouts_repaired(repair_attempts)},
+            )
             decision = self.repair_policy.decide(error_info, database_type, len(repair_attempts))
             if not decision.should_retry:
                 return {
