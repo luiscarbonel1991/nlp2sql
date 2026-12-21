@@ -119,6 +119,8 @@ OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY
 NLP2SQL_MAX_SCHEMA_TOKENS=8000
 NLP2SQL_SCHEMA_CACHE_ENABLED=true
 NLP2SQL_SCHEMA_REFRESH_HOURS=24
+NLP2SQL_SCHEMA_TIMEOUT=60      # seconds per schema read, 0 for none
+NLP2SQL_CONNECT_TIMEOUT=10     # seconds per connection attempt, 0 for none
 
 # Embeddings (the provider is chosen in connect(), not by a variable)
 NLP2SQL_EMBEDDING_MODEL=all-MiniLM-L6-v2
