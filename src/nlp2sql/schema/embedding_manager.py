@@ -547,7 +547,9 @@ class SchemaEmbeddingManager:
         if element.get("foreign_keys"):
             fk_tables = [fk.get("ref_table", "") for fk in element["foreign_keys"]]
             if fk_tables:
-                parts.append(f"Related to: {', '.join(set(fk_tables))}")
+                # Sorted: the order of a set changes with the hash seed of each process, and
+                # the text embedded for the table would change with it
+                parts.append(f"Related to: {', '.join(sorted(set(fk_tables)))}")
 
         return " | ".join(parts)
 
