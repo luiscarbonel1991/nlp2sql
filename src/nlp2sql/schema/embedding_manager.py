@@ -888,11 +888,16 @@ class SchemaEmbeddingManager:
             logger.info("Schema index not saved: another process is saving it", path=str(self.index_path))
 
     def _write_index_files(self, state: _IndexState) -> None:
-        """Write the index file and the metadata file, which holds the index's fingerprint.
+        """Write the metadata file, which holds the index's fingerprint, then the index file.
 
-        Neither file is ever half written (see replace_files()). The record of the last
-        refresh of the tables is in a file of its own since 0.2.6, so nothing else writes
-        the metadata file.
+        Neither file is ever half written (see replace_files()). The metadata file is
+        replaced first: a crash before the index file is replaced leaves the new metadata
+        next to the old vectors, which its fingerprint tells apart at load, whatever version
+        wrote them. (The other way round, metadata written before 0.2.6, which has no
+        fingerprint, would be taken with vectors of other elements when their count is the
+        same.) A process that reads the files between the two replacements reads them again.
+        The record of the last refresh of the tables is in a file of its own since 0.2.6, so
+        nothing else writes the metadata file.
         """
         metadata = {
             "id_to_schema": state.id_to_schema,
@@ -909,11 +914,11 @@ class SchemaEmbeddingManager:
         with _SAVE_LOCK:
             replace_files(
                 [
+                    (self.index_path / _METADATA_FILE, lambda f: pickle.dump(metadata, f)),
                     (
                         self.index_path / _INDEX_FILE,
                         lambda f: faiss.write_index(state.index, faiss.PyCallbackIOWriter(f.write)),
                     ),
-                    (self.index_path / _METADATA_FILE, lambda f: pickle.dump(metadata, f)),
                 ]
             )
 

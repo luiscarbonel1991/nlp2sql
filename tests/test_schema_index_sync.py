@@ -656,6 +656,43 @@ async def test_metadata_saved_with_other_vectors_is_found_and_the_index_rebuilt(
     _assert_same_index(manager.embedding_manager, await _fresh_build(renamed, tmp_path / "fresh"))
 
 
+@pytest.mark.asyncio
+async def test_a_crash_in_the_first_save_over_files_of_0_2_5_is_found_and_the_index_rebuilt(
+    index_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture
+) -> None:
+    # 0.2.5 saved no fingerprint, so only the count of its elements can be checked, and a
+    # renamed table keeps it. The first save of 0.2.6 replaces the metadata first: a crash
+    # before the index is replaced leaves metadata with a fingerprint next to the old vectors
+    await _started(_tables(10))
+    metadata = pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
+    del metadata["vectors_fingerprint"]
+    (index_dir / "schema_metadata.pkl").write_bytes(pickle.dumps(metadata))
+    renamed = _tables(10)
+    renamed[3] = _table("refund_zzz")
+    renamed.sort(key=lambda table: table.name)
+
+    replace, replaced = os.replace, []
+
+    def killed_between_the_two(source: Any, target: Any) -> None:  # noqa: ANN401
+        if Path(target).name in INDEX_FILES:
+            replaced.append(Path(target).name)
+            if len(replaced) == len(INDEX_FILES):
+                raise OSError("killed")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", killed_between_the_two)
+        await _started(renamed)
+    assert len(replaced) == len(INDEX_FILES)
+
+    embeddings = CountingEmbeddings()
+    manager = await _started(renamed, embeddings)
+
+    assert any("Schema index files not used" in message for message in _warnings(warnings_logged))
+    assert [len(texts) for texts in embeddings.calls] == [10 * 4]
+    _assert_same_index(manager.embedding_manager, await _fresh_build(renamed, tmp_path / "fresh"))
+
+
 @pytest.mark.parametrize("damage", ["truncated index", "truncated metadata", "more vectors than elements"])
 @pytest.mark.asyncio
 async def test_damaged_index_files_are_built_again(
