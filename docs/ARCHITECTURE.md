@@ -195,7 +195,7 @@ This step is what lets business meaning steer the rest of the pipeline without b
 - sparse retrieval with TF-IDF
 - score reuse during context compression
 
-A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole, with the relevant tables first: a question often needs a table it does not name, and leaving it out only hides it from the model. Retrieval decides what to leave out when the schema does not fit, so it is the main defense against very large schemas. It chooses up to 10 tables, and the tables one foreign key away from them are added, within the token budget, up to `NLP2SQL_MAX_SCHEMA_TABLES` tables in all (20 by default): a join often needs a table that no word of the question names, such as the `order_items` between `orders` and `products`.
+A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole, with the relevant tables first: a question often needs a table it does not name, and leaving it out only hides it from the model. Retrieval decides what to leave out when the schema does not fit, so it is the main defense against very large schemas. It chooses up to 10 tables, and the tables one foreign key away from them are added, within the token budget, up to `NLP2SQL_MAX_SCHEMA_TABLES` tables in all (20 by default): a join often needs a table that no word of the question names, such as the `order_items` between `orders` and `products`. When no table scores high enough, the tables that came closest take the place of the chosen ones, or, if none came close, the tables that other tables reference most, and a warning is logged.
 
 ### 4. Example Selection
 

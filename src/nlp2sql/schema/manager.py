@@ -40,6 +40,9 @@ _MIN_TABLE_TOKENS = 10
 # NLP2SQL_MAX_SCHEMA_TABLES is above it
 _RELEVANT_TABLES = 10
 
+# A score at or under this counts for nothing in the relevance step
+_SCORE_FLOOR = 0.1
+
 # Next to the schema index: the last refresh of the repository's tables is recorded in it
 _REFRESH_STATE_FILE = "refresh_state.json"
 # The schema index's metadata, where 0.2.5 and earlier recorded the last refresh
@@ -71,6 +74,37 @@ def _linked_tables(selected: Iterable[str], all_tables: dict[str, TableInfo]) ->
             elif ref_table in chosen and table.name not in chosen:
                 links.setdefault(table.name, set()).add(ref_table)
     return parents, links
+
+
+def _relevance_key(query: str, database_type: DatabaseType, max_tables: int) -> str:
+    """The key of the tables found for a question in the memory of a SchemaManager."""
+    return f"{query}:{database_type.value}:{max_tables}"
+
+
+def _fallback_tables(
+    table_scores: dict[str, float], all_tables: list[TableInfo], max_tables: int
+) -> list[tuple[str, float]]:
+    """The tables to send when no table reached RELEVANCE_THRESHOLD, at most ``max_tables``.
+
+    The tables that scored above the floor, best first; without any, the tables that other
+    tables reference by a foreign key, the most referenced first. Ties go by name. A schema
+    without foreign keys where no table scored gets none: tables picked by name alone would
+    invite SQL that runs on the wrong tables.
+    """
+    scored = sorted(
+        ((name, score) for name, score in table_scores.items() if score > _SCORE_FLOOR), key=lambda x: (-x[1], x[0])
+    )
+    if scored:
+        return scored[:max_tables]
+    names = {table.name for table in all_tables}
+    referenced_by: dict[str, set[str]] = {}
+    for table in all_tables:
+        for foreign_key in table.foreign_keys:
+            ref_table = foreign_key.get("ref_table")
+            if ref_table != table.name and ref_table in names:
+                referenced_by.setdefault(ref_table, set()).add(table.name)
+    referenced = sorted(referenced_by, key=lambda name: (-len(referenced_by[name]), name))
+    return [(name, 0.0) for name in referenced[:max_tables]]
 
 
 def tables_refresh_due(database_url: str, schema_name: str) -> bool:
@@ -226,6 +260,9 @@ class SchemaManager:
         self._database_type: DatabaseType | None = None
         self._schema_cache = {}
         self._table_relevance_cache = {}
+        # The tables to send for a question that found none, under its key in
+        # _table_relevance_cache: what find_relevant_tables() returns does not change
+        self._fallback_by_key: dict[str, list[tuple[str, float]]] = {}
 
         self._load_refresh_state_early()
 
@@ -376,6 +413,8 @@ class SchemaManager:
 
         table_details = self._with_the_rest_if_it_fits(context, table_details, cached_tables)
         if len(table_details) < len(cached_tables):
+            if not table_details:
+                table_details = self._fallback_table_details(query, database_type, cached_tables)
             table_details = self._with_linked_tables(context, table_details, cached_tables)
 
         schema_context = await self.analyzer.build_context(context, table_details)
@@ -417,6 +456,30 @@ class SchemaManager:
         if rest and self.analyzer.fits_token_budget(context, relevant + rest):
             return relevant + rest
         return relevant
+
+    def _fallback_table_details(
+        self, query: str, database_type: DatabaseType, all_tables: dict[str, TableInfo]
+    ) -> list[dict[str, Any]]:
+        """The tables to send for a question that found none, when the schema does not fit whole.
+
+        Without them the schema part of the prompt has no table at all. _find_relevant_tables()
+        keeps them aside, under the key of the tables it found, so a cached selection gets the
+        same ones as a new one.
+        """
+        closest = []
+        for table_name, score in self._fallback_by_key.get(_relevance_key(query, database_type, _RELEVANT_TABLES), []):
+            table_info = all_tables.get(table_name)
+            if table_info is None:
+                continue
+            table_dict = self._table_info_to_dict(table_info)
+            table_dict["relevance_score"] = max(score, RELEVANCE_THRESHOLD)
+            closest.append(table_dict)
+        if closest:
+            logger.warning(
+                "No table scored high enough for the question; the closest ones are sent",
+                tables=[table["name"] for table in closest],
+            )
+        return closest
 
     def _with_linked_tables(
         self,
@@ -572,6 +635,7 @@ class SchemaManager:
 
         self._schema_cache.clear()
         self._table_relevance_cache.clear()
+        self._fallback_by_key.clear()
 
         logger.info("Schema refreshed")
 
@@ -604,7 +668,7 @@ class SchemaManager:
         built with other filters (or none, before 0.2.5) may hold the others.
         """
         # Check in-memory cache first (faster than external cache)
-        mem_cache_key = f"{query}:{database_type.value}:{max_tables}"
+        mem_cache_key = _relevance_key(query, database_type, max_tables)
         if mem_cache_key in self._table_relevance_cache:
             logger.debug("Table relevance cache hit", query=query[:50])
             return self._table_relevance_cache[mem_cache_key]
@@ -660,7 +724,7 @@ class SchemaManager:
             scored_tables = await self._score_tables(query, tables_to_analyze, database_type, query_embedding)
 
             for table_dict, score in scored_tables:
-                if score > 0.1:  # Minimum threshold
+                if score > _SCORE_FLOOR:
                     table_name = table_dict["name"]
                     table_scores[table_name] = max(table_scores.get(table_name, 0), score)
 
@@ -679,6 +743,13 @@ class SchemaManager:
         for table_name, score in sorted_tables:
             if score >= RELEVANCE_THRESHOLD and len(relevant_tables) < max_tables:
                 relevant_tables.append((table_name, score))
+
+        # For a question that found no table, get_optimal_schema_context() sends these instead
+        # when the schema does not fit whole. An empty result is never served from the cache
+        # port, so a cached selection gets them too
+        self._fallback_by_key[mem_cache_key] = (
+            [] if relevant_tables else _fallback_tables(table_scores, all_tables, max_tables)
+        )
 
         # Store in memory cache (always enabled, for repeated queries in same session)
         self._table_relevance_cache[mem_cache_key] = relevant_tables

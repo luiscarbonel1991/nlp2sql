@@ -307,10 +307,10 @@ async def test_a_cached_selection_gets_the_same_context_as_a_new_one(max_example
 async def test_the_order_of_the_repository_does_not_change_the_selection() -> None:
     """Tables with the same score are taken by name, not in the order the repository lists them.
 
-    "Show me a list of all stores" gives the 40 unrelated tables the same score, through
-    the columns whose names contain "a" or "me".
+    "unrelated records" gives the 40 unrelated tables the same score, 0.2, through the word
+    "unrelated" of their names.
     """
-    question = "Show me a list of all stores"
+    question = "unrelated records"
     tables = _shop()
     orders = [tables, tables[::-1], tables[17:] + tables[:17], tables[1::2] + tables[::2]]
     contexts = set()
@@ -338,24 +338,30 @@ async def test_the_table_limit_is_part_of_the_key_of_the_cached_context() -> Non
 
 # ── A schema sent whole ────────────────────────────────────────────────────
 
-# The contexts that 0.2.5 sends for these questions, with the eight tables of the coffee chain
-# in name order as PostgreSQL lists them: the tables in the order of the context, and its sha256
-WHOLE_SCHEMA_CONTEXTS_OF_0_2_5 = {
+# The contexts sent for these questions, with the eight tables of the coffee chain in name
+# order as PostgreSQL lists them: the tables in the order of the context, and its sha256. The
+# foreign-key fill changes none of the contexts of 0.2.5; the column match that ignores
+# stopwords and short words changes the order of three, as their comments say
+WHOLE_SCHEMA_CONTEXTS = {
     "What was the total revenue from completed orders in November 2026?": (
         "orders customers employees order_items product_categories products reviews stores",
         "382a1287e8c835767c6c5a51ffb7839192e2be7731b109a65d83dfc342120fa7",
     ),
+    # 0.2.5: stores product_categories customers reviews orders products order_items employees,
+    # "a", "me", "of" and "all" found inside column names
     "Show me a list of all stores": (
-        "stores product_categories customers reviews orders products order_items employees",
-        "ef74da8cf9c1e064c691464b4462653421a7deffdec2838a26bebd80b265a5c5",
+        "stores customers employees order_items orders product_categories products reviews",
+        "10a140ee1c782eeda6a307efd251363c6733b13f0febc1961b9bd7c37864c6d8",
     ),
     "How many stores are there in each country?": (
         "stores customers employees order_items orders product_categories products reviews",
         "10a140ee1c782eeda6a307efd251363c6733b13f0febc1961b9bd7c37864c6d8",
     ),
+    # 0.2.5: orders first, "us" found inside "status" and "customer_id". No table scores 0.2
+    # now, so the schema is sent in the order of the repository
     "What is the average hourly rate of the baristas who still work with us?": (
-        "orders customers employees order_items product_categories products reviews stores",
-        "382a1287e8c835767c6c5a51ffb7839192e2be7731b109a65d83dfc342120fa7",
+        "customers employees order_items orders product_categories products reviews stores",
+        "2e9cf3fc3999b95b420b0fe2b2cb22d50c2e51040c9605fa2f0b4cb3c6e2f722",
     ),
     "Top 5 products by units sold": (
         "products customers employees order_items orders product_categories reviews stores",
@@ -385,9 +391,11 @@ WHOLE_SCHEMA_CONTEXTS_OF_0_2_5 = {
         "employees customers order_items orders product_categories products reviews stores",
         "8bb8122a18649fd3aa8bc52eb75da7e6c6e262f46e8beb9e260651c40c20a2d7",
     ),
+    # 0.2.5: employees customers stores products first, through the pieces the accents leave
+    # ("cuál" gives "cu" and "l", "facturación" gives "n") found inside column names
     "¿Cuál fue la facturación por tienda?": (
-        "employees customers stores products order_items orders product_categories reviews",
-        "f5bf1dc5a7b01517a6cd15f65334e9a84ebcb118736092f0a6d81ee38ab9b417",
+        "customers employees order_items orders product_categories products reviews stores",
+        "2e9cf3fc3999b95b420b0fe2b2cb22d50c2e51040c9605fa2f0b4cb3c6e2f722",
     ),
     "What was our best month last year?": (
         "customers employees order_items orders product_categories products reviews stores",
@@ -401,13 +409,13 @@ WHOLE_SCHEMA_CONTEXTS_OF_0_2_5 = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("question", sorted(WHOLE_SCHEMA_CONTEXTS_OF_0_2_5))
-async def test_a_schema_that_fits_gets_the_context_of_0_2_5(question: str) -> None:
+@pytest.mark.parametrize("question", sorted(WHOLE_SCHEMA_CONTEXTS))
+async def test_a_schema_that_fits_gets_the_whole_schema_context(question: str) -> None:
     manager = _manager(sorted(_coffee_chain(), key=lambda table: table.name))
 
     context = await manager.get_optimal_schema_context(question, PG)
 
-    tables, digest = WHOLE_SCHEMA_CONTEXTS_OF_0_2_5[question]
+    tables, digest = WHOLE_SCHEMA_CONTEXTS[question]
     assert " ".join(_tables_in(context)) == tables
     assert hashlib.sha256(context.encode()).hexdigest() == digest
 

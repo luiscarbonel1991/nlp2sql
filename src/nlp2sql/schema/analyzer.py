@@ -9,11 +9,23 @@ import numpy as np
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.schema_strategy import SchemaChunk, SchemaContext, SchemaStrategyPort
 from ..utils.logger import get_logger
+from ..utils.stopwords import STOP_WORDS
 
 logger = get_logger(__name__)
 
 # A table scored under this is left out of the schema context when the schema has to be cut
 RELEVANCE_THRESHOLD = 0.2
+# Shorter words of a question are found inside too many column names ("a", "me", "id")
+_MIN_COLUMN_MATCH_LENGTH = 3
+
+
+def _counts_inside_a_column_name(token: str) -> bool:
+    """Whether a word of the question counts when found inside a column name.
+
+    "Show me a list of all stores" found "a", "me", "of" or "all" in nearly every table,
+    so every table scored. A column whose whole name is in the question still counts.
+    """
+    return len(token) >= _MIN_COLUMN_MATCH_LENGTH and token not in STOP_WORDS
 
 
 def _cosine_similarity(a: Any, b: Any) -> np.ndarray:
@@ -186,7 +198,7 @@ class SchemaAnalyzer(SchemaStrategyPort):
                 col_name = column.get("name", "").lower()
                 if col_name in query_lower:
                     column_matches += 2  # Exact match worth more
-                elif any(token in col_name for token in query_tokens):
+                elif any(token in col_name for token in query_tokens if _counts_inside_a_column_name(token)):
                     column_matches += 1
 
             if column_matches > 0:
@@ -498,7 +510,7 @@ class SchemaAnalyzer(SchemaStrategyPort):
                     col_name = column.get("name", "").lower()
                     if col_name in query_lower:
                         column_matches += 2
-                    elif any(token in col_name for token in query_tokens):
+                    elif any(token in col_name for token in query_tokens if _counts_inside_a_column_name(token)):
                         column_matches += 1
                 if column_matches > 0:
                     column_score = min(column_matches / len(columns_to_check), 1.0) * 0.8
