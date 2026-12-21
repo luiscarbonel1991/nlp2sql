@@ -3,10 +3,16 @@
 from enum import Enum
 from typing import Any, Dict, Optional
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
 
 from ..core.row_limit import DEFAULT_MAX_ROWS, check_max_rows, parse_max_rows
+from ..core.statement_timeout import (
+    DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_SCHEMA_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    check_timeout_seconds,
+)
 
 
 class LogLevel(str, Enum):  # noqa: UP042 — StrEnum would change what str() returns
@@ -52,6 +58,12 @@ class Settings(BaseSettings):
     schema_cache_enabled: bool = Field(default=True, validation_alias="NLP2SQL_SCHEMA_CACHE_ENABLED")
     schema_refresh_interval_hours: int = Field(default=24, validation_alias="NLP2SQL_SCHEMA_REFRESH_HOURS")
 
+    # Database time limits, in seconds; 0 sets none. Read when a repository is built
+    # Of each connection attempt, per address, unless the URL sets one
+    connect_timeout: int = Field(default=DEFAULT_CONNECT_TIMEOUT_SECONDS, validation_alias="NLP2SQL_CONNECT_TIMEOUT")
+    # Of each statement that reads the schema (tables, columns, keys)
+    schema_timeout: int = Field(default=DEFAULT_SCHEMA_TIMEOUT_SECONDS, validation_alias="NLP2SQL_SCHEMA_TIMEOUT")
+
     # Query generation settings
     default_temperature: float = Field(default=0.1, validation_alias="NLP2SQL_TEMPERATURE")
     default_max_tokens: int = Field(default=2000, validation_alias="NLP2SQL_MAX_TOKENS")
@@ -90,6 +102,29 @@ class Settings(BaseSettings):
             return DEFAULT_MAX_ROWS if not v.strip() else parse_max_rows(v)
         try:
             return check_max_rows(v, name="NLP2SQL_MAX_ROWS")
+        except TypeError as error:
+            raise ValueError(str(error)) from error
+
+    @field_validator("connect_timeout", "schema_timeout", mode="before")
+    @classmethod
+    def validate_timeouts(cls, v: object, info: ValidationInfo) -> int:
+        """NLP2SQL_CONNECT_TIMEOUT and NLP2SQL_SCHEMA_TIMEOUT: whole seconds from 0 to one year.
+
+        0 sets no limit. An empty value counts as unset, as for NLP2SQL_MAX_ROWS. Every other
+        value, such as -1, 1.5 or 10s, is a ValueError, so a bad one stops ``import nlp2sql``
+        with a ValidationError that names the variable.
+        """
+        field = cls.model_fields[info.field_name]
+        name = str(field.validation_alias)
+        if isinstance(v, str):
+            text = v.strip()
+            if not text:
+                return field.default
+            if not (text.isascii() and text.isdigit()):
+                raise ValueError(f"{name} must be a whole number of seconds from 0 to {MAX_TIMEOUT_SECONDS}; got {v!r}")
+            v = int(text)
+        try:
+            return check_timeout_seconds(v, name=name)
         except TypeError as error:
             raise ValueError(str(error)) from error
 

@@ -1,7 +1,12 @@
-"""The error of a query that ran into the statement timeout of execute_query()."""
+"""The errors of a query that ran into a time limit, and the time limits of the schema reads.
+
+execute_query() has a statement timeout of timeout_seconds. Reading the schema has
+NLP2SQL_SCHEMA_TIMEOUT, and every connection NLP2SQL_CONNECT_TIMEOUT (#164).
+"""
 
 from __future__ import annotations
 
+import numbers
 import re
 
 # The key of ExecutionErrorInfo.metadata where QueryGenerationService says how many earlier
@@ -11,6 +16,15 @@ TIMEOUTS_REPAIRED = "timeouts_repaired"
 # PostgreSQL's query_canceled. A cancel request, such as pg_cancel_backend(), raises it too,
 # and says "canceling statement due to user request"
 POSTGRES_QUERY_CANCELED = "57014"
+# PostgreSQL's lock_not_available: a lock_timeout stopped the statement. nlp2sql sets none
+POSTGRES_LOCK_NOT_AVAILABLE = "55P03"
+
+# NLP2SQL_CONNECT_TIMEOUT and NLP2SQL_SCHEMA_TIMEOUT, in seconds; 0 sets no limit
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 10
+DEFAULT_SCHEMA_TIMEOUT_SECONDS = 60
+# One year: the largest connect_timeout PyMySQL takes, and MariaDB's largest lock_wait_timeout
+# and max_statement_time
+MAX_TIMEOUT_SECONDS = 31_536_000
 
 # What Redshift says when its statement_timeout stops a query, "Query (150) canceled on user's
 # request" in AWS's documentation of statement_timeout, and when another user cancels it
@@ -89,3 +103,84 @@ def client_timeout_error(timeout_seconds: float, waited_seconds: float, client_e
         f"Query execution failed: stopped waiting after {waited_seconds} s, because the server did not stop "
         f"the query at the {timeout_seconds} s statement timeout: {client_error.strip()}. {HOW_TO_CHANGE_THE_LIMIT}"
     )
+
+
+def check_timeout_seconds(value: object, *, name: str) -> int:
+    """``value`` as an int if it is a whole number of seconds from 0 to MAX_TIMEOUT_SECONDS.
+
+    0 means that nlp2sql sets no limit. A whole number is any ``numbers.Integral`` but
+    ``bool``, as for the row cap.
+
+    Raises:
+        TypeError: For ``bool``, ``float``, ``str`` and anything else that is not a whole number.
+        ValueError: For a whole number below 0 or above MAX_TIMEOUT_SECONDS.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(
+            f"{name} must be a whole number of seconds, 0 for no limit; got {value!r} ({type(value).__name__})"
+        )
+    seconds = int(value)
+    if not 0 <= seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"{name} must be from 0 to {MAX_TIMEOUT_SECONDS} seconds, 0 for no limit; got {seconds}")
+    return seconds
+
+
+# How the error of a schema read that NLP2SQL_SCHEMA_TIMEOUT stopped ends
+_SCHEMA_TIMEOUT_ADVICE = (
+    "Another session may hold a lock on a table of the schema (such as a migration or an open transaction), "
+    "or the catalog is slow to read: set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or to 0 for no limit."
+)
+
+
+def schema_timeout_error(timeout_seconds: int, server_error: str, *, waited_seconds: int | None = None) -> str:
+    """The error of a schema read that NLP2SQL_SCHEMA_TIMEOUT, set by nlp2sql, stopped.
+
+    ``reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): canceling statement due
+    to statement timeout. Another session may hold a lock ...``. With ``waited_seconds`` the
+    client stopped waiting, that long, for a server that did not stop the read at the limit.
+    It does not start like the errors of execute_query()'s timeout: names_the_limit() is
+    False for it, so a schema read is never repaired as a query.
+    """
+    if waited_seconds is None:
+        stopped = f"reading the schema stopped after {timeout_seconds} s (NLP2SQL_SCHEMA_TIMEOUT)"
+    else:
+        stopped = (
+            f"reading the schema stopped after {waited_seconds} s, because the server did not stop it "
+            f"at the {timeout_seconds} s of NLP2SQL_SCHEMA_TIMEOUT"
+        )
+    return f"{stopped}: {server_error.strip()}. {_SCHEMA_TIMEOUT_ADVICE}"
+
+
+def schema_limit_error(limit: str, server_error: str) -> str:
+    """The error of a schema read that a time limit nlp2sql did not set stopped.
+
+    ``limit`` names it, as in ``reading the schema stopped at the server's lock_wait_timeout
+    (not set by nlp2sql): ...``. NLP2SQL_SCHEMA_TIMEOUT is not named: changing it would not
+    change that limit.
+    """
+    return f"reading the schema stopped at {limit} (not set by nlp2sql): {server_error.strip()}"
+
+
+# The time limits of a PostgreSQL or Redshift session that nlp2sql does not set for a schema read
+POSTGRES_LOCK_TIMEOUT = "a lock_timeout of the server, the database, the role or the connection"
+POSTGRES_STATEMENT_TIMEOUT = "a statement_timeout of the server, the database, the role or the connection"
+
+
+def postgres_schema_read_error(
+    error: BaseException, *, elapsed_seconds: float | None, timeout_seconds: int
+) -> str | None:
+    """The message of a PostgreSQL or Redshift schema read that a time limit stopped, else None.
+
+    ``timeout_seconds`` is the statement_timeout that nlp2sql set for the read, 0 when it set
+    none. Only that limit is named as NLP2SQL_SCHEMA_TIMEOUT: a lock_timeout, which nlp2sql
+    never sets, and a statement_timeout it did not set get schema_limit_error().
+    """
+    if timeout_seconds and is_postgres_statement_timeout(
+        error, elapsed_seconds=elapsed_seconds, timeout_seconds=timeout_seconds
+    ):
+        return schema_timeout_error(timeout_seconds, str(error))
+    if getattr(error, "pgcode", None) == POSTGRES_LOCK_NOT_AVAILABLE:
+        return schema_limit_error(POSTGRES_LOCK_TIMEOUT, str(error))
+    if not timeout_seconds and is_postgres_statement_timeout(error):
+        return schema_limit_error(POSTGRES_STATEMENT_TIMEOUT, str(error))
+    return None

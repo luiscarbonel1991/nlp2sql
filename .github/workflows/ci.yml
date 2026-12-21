@@ -106,8 +106,9 @@ jobs:
     # writes the check misses, a schema that does not exist or has no tables, or a
     # database without "public" (CLI, connect() and the MCP tools), tables outside
     # schema_filters kept out of the prompt by a schema index built without them, a
-    # statement timeout that repair does not run again, and the row cap (a result cut at
-    # the cap, and the LIMIT nlp2sql appends returning the same rows), with the OpenAI
+    # statement timeout that repair does not run again, the row cap (a result cut at the
+    # cap, and the LIMIT nlp2sql appends returning the same rows), and schema reads that
+    # a lock on a table does not stop, or that stop at NLP2SQL_SCHEMA_TIMEOUT, with the OpenAI
     # and Gemini SDKs pointed at the fakes of tests/fakes (no keys, no cost). The tests of
     # test_row_limit_detection_against_servers.py that need MySQL or MariaDB run in
     # mysql-integration, so only its PostgreSQL ones and the one without a server are here.
@@ -120,7 +121,7 @@ jobs:
         NLP2SQL_TEST_POSTGRES_USER: testuser
         NLP2SQL_TEST_POSTGRES_PASS: testpass
         NLP2SQL_TEST_POSTGRES_DB: testdb
-      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py tests/test_schema_filters_index_against_postgres.py tests/test_repair_after_timeout_against_postgres.py tests/test_row_cap_against_postgres.py tests/test_row_limit_detection_against_servers.py::test_every_query_here_gets_the_limit tests/test_row_limit_detection_against_servers.py::test_postgres_returns_the_same_rows tests/test_row_limit_detection_against_servers.py::test_postgres_runs_a_parenthesized_body_as_written -m integration -q
+      run: pytest tests/test_first_run.py tests/test_false_invalid_regression.py tests/test_cost_per_question.py tests/test_library_output.py tests/test_cli_against_postgres.py tests/test_sql_safety_against_postgres.py tests/test_readonly_execution_against_postgres.py tests/test_missing_schema_against_postgres.py tests/test_schema_filters_index_against_postgres.py tests/test_repair_after_timeout_against_postgres.py tests/test_row_cap_against_postgres.py tests/test_schema_timeout_against_postgres.py tests/test_row_limit_detection_against_servers.py::test_every_query_here_gets_the_limit tests/test_row_limit_detection_against_servers.py::test_postgres_returns_the_same_rows tests/test_row_limit_detection_against_servers.py::test_postgres_runs_a_parenthesized_body_as_written -m integration -q
 
   # MySQL 8.4 LTS and MariaDB 11.4 LTS, each with the e-commerce schema of
   # docker/mysql/init-schema.sql. NLP2SQL_TEST_MYSQL_SERVERS limits the fixtures to the

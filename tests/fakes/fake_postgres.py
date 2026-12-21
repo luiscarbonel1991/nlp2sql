@@ -3,8 +3,10 @@
 It answers the statements PostgreSQLRepository sends: the connection test of
 initialize(), the schema lookup in pg_namespace, the bulk query of get_tables(), the
 session settings of execute_query(), and any other query with ``rows``, whatever LIMIT
-it has. Each table has one column, ``id``. It records the name of every cursor opened
-(None for a client cursor) and how each query was fetched. Patch it in with
+it has. A query sent after ``SET ...;`` in the same execute, as the schema reads are, is
+answered as the query. Each table has one column, ``id``. It records the statements as
+sent and their parameters, the parameters of every connection, the name of every cursor opened (None for a
+client cursor) and how each query was fetched. Patch it in with
 ``monkeypatch.setattr(psycopg2, "connect", fake.connect)``; install() does the same in a
 child process, such as the MCP server of tests/fakes/mcp_tools.py.
 """
@@ -27,7 +29,13 @@ class FakePostgres:
     # The answer to a query the repository does not send itself
     rows: list[dict[str, Any]] = field(default_factory=lambda: [{"orders": 2}])
     statements: list[str] = field(default_factory=list)
+    # The parameters each statement was sent with
+    parameters: list[Any] = field(default_factory=list)
     connections: int = 0
+    # The keyword arguments of each psycopg2.connect()
+    connect_kwargs: list[dict[str, Any]] = field(default_factory=list)
+    # Raised by a query that contains the key, as a server error
+    errors: dict[str, BaseException] = field(default_factory=dict)
     # The name of each cursor, None for a client cursor, and each fetch: the size asked
     # of fetchmany(), or "all" for fetchall()
     cursor_names: list[str | None] = field(default_factory=list)
@@ -35,6 +43,7 @@ class FakePostgres:
 
     def connect(self, **kwargs: Any) -> "_Connection":  # noqa: ANN401 - psycopg2.connect's parameters
         self.connections += 1
+        self.connect_kwargs.append(kwargs)
         return _Connection(self)
 
     def install(self) -> "FakePostgres":
@@ -43,13 +52,17 @@ class FakePostgres:
 
     def lookups(self) -> int:
         """How many times a schema was looked up in pg_namespace."""
-        return sum(1 for statement in self.statements if "current_database()" in statement)
+        return sum(1 for statement in self.statements if "current_database(), EXISTS" in statement)
 
     def _answer(self, query: str, params: Any) -> list[Any]:  # noqa: ANN401 - psycopg2's parameters
+        query = _after_settings(query)
+        for text, error in self.errors.items():
+            if text in query:
+                raise error
         if "WITH table_info AS" in query:
             schema = params["schema"]
             return [_table_row(schema, name) for name in self.tables.get(schema, [])]
-        if "current_database()" in query:
+        if "current_database(), EXISTS" in query:
             return [(self.database, params[0] in self.tables)]
         if "FROM pg_namespace" in query:
             return [(schema,) for schema in sorted(self.tables)]
@@ -58,6 +71,13 @@ class FakePostgres:
         if query.lstrip().upper().startswith("SET "):
             return []
         return [dict(row) for row in self.rows]
+
+
+def _after_settings(query: str) -> str:
+    """``query`` without the SET statements that start it, as in ``SET LOCAL x = 1; SELECT ...``."""
+    while query.lstrip().upper().startswith("SET ") and query.split(";", 1)[-1].strip() and ";" in query:
+        query = query.split(";", 1)[1]
+    return query
 
 
 def _table_row(schema: str, name: str) -> dict[str, Any]:
@@ -112,6 +132,7 @@ class _Cursor:
         # SET search_path comes as a psycopg2.sql.Composed, which needs a real connection to render
         text = query if isinstance(query, str) else "SET search_path"
         self.server.statements.append(text)
+        self.server.parameters.append(params)
         self.rows = self.server._answer(text, params)
         self.position = 0
         first = self.rows[0] if self.rows else None

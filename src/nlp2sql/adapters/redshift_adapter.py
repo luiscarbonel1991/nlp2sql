@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 import psycopg2
 from psycopg2 import sql as psycopg2_sql
@@ -13,7 +13,11 @@ from psycopg2.extras import RealDictCursor
 
 from ..core.row_limit import check_max_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
-from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
+from ..core.statement_timeout import (
+    is_postgres_statement_timeout,
+    postgres_schema_read_error,
+    statement_timeout_error,
+)
 from ..exceptions import SchemaException, SecurityException
 from ..ports.schema_repository import (
     SchemaMetadata,
@@ -23,6 +27,7 @@ from ..ports.schema_repository import (
 from ..utils.logger import get_logger
 from ._psycopg2_rows import read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
+from ._timeouts import add_libpq_connect_timeout, libpq_schema_timeout, libpq_schema_timeout_statement
 
 logger = get_logger(__name__)
 
@@ -44,6 +49,9 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         self.database_url = connection_string
         self.schema_name = schema_name.lower() if schema_name else schema_name
         self._connection_params = self._parse_connection_string(connection_string)
+        add_libpq_connect_timeout(self._connection_params)
+        # The statement_timeout of a schema read, NLP2SQL_SCHEMA_TIMEOUT; 0 when nlp2sql sets none
+        self._schema_timeout = libpq_schema_timeout(self._connection_params)
         self._initialized = False
         self._cache_dir: Optional[Path] = None
         # System view configuration (auto-detected at init)
@@ -57,15 +65,19 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         """Parse connection string into psycopg2 parameters.
 
         The user name and the password are percent-decoded, as in PostgreSQL and MySQL
-        URLs: ``p%40ss`` is the password ``p@ss``, and a ``%`` is written ``%25``.
+        URLs: ``p%40ss`` is the password ``p@ss``, and a ``%`` is written ``%25``. The URL is
+        read from the right, so a password with a raw ``@``, ``/``, ``?`` or ``#`` still works.
+        Query parameters (``?sslmode=require&connect_timeout=5``) go to psycopg2, as for
+        PostgreSQL: they are read after the last ``@``, so a value cannot hold one.
         """
         # redshift://, postgresql:// or postgres://, in any case
         if "://" in conn_str:
             conn_str = conn_str.split("://", 1)[1]
 
-        # Parse user:password@host:port/database
-        auth_host, database = conn_str.rsplit("/", 1)
-        auth, host_port = auth_host.rsplit("@", 1)
+        # Parse user:password@host:port/database?query
+        auth, _, host_part = conn_str.rpartition("@")
+        host_port_database, _, query = host_part.partition("?")
+        host_port, database = host_port_database.rsplit("/", 1)
         user, password = auth.split(":", 1)
 
         if ":" in host_port:
@@ -75,7 +87,7 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             host = host_port
             port = 5439  # Default Redshift port
 
-        return {
+        params = {
             "host": host,
             "port": port,
             "database": database,
@@ -83,6 +95,9 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             "password": unquote(password),
             "sslmode": "prefer",
         }
+        for key, values in parse_qs(query).items():
+            params[key] = values[0]
+        return params
 
     def _get_connection(self):
         """Create a new database connection whose transactions are read-only."""
@@ -155,7 +170,12 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             },
         ]
 
+        timed_out = False
         for probe in probes:
+            information_schema = probe["table_view"] == "information_schema.tables"
+            if timed_out and not information_schema:
+                # svv_all_tables lists what svv_tables does, and more: it is no faster to read
+                continue
             try:
                 row = await asyncio.to_thread(self._execute_query_one, probe["query"], (self.schema_name,))
                 if row and row["cnt"] > 0:
@@ -171,6 +191,13 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
                         tables=row["cnt"],
                     )
                     return
+            except SchemaException as e:
+                # A time limit stopped the probe: the system views can be slow to read (svv_tables
+                # covers external schemas too), information_schema is tried once, then it fails
+                if information_schema:
+                    raise SchemaException(f"Database initialization failed: {e!s}") from e
+                logger.warning("Probe stopped by a time limit", view=probe["table_view"], error=str(e))
+                timed_out = True
             except Exception as e:
                 logger.debug("Probe failed", view=probe["table_view"], error=str(e))
 
@@ -179,12 +206,34 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             schema=self.schema_name,
         )
 
-    def _execute_query(self, query: str, params: tuple = None) -> List[Dict]:
-        """Execute a query and return results as list of dicts."""
+    def _execute_query(self, query: str, params: tuple = None, *, schema_read: bool = True) -> List[Dict]:
+        """Execute a query and return results as list of dicts.
+
+        A schema read (the default) runs under NLP2SQL_SCHEMA_TIMEOUT, set with SET LOCAL in
+        an execute of its own: several statements in one have not been tested on a cluster.
+        The sample rows of a table are not a schema read.
+
+        Raises:
+            SchemaException: A time limit stopped the schema read; the message names it.
+        """
         conn = self._get_connection()
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute(query, params)
+            timeout_statement = libpq_schema_timeout_statement(self._schema_timeout) if schema_read else ""
+            if timeout_statement:
+                cursor.execute(timeout_statement)
+            started = time.monotonic()
+            try:
+                cursor.execute(query, params)
+            except Exception as e:
+                if not schema_read:
+                    raise
+                message = postgres_schema_read_error(
+                    e, elapsed_seconds=time.monotonic() - started, timeout_seconds=self._schema_timeout
+                )
+                if message is None:
+                    raise
+                raise SchemaException(message) from e
             results = cursor.fetchall()
             cursor.close()
             return [dict(row) for row in results]
@@ -385,17 +434,15 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         try:
             row = await asyncio.to_thread(self._execute_query_one, query, (table_name, schema))
+            table = await self._build_table_info(row, schema) if row else None
 
-            if not row:
-                raise SchemaException(f"Table {table_name} not found in schema {schema}")
-
-            return await self._build_table_info(row, schema)
-
-        except SchemaException:
-            raise
         except Exception as e:
             logger.error("Failed to get table info", table=table_name, error=str(e))
             raise SchemaException(f"Failed to get table info: {e!s}")
+
+        if table is None:
+            raise SchemaException(f"Table {table_name} not found in schema {schema}")
+        return table
 
     async def search_tables(self, pattern: str) -> List[TableInfo]:
         """Search tables by name pattern."""
@@ -473,7 +520,7 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         query = f'SELECT * FROM "{self.schema_name}"."{table_name}" LIMIT %s'
 
         try:
-            return await asyncio.to_thread(self._execute_query, query, (limit,))
+            return await asyncio.to_thread(self._execute_query, query, (limit,), schema_read=False)
 
         except Exception as e:
             logger.error("Failed to get sample data", table=table_name, error=str(e))

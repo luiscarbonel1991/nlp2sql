@@ -56,6 +56,28 @@ export DATABASE_URL='postgresql://analyst:<password>@localhost:5432/shop'
 
 Put your password in place of `<password>`, encoded as above, with a `'` written `%27`. The single quotes keep `$`, `!`, `` ` ``, `"` and `\` as typed, where double quotes would let the shell change them. Setup encodes the user name itself.
 
+### Database Time Limits
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `NLP2SQL_CONNECT_TIMEOUT` | `10` | Seconds a connection attempt to the database may take, for each address of the host. `0` passes no limit to libpq, which then waits for the operating system: 75 s on macOS for a host that does not answer |
+| `NLP2SQL_SCHEMA_TIMEOUT` | `60` | Seconds each statement that reads the schema (tables, columns, keys, indexes) may run. `0` sets no limit, as in 0.2.5 |
+
+```bash
+export NLP2SQL_CONNECT_TIMEOUT=10
+export NLP2SQL_SCHEMA_TIMEOUT=60
+```
+
+Both are whole numbers of seconds, from 0 to 31536000 (a year). An empty value counts as unset; any other value, such as `-1`, `1.5` or `10s`, is an error when nlp2sql is imported. A repository reads them when it is built, so `connect()`, `create_repository()`, the CLI and the MCP server all follow them; in Python, `nlp2sql.settings.schema_timeout = 120` before `connect()` changes the limit of that connection.
+
+- `NLP2SQL_CONNECT_TIMEOUT` applies to every connection of the PostgreSQL and Redshift repositories, those that run queries included. A `connect_timeout` in the URL comes first, and so do `PGCONNECT_TIMEOUT` and a libpq service (`service=` in the URL, or `PGSERVICE`), whose file may set one. libpq applies the limit to each address it tries, so a host name with two addresses can take twice as long, and the name lookup is not covered.
+- `NLP2SQL_SCHEMA_TIMEOUT` bounds what `connect()`, `nlp2sql inspect`, the MCP tool `explore_schema` and the schema refresh read from the catalog. It does not bound the queries that `ask()`, `run_sql` and `nlp2sql query --validate` run, which have their own limit (`timeout_seconds`, 30 s), nor a repository's `get_table_sample_data()`.
+  - PostgreSQL and Redshift: each read runs after `SET LOCAL statement_timeout`, which also replaces, for that read, a `statement_timeout` of the role or the database. When the URL's `options` or `PGOPTIONS` set `statement_timeout`, nlp2sql sets none and theirs applies. nlp2sql sets no `lock_timeout`.
+  - Redshift: a probe of `svv_tables` that the limit stops goes on to `information_schema`, once, and so does the read of the tables.
+- A read that the limit stops fails with an error that names it: `Failed to get tables: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): canceling statement due to statement timeout. Another session may hold a lock on a table of the schema (such as a migration or an open transaction), or the catalog is slow to read: set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or to 0 for no limit.` A limit that nlp2sql did not set is named as such, as in `reading the schema stopped at a lock_timeout of the server, the database, the role or the connection (not set by nlp2sql): canceling statement due to lock timeout`.
+
+The PostgreSQL schema reads take no lock on a table, so a table that a migration, `VACUUM FULL` or an open transaction holds locked is read at once, on every PostgreSQL version. Only a table with a generated column waits for the lock, up to `NLP2SQL_SCHEMA_TIMEOUT`: its expression can only be read from the table. Table sizes are therefore estimates, like row counts (see [`nlp2sql inspect`](API.md#nlp2sql-inspect)).
+
 ### Retrieval and Cache Settings
 
 | Variable | Default | Description |
@@ -486,6 +508,8 @@ export NLP2SQL_SCHEMA_CACHE_TTL_HOURS=24
 export NLP2SQL_SCHEMA_REFRESH_HOURS=24
 export NLP2SQL_EMBEDDINGS_DIR=/data/nlp2sql/embeddings
 export NLP2SQL_EXAMPLES_DIR=/data/nlp2sql/examples
+export NLP2SQL_CONNECT_TIMEOUT=10
+export NLP2SQL_SCHEMA_TIMEOUT=60
 export OPENAI_API_KEY="sk-prod-..."
 export DATABASE_URL="postgresql://readonly-user:readonly-pass@warehouse-host:5432/analytics"
 ```
