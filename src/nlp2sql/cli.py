@@ -831,7 +831,7 @@ api_key = "$GOOGLE_API_KEY"
     "--sort-by",
     type=click.Choice(["name", "rows", "size", "columns"]),
     default="name",
-    help="Sort tables by field (rows, size and columns: largest first)",
+    help="Sort tables by field (rows, size and columns: largest first; rows and size are PostgreSQL estimates)",
 )
 @click.pass_context
 def inspect(

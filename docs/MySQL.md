@@ -68,7 +68,7 @@ Only these query parameters are accepted. They are passed to PyMySQL by the same
 | Parameter | Meaning |
 |---|---|
 | `charset` | Connection character set. Default `utf8mb4` |
-| `connect_timeout`, `read_timeout`, `write_timeout` | Seconds |
+| `connect_timeout`, `read_timeout`, `write_timeout` | Seconds. Without `connect_timeout`, `NLP2SQL_CONNECT_TIMEOUT` (10 s) applies. Without `read_timeout`, the connections that read the schema stop waiting 5 seconds after `NLP2SQL_SCHEMA_TIMEOUT` (60 s) ([Database Time Limits](CONFIGURATION.md#database-time-limits)); those of queries always stop 5 seconds after their statement timeout |
 | `unix_socket` | Path of a local socket to use instead of the host |
 | `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_key_password` | TLS certificate files |
 | `ssl_verify_cert`, `ssl_verify_identity` | `true` or `false` |

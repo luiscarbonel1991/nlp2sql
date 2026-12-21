@@ -18,6 +18,8 @@
         "NLP2SQL_MAX_SCHEMA_TOKENS": "8000",
         "NLP2SQL_SCHEMA_CACHE_ENABLED": "true",
         "NLP2SQL_SCHEMA_REFRESH_HOURS": "24",
+        "NLP2SQL_SCHEMA_TIMEOUT": "60",
+        "NLP2SQL_CONNECT_TIMEOUT": "10",
 
         "_comment_embeddings": "Embedding Settings (optional)",
         "NLP2SQL_EMBEDDING_MODEL": "all-MiniLM-L6-v2",

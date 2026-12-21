@@ -75,6 +75,8 @@ Add to your configuration file:
 
 `NLP2SQL_MAX_ROWS` in `env` sets the largest `limit` the tools accept: 1000 by default, `all` for no maximum ([Row Limits](#row-limits)).
 
+`NLP2SQL_SCHEMA_TIMEOUT` and `NLP2SQL_CONNECT_TIMEOUT` in `env` bound how long the tools read the schema (60 s per statement by default) and how long a connection attempt takes (10 s), `0` for no limit ([Database Time Limits](https://github.com/luiscarbonel1991/nlp2sql/blob/main/docs/CONFIGURATION.md#database-time-limits)).
+
 If you installed the package with `pip` into an environment of your own, point `command` at the command of that environment and leave `args` empty:
 
 ```json

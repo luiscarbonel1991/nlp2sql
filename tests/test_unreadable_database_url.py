@@ -70,3 +70,26 @@ def test_redshift_still_reads_an_unencoded_at_and_slash() -> None:
 
     assert params["password"] == "pa@ss/word"  # noqa: S105 (the test value)
     assert (params["host"], params["port"], params["database"]) == ("cluster.example.com", 5439, "dev")
+
+
+@pytest.mark.parametrize(
+    ("password", "query", "parameters"),
+    [
+        ("pa@ss/word", "?sslmode=require&connect_timeout=5", {"sslmode": "require", "connect_timeout": "5"}),
+        (
+            "pa?ss#word",
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/redshift-ca.pem",
+            {"sslmode": "verify-full", "sslrootcert": "/etc/ssl/redshift-ca.pem"},
+        ),
+        ("pa?ss#w@rd", "?connect_timeout=7", {"connect_timeout": "7"}),
+    ],
+    ids=["tls-and-timeout", "root-certificate", "timeout"],
+)
+def test_redshift_passes_the_query_string_to_libpq(password: str, query: str, parameters: dict[str, str]) -> None:
+    # 0.2.5 read "?sslmode=require&connect_timeout=5" as part of the database name (#164).
+    # The query string is what follows the host, so a raw @ / ? or # in the password still works
+    params = RedshiftRepository(f"redshift://reader:{password}@cluster.example.com:5439/dev{query}")._connection_params
+
+    assert params["password"] == password
+    assert (params["host"], params["port"], params["database"]) == ("cluster.example.com", 5439, "dev")
+    assert params.items() >= parameters.items()

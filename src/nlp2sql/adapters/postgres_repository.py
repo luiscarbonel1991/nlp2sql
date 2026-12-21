@@ -17,24 +17,62 @@ from psycopg2.extras import RealDictCursor
 
 from ..core.row_limit import check_max_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_explain, is_safe_query, literal_outer_limit
-from ..core.statement_timeout import is_postgres_statement_timeout, statement_timeout_error
+from ..core.statement_timeout import (
+    is_postgres_statement_timeout,
+    postgres_schema_read_error,
+    statement_timeout_error,
+)
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
 from ._psycopg2_rows import read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
+from ._timeouts import add_libpq_connect_timeout, libpq_schema_timeout, libpq_schema_timeout_statement
 
 logger = get_logger(__name__)
 
 # Cache configuration
-SCHEMA_CACHE_VERSION = "2.1"  # v2: pg_catalog queries (Issue #32); v2.1: row_count is estimated rows
+# v2: pg_catalog queries (Issue #32); v2.1: row_count is estimated rows; v2.2: size_bytes is
+# estimated from relpages (#164)
+SCHEMA_CACHE_VERSION = "2.2"
 
 # row_count is the planner's estimate, pg_class.reltuples: kept current by autovacuum and
 # ANALYZE, and replicated to read replicas. A table never analyzed has none (-1 since
 # PostgreSQL 14, 0 before), so it falls back to the live-row counter of pg_stat_user_tables,
 # which a replica or a crash recovery resets to 0. It used to be n_tup_ins + n_tup_upd +
 # n_tup_del: writes since the last statistics reset, not rows.
+
+# The schema reads take no lock on a table (#164). pg_total_relation_size() opens the table, and
+# so does pg_get_expr() given the table's oid, on every PostgreSQL version: both wait behind
+# an ACCESS EXCLUSIVE lock (a migration, VACUUM FULL), and behind one that is only queued
+# behind an open reader. A connect() under such a lock waited as long as it was held.
+
+
+def _estimated_size(table: str) -> str:
+    """The size in bytes of the table aliased ``table``, from pg_class.relpages.
+
+    Its own pages, its TOAST table's and its indexes', as pg_total_relation_size() counts them
+    without the free space and visibility maps. relpages is an estimate, like reltuples: VACUUM,
+    ANALYZE and CREATE INDEX update it. A table never vacuumed nor analyzed (reltuples -1, since
+    PostgreSQL 14) has none, and gets NULL rather than a size of 0.
+    """
+    return f"""CASE WHEN {table}.reltuples < 0 THEN NULL ELSE (
+                    {table}.relpages
+                    + COALESCE((SELECT toast.relpages FROM pg_class toast WHERE toast.oid = {table}.reltoastrelid), 0)
+                    + COALESCE((SELECT SUM(ic.relpages) FROM pg_index ix JOIN pg_class ic ON ic.oid = ix.indexrelid
+                                WHERE ix.indrelid = {table}.oid), 0)
+                )::bigint * current_setting('block_size')::bigint END"""  # noqa: S608 - only an alias is interpolated
+
+
+# pg_class aliased c, and tc in get_related_tables()
+TABLE_SIZE = _estimated_size("c")
+RELATED_TABLE_SIZE = _estimated_size("tc")
+
+# A column default deparsed without the table's oid, which needs no lock, unless the
+# expression reads a column of the table (a Var node, as in a generated column), which only
+# the oid resolves. strpos, not LIKE: the queries go through psycopg2's % parameters.
+COLUMN_DEFAULT = "pg_get_expr(d.adbin, CASE WHEN strpos(d.adbin::text, '{VAR ') > 0 THEN d.adrelid ELSE 0 END)"
 
 # The schemas a user can name: PostgreSQL's own (pg_catalog, pg_toast, pg_temp_N, ...)
 # and information_schema are left out
@@ -61,6 +99,9 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         self.database_url = connection_string
         self.schema_name = schema_name
         self._connection_params = self._parse_connection_string(connection_string)
+        add_libpq_connect_timeout(self._connection_params)
+        # The statement_timeout of a schema read, NLP2SQL_SCHEMA_TIMEOUT; 0 when nlp2sql sets none
+        self._schema_timeout = libpq_schema_timeout(self._connection_params)
         self._initialized = False
         # Schemas pg_namespace has: each is looked up once
         self._schemas_found: set[str] = set()
@@ -110,17 +151,46 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         conn.set_session(readonly=True)
         return conn
 
-    def _execute_query(self, query: str, params=None) -> List[Dict]:
-        """Execute a query and return results as list of dicts."""
+    def _execute_query(self, query: str, params=None, *, schema_read: bool = True) -> List[Dict]:
+        """Execute a query and return results as list of dicts.
+
+        A schema read (the default) runs under NLP2SQL_SCHEMA_TIMEOUT; the sample rows of a
+        table are not one.
+        """
         conn = self._get_connection()
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute(query, params)
+            if schema_read:
+                self._execute_schema_read(cursor, query, params)
+            else:
+                cursor.execute(query, params)
             results = cursor.fetchall()
             cursor.close()
             return [dict(row) for row in results]
         finally:
             conn.close()
+
+    def _execute_schema_read(self, cursor: "psycopg2.extensions.cursor", query: str, params: object = None) -> None:
+        """Execute ``query`` on ``cursor`` with the statement_timeout of a schema read.
+
+        ``SET LOCAL statement_timeout = <ms>`` goes in the same execute as the query: no
+        extra round trip, and the transaction that set_session(readonly=True) begins ends it.
+
+        Raises:
+            SchemaException: A time limit stopped the read; the message names it.
+            Exception: Any other error, as psycopg2 raised it.
+        """
+        timeout_statement = libpq_schema_timeout_statement(self._schema_timeout)
+        started = time.monotonic()
+        try:
+            cursor.execute(f"{timeout_statement}; {query}" if timeout_statement else query, params)
+        except Exception as e:
+            message = postgres_schema_read_error(
+                e, elapsed_seconds=time.monotonic() - started, timeout_seconds=self._schema_timeout
+            )
+            if message is None:
+                raise
+            raise SchemaException(message) from e
 
     def _execute_query_one(self, query: str, params=None) -> Optional[Dict]:
         """Execute a query and return one result as dict."""
@@ -190,14 +260,15 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
-            cursor.execute(
+            self._execute_schema_read(
+                cursor,
                 "SELECT current_database(), EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
                 (schema,),
             )
             database, exists = cursor.fetchone()
             if exists:
                 return database, None
-            cursor.execute(USER_SCHEMAS_QUERY)
+            self._execute_schema_read(cursor, USER_SCHEMAS_QUERY)
             return database, [row[0] for row in cursor.fetchall()]
         finally:
             conn.close()
@@ -250,13 +321,13 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         # Uses pg_catalog instead of information_schema to avoid ownership-based
         # filtering that hides tables from non-owner users (Issue #32).
         # Uses %(schema)s named params since :schema appears 6 times in the CTEs.
-        bulk_query = """
+        bulk_query = f"""
         WITH table_info AS (
             SELECT
                 c.relname AS table_name,
                 n.nspname AS table_schema,
                 obj_description(c.oid) AS table_comment,
-                pg_total_relation_size(c.oid) AS size_bytes,
+                {TABLE_SIZE} AS size_bytes,
                 CASE WHEN c.reltuples > 0 THEN c.reltuples::bigint ELSE COALESCE(s.n_live_tup, 0) END AS row_count
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -270,7 +341,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                 a.attname AS column_name,
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
                 CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-                pg_get_expr(d.adbin, d.adrelid) AS column_default,
+                {COLUMN_DEFAULT} AS column_default,
                 CASE
                     WHEN a.atttypid IN (1043, 1042) THEN a.atttypmod - 4
                     ELSE NULL
@@ -353,7 +424,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         LEFT JOIN primary_keys pk ON t.table_name = pk.table_name
         LEFT JOIN foreign_keys fk ON t.table_name = fk.table_name AND c.column_name = fk.column_name
         ORDER BY t.table_name, c.ordinal_position
-        """
+        """  # noqa: S608 - only constant SQL is interpolated
 
         try:
             start_time = time.time()
@@ -453,46 +524,42 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         schema = schema_name or self.schema_name
 
         try:
-            table_query = """
+            table_query = f"""
             SELECT
                 c.relname AS table_name,
                 n.nspname AS table_schema,
                 obj_description(c.oid) AS table_comment,
-                pg_size_pretty(pg_total_relation_size(c.oid)) AS table_size,
-                pg_total_relation_size(c.oid) AS size_bytes,
+                {TABLE_SIZE} AS size_bytes,
                 CASE WHEN c.reltuples > 0 THEN c.reltuples::bigint ELSE COALESCE(s.n_live_tup, 0) END AS row_count
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
             WHERE c.relname = %s AND n.nspname = %s
             AND c.relkind = 'r'
-            """
+            """  # noqa: S608 - only constant SQL is interpolated
 
             row = await asyncio.to_thread(self._execute_query_one, table_query, (table_name, schema))
+            table = await self._build_table_info(row, schema) if row else None
 
-            if not row:
-                raise SchemaException(f"Table {table_name} not found in schema {schema}")
-
-            return await self._build_table_info(row, schema)
-
-        except SchemaException:
-            raise
         except Exception as e:
             logger.error("Failed to get table info", table=table_name, error=str(e))
             raise SchemaException(f"Failed to get table info: {e!s}")
+
+        if table is None:
+            raise SchemaException(f"Table {table_name} not found in schema {schema}")
+        return table
 
     async def search_tables(self, pattern: str) -> List[TableInfo]:
         """Search tables by name pattern."""
         if not self._initialized:
             await self.initialize()
 
-        query = """
+        query = f"""
         SELECT
             c.relname AS table_name,
             n.nspname AS table_schema,
             obj_description(c.oid) AS table_comment,
-            pg_size_pretty(pg_total_relation_size(c.oid)) AS table_size,
-            pg_total_relation_size(c.oid) AS size_bytes,
+            {TABLE_SIZE} AS size_bytes,
             CASE WHEN c.reltuples > 0 THEN c.reltuples::bigint ELSE COALESCE(s.n_live_tup, 0) END AS row_count
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -501,7 +568,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         AND c.relkind = 'r'
         AND (c.relname ILIKE %s OR obj_description(c.oid) ILIKE %s)
         ORDER BY c.relname
-        """
+        """  # noqa: S608 - only constant SQL is interpolated
 
         try:
             rows = await asyncio.to_thread(
@@ -525,7 +592,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             await self.initialize()
 
         # Uses %(name)s named params since :table_name and :schema each appear twice
-        query = """
+        query = f"""
         WITH related_tables AS (
             -- Tables that reference this table (incoming FKs)
             SELECT DISTINCT
@@ -557,8 +624,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             tc.relname AS table_name,
             tn.nspname AS table_schema,
             obj_description(tc.oid) AS table_comment,
-            pg_size_pretty(pg_total_relation_size(tc.oid)) AS table_size,
-            pg_total_relation_size(tc.oid) AS size_bytes,
+            {RELATED_TABLE_SIZE} AS size_bytes,
             CASE WHEN tc.reltuples > 0 THEN tc.reltuples::bigint ELSE COALESCE(s.n_live_tup, 0) END AS row_count
         FROM related_tables rt
         JOIN pg_class tc ON tc.relname = rt.related_table
@@ -566,7 +632,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         LEFT JOIN pg_stat_user_tables s ON s.relid = tc.oid
         WHERE tc.relkind = 'r'
         ORDER BY tc.relname
-        """
+        """  # noqa: S608 - only constant SQL is interpolated
 
         try:
             rows = await asyncio.to_thread(
@@ -589,17 +655,17 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         if not self._initialized:
             await self.initialize()
 
-        query = """
+        query = f"""
         SELECT
             current_database() AS database_name,
             version() AS database_version,
             COUNT(*) AS total_tables,
-            SUM(pg_total_relation_size(c.oid)) AS total_size
+            SUM({TABLE_SIZE}) AS total_size
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = %s
         AND c.relkind = 'r'
-        """
+        """  # noqa: S608 - only constant SQL is interpolated
 
         try:
             row = await asyncio.to_thread(self._execute_query_one, query, (self.schema_name,))
@@ -625,7 +691,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         query = f"SELECT * FROM {self.schema_name}.{table_name} LIMIT %s"
 
         try:
-            return await asyncio.to_thread(self._execute_query, query, (limit,))
+            return await asyncio.to_thread(self._execute_query, query, (limit,), schema_read=False)
 
         except Exception as e:
             logger.error("Failed to get sample data", table=table_name, error=str(e))
@@ -664,12 +730,12 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
     async def _get_table_columns(self, table_name: str, schema: str) -> List[Dict[str, Any]]:
         """Get column information for a table."""
-        query = """
+        query = f"""
         SELECT
             a.attname AS column_name,
             pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-            pg_get_expr(d.adbin, d.adrelid) AS column_default,
+            {COLUMN_DEFAULT} AS column_default,
             CASE
                 WHEN a.atttypid IN (1043, 1042) THEN a.atttypmod - 4
                 ELSE NULL
@@ -694,7 +760,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         AND a.attnum > 0
         AND NOT a.attisdropped
         ORDER BY a.attnum
-        """
+        """  # noqa: S608 - only constant SQL is interpolated
 
         rows = await asyncio.to_thread(self._execute_query, query, (table_name, schema))
 

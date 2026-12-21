@@ -14,6 +14,7 @@ import pytest
 
 from nlp2sql.adapters import mysql_repository
 from nlp2sql.adapters.mysql_repository import MySQLRepository, parse_mysql_url
+from nlp2sql.config.settings import settings
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.exceptions import (
     ConfigurationException,
@@ -53,6 +54,10 @@ class FakeCursor:
 
     def execute(self, query: str, args: object = None) -> None:
         self.driver.statements.append(query)
+        self.driver.sessions[-1].append(query)
+        for text, error in self.driver.errors.items():
+            if text in query:
+                raise error
         if "SCHEMATA" in query:
             self._rows = [{"name": name} for name in self.driver.schemata]
         elif "VERSION()" in query:
@@ -104,6 +109,10 @@ class FakeDriver:
         self.version = version
         self.connections: list[dict[str, Any]] = []
         self.statements: list[str] = []
+        # The statements of each connection
+        self.sessions: list[list[str]] = []
+        # Raised by a statement that contains the key, as a server error
+        self.errors: dict[str, Exception] = {}
         # The databases of information_schema.SCHEMATA
         self.schemata: list[str] = []
         self.cursors = SimpleNamespace(DictCursor="DictCursor", SSDictCursor="SSDictCursor")
@@ -131,6 +140,7 @@ class FakeDriver:
 
     def connect(self, **kwargs: Any) -> SimpleNamespace:  # noqa: ANN401 - mirrors pymysql.connect
         self.connections.append(kwargs)
+        self.sessions.append([])
         return SimpleNamespace(cursor=self._cursor, close=self._close)
 
     def _cursor(self, cursorclass: str | None = None) -> FakeCursor:
@@ -148,6 +158,9 @@ class FakeDriver:
 def driver(monkeypatch: pytest.MonkeyPatch) -> FakeDriver:
     fake = FakeDriver()
     monkeypatch.setattr(mysql_repository, "_load_driver", lambda: fake)
+    # The default time limits, whatever the environment of the test run sets
+    monkeypatch.setattr(settings, "connect_timeout", 10)
+    monkeypatch.setattr(settings, "schema_timeout", 60)
     return fake
 
 
@@ -562,3 +575,185 @@ async def test_a_limit_below_1_or_not_a_number_is_refused_before_connecting(
         await MySQLRepository(URL).execute_query("SELECT n FROM numbers", limit=limit)
 
     assert driver.connections == []
+
+
+# ── NLP2SQL_CONNECT_TIMEOUT and NLP2SQL_SCHEMA_TIMEOUT (#164) ────────────
+
+MYSQL, MARIADB = "8.4.13", "11.4.13-MariaDB-ubu2404"
+# The statement limit stops a read; lock_wait_timeout is a backstop, 5 s later
+SCHEMA_LIMITS = {
+    MYSQL: "lock_wait_timeout = 65, max_execution_time = 60000",
+    MARIADB: "lock_wait_timeout = 65, max_statement_time = 60",
+}
+ADVICE = (
+    "Another session may hold a lock on a table of the schema (such as a migration or an open transaction), "
+    "or the catalog is slow to read: set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or to 0 for no limit."
+)
+LOCK_WAIT = ServerError(1205, "Lock wait timeout exceeded; try restarting transaction")
+TIMED_OUT = ServerError(2013, "Lost connection to MySQL server during query (timed out)")
+
+
+@pytest.mark.asyncio
+async def test_connections_stop_waiting_unless_the_url_says_otherwise(driver: FakeDriver) -> None:
+    await MySQLRepository(URL).initialize()
+    # The connect timeout on every connection; a schema read's client waits 5 s past its limit
+    assert (driver.connections[-1]["connect_timeout"], driver.connections[-1]["read_timeout"]) == (10, 65)
+
+    await MySQLRepository(f"{URL}?connect_timeout=3&read_timeout=20").initialize()
+    assert (driver.connections[-1]["connect_timeout"], driver.connections[-1]["read_timeout"]) == (3, 20)
+
+    await MySQLRepository(URL).execute_query("SELECT 1 AS n", timeout_seconds=7)
+    # A query keeps its own limit
+    assert (driver.connections[-1]["connect_timeout"], driver.connections[-1]["read_timeout"]) == (10, 12)
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_of_0_passes_none(driver: FakeDriver, monkeypatch: pytest.MonkeyPatch) -> None:
+    driver.rows = []
+    await MySQLRepository(URL).initialize()
+    assert driver.connections[-1]["read_timeout"] == 65  # noqa: PLR2004 - the default, as above
+    monkeypatch.setattr(settings, "connect_timeout", 0)
+    monkeypatch.setattr(settings, "schema_timeout", 0)
+    driver.connections.clear()
+    driver.sessions.clear()
+    repository = MySQLRepository(URL)
+
+    await repository.initialize()
+    await repository.get_tables(force_refresh=True)
+
+    # PyMySQL's own connect timeout (10 s) and no read timeout, and no limit set, as in 0.2.5
+    assert all("connect_timeout" not in kwargs and "read_timeout" not in kwargs for kwargs in driver.connections)
+    assert driver.sessions[1][0] == "SET SESSION information_schema_stats_expiry = 0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [MYSQL, MARIADB], ids=["mysql", "mariadb"])
+async def test_every_schema_read_after_initialize_sets_the_session_limits(driver: FakeDriver, version: str) -> None:
+    driver.version = version
+    driver.rows = []
+    repository = MySQLRepository(URL)
+
+    await repository.initialize()
+    await repository.get_tables(force_refresh=True)
+    await repository.search_tables("ord")
+    await repository.get_related_tables("orders")
+    with pytest.raises(SchemaException, match="not found"):
+        await repository.get_table_info("orders")
+    with pytest.raises(IndexError):
+        # No row, here: the read is what counts
+        await repository.get_schema_metadata()
+    await repository.get_table_sample_data("orders")
+
+    # initialize() learns which server it is first: it sets nothing
+    assert driver.sessions[0] == ["SELECT VERSION() AS version"]
+    limits = SCHEMA_LIMITS[version]
+    bulk = (
+        f"SET SESSION {limits}" if version == MARIADB else f"SET SESSION information_schema_stats_expiry = 0, {limits}"
+    )
+    reads, sample = driver.sessions[1:-1], driver.sessions[-1]
+    assert [session[0] for session in reads] == [bulk, bulk, f"SET SESSION {limits}", bulk, f"SET SESSION {limits}"]
+    assert all(kwargs["read_timeout"] == 65 for kwargs in driver.connections[:-1])  # noqa: PLR2004
+    # The sample rows are not a schema read
+    assert sample == ["SELECT * FROM `shop`.`orders` LIMIT %s"]
+    assert "read_timeout" not in driver.connections[-1]
+
+
+AT_THE_LIMIT = "reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "error", "stopped"),
+    [
+        (
+            MYSQL,
+            LOCK_WAIT,
+            # lock_wait_timeout, the backstop, comes 5 s after the limit
+            "reading the schema stopped after 65 s, because the server did not stop it at the 60 s of "
+            "NLP2SQL_SCHEMA_TIMEOUT",
+        ),
+        (
+            MYSQL,
+            ServerError(3024, "Query execution was interrupted, maximum statement execution time exceeded"),
+            AT_THE_LIMIT,
+        ),
+        (MARIADB, ServerError(1969, "Query execution was interrupted (max_statement_time exceeded)"), AT_THE_LIMIT),
+    ],
+    ids=["lock-wait", "max-execution-time", "max-statement-time"],
+)
+async def test_a_read_stopped_by_the_schema_timeout_names_it(
+    driver: FakeDriver, version: str, error: ServerError, stopped: str
+) -> None:
+    driver.version = version
+    repository = await _initialized(driver)
+    driver.errors["information_schema.TABLES"] = error
+
+    with pytest.raises(SchemaException) as tables:
+        await repository.get_tables(force_refresh=True)
+    with pytest.raises(SchemaException) as metadata:
+        await repository.get_schema_metadata()
+
+    for raised, prefix in ((tables, "Failed to get tables"), (metadata, "Failed to get schema metadata")):
+        assert str(raised.value) == f"{prefix}: {stopped}: {error!s}. {ADVICE}"
+        assert raised.value.__cause__.__cause__ is error
+
+
+@pytest.mark.asyncio
+async def test_a_limit_nlp2sql_did_not_set_is_named_as_the_servers(
+    driver: FakeDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "schema_timeout", 0)
+    repository = await _initialized(driver)
+    driver.errors["information_schema.TABLES"] = LOCK_WAIT
+
+    with pytest.raises(SchemaException) as raised:
+        await repository.get_tables(force_refresh=True)
+
+    assert str(raised.value) == (
+        f"Failed to get tables: reading the schema stopped at the server's lock_wait_timeout (not set by nlp2sql): "
+        f"{LOCK_WAIT!s}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        (
+            URL,
+            "reading the schema stopped after 65 s, because the server did not stop it at the 60 s of "
+            f"NLP2SQL_SCHEMA_TIMEOUT: {TIMED_OUT!s}. {ADVICE}",
+        ),
+        (
+            f"{URL}?read_timeout=20",
+            f"reading the schema stopped at the read_timeout of the URL (not set by nlp2sql): {TIMED_OUT!s}",
+        ),
+    ],
+    ids=["nlp2sqls-read-timeout", "the-urls-read-timeout"],
+)
+async def test_a_read_the_client_stopped_waiting_for_names_whose_limit_it_was(
+    driver: FakeDriver, url: str, message: str
+) -> None:
+    repository = MySQLRepository(url)
+    await repository.initialize()
+    driver.errors["information_schema.TABLES"] = TIMED_OUT
+
+    with pytest.raises(SchemaException) as raised:
+        await repository.get_tables(force_refresh=True)
+
+    assert str(raised.value) == f"Failed to get tables: {message}"
+
+    # A connection lost for another reason keeps its words
+    lost = ServerError(2013, "Lost connection to MySQL server during query")
+    driver.errors["information_schema.TABLES"] = lost
+    with pytest.raises(SchemaException) as raised:
+        await repository.get_tables(force_refresh=True)
+    assert str(raised.value) == f"Failed to get tables: {lost!s}"
+    assert raised.value.__cause__ is lost
+
+    # So does a timeout before initialize(): nlp2sql has set no limit on the server yet, and
+    # the handshake or the first query timed out, as a connection does
+    driver.errors = {"VERSION()": TIMED_OUT}
+    with pytest.raises(SchemaException) as raised:
+        await MySQLRepository(url).initialize()
+    assert str(raised.value) == f"Database initialization failed: {TIMED_OUT!s}"
