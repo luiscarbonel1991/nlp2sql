@@ -704,9 +704,10 @@ nlp2sql inspect \
 Rows are PostgreSQL's estimate (`pg_class.reltuples`, kept current by autovacuum); Redshift
 reports 0 rows, so `--min-rows` leaves no Redshift tables. Sizes are PostgreSQL's estimate too:
 the pages of the table, of its TOAST table and of its indexes (`pg_class.relpages`), which
-VACUUM, ANALYZE and CREATE INDEX update. Reading them takes no lock on the table. A table
-never vacuumed nor analyzed has no size (`-`), and a small table can show about half its size
-on disk. The summary shows the connection string with the password replaced by `***`.
+VACUUM, ANALYZE and CREATE INDEX update. Reading them takes no lock on the table. On
+PostgreSQL 14 and later a table never vacuumed nor analyzed has no size (`-`); older versions
+give it the size of its indexes only. A small table can show about half its size on disk. The
+summary shows the connection string with the password replaced by `***`.
 
 A `--schema` that does not exist is an error (exit 1) that names the schemas that do, in
 every format. A schema with no tables is listed as empty, with a warning on stderr, and the
