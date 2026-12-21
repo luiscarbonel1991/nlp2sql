@@ -167,3 +167,22 @@ async def test_a_manager_sharing_the_cache_port_gets_the_same_tables() -> None:
 
     assert contexts[0] == contexts[1]
     assert _tables_in(contexts[0])[0] == "employees"
+
+
+@pytest.mark.asyncio
+async def test_tables_found_before_that_are_all_gone_are_found_again() -> None:
+    """The cache port can hold tables found before they were dropped, or left out by schema filters."""
+    cache = _DictCache()
+    contexts = []
+    for _ in range(2):
+        manager = _manager(_shop())
+        manager.cache, manager.cache_enabled = cache, True
+        contexts.append(await manager.get_optimal_schema_context(BARISTAS, PG, max_tokens=BUDGET))
+        for key in list(cache.entries):
+            if key.startswith("schema_context:"):
+                del cache.entries[key]
+            elif key.startswith("relevant_tables:"):
+                cache.entries[key] = [("dropped_table", 0.9)]
+
+    assert contexts[0] == contexts[1]
+    assert _tables_in(contexts[1])[0] == "employees"

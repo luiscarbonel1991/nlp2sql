@@ -698,9 +698,10 @@ class SchemaManager:
         # Check external cache (Redis, etc.)
         cache_key = f"relevant_tables:{query}:{database_type.value}:{max_tables}{self._cache_suffix}"
         if self.cache_enabled and self.cache:
-            cached_tables = await self.cache.get(cache_key)
+            cached_tables = [(name, score) for name, score in await self.cache.get(cache_key) or [] if name in kept]
+            # None of them left, as when the tables found were dropped since: found again, so
+            # that the tables sent in their place are the same as for a new selection
             if cached_tables:
-                cached_tables = [(name, score) for name, score in cached_tables if name in kept]
                 # Also store in memory cache for faster repeated access
                 self._table_relevance_cache[mem_cache_key] = cached_tables
                 return cached_tables
