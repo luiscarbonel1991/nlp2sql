@@ -15,9 +15,17 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from test_schema_context_whole_schema import _coffee_chain, _manager, _tables_in
+from test_schema_context_whole_schema import _coffee_chain, _manager, _table, _tables_in
 from test_schema_filters_index import CapturingProvider, ShopRepository, WordEmbeddings
-from test_schema_selection_fk_fill import BUDGET, NO_FILL, PG, _DictCache, _orders_with_a_key_to_customers_in, _shop
+from test_schema_selection_fk_fill import (
+    BUDGET,
+    NO_FILL,
+    PG,
+    _DictCache,
+    _orders_with_a_key_to_customers_in,
+    _shop,
+    _unrelated,
+)
 
 from nlp2sql.config.settings import settings
 from nlp2sql.schema import manager as manager_module
@@ -60,6 +68,41 @@ async def test_the_table_that_came_closest_is_sent_with_the_tables_linked_to_it(
 
 
 @pytest.mark.asyncio
+async def test_the_tables_that_came_closest_come_best_first() -> None:
+    """bank_fees scores 0.11 through tax_rate and card_fees 0.16 through fx_rate: none reaches 0.2."""
+    tables = [
+        _table(
+            "bank_fees",
+            [
+                ("bank_fee_id", "integer"),
+                ("account_no", "text"),
+                ("branch", "text"),
+                ("fee_type", "text"),
+                ("tax_rate", "numeric(5,4)"),
+                ("posted_on", "date"),
+                ("memo", "text"),
+            ],
+        ),
+        _table(
+            "card_fees",
+            [
+                ("card_fee_id", "integer"),
+                ("card_brand", "text"),
+                ("fee_type", "text"),
+                ("fx_rate", "numeric(8,6)"),
+                ("posted_on", "date"),
+            ],
+        ),
+        *_unrelated(30),
+    ]
+    manager = _manager(tables)
+
+    sent = _tables_in(await manager.get_optimal_schema_context("plugh rate", PG, max_tokens=200))
+
+    assert sent == ["card_fees", "bank_fees"]
+
+
+@pytest.mark.asyncio
 async def test_without_a_close_table_the_most_referenced_tables_are_sent() -> None:
     manager = _manager(_shop())
 
@@ -67,6 +110,26 @@ async def test_without_a_close_table_the_most_referenced_tables_are_sent() -> No
 
     assert sent[: len(MOST_REFERENCED)] == MOST_REFERENCED
     assert "order_items" in sent
+
+
+@pytest.mark.asyncio
+async def test_a_table_that_references_itself_does_not_count_as_referenced() -> None:
+    """employees references itself through manager_id; only orders references stores."""
+    tables = [
+        _table(
+            "employees",
+            [("employee_id", "integer"), ("manager_id", "integer")],
+            (("manager_id", "employees", "employee_id"),),
+        ),
+        _table("orders", [("order_id", "integer"), ("store_id", "integer")], (("store_id", "stores", "store_id"),)),
+        _table("stores", [("store_id", "integer"), ("city", "text")]),
+        *_unrelated(30),
+    ]
+    manager = _manager(tables)
+
+    sent = _tables_in(await manager.get_optimal_schema_context(NOTHING, PG, max_tokens=200))
+
+    assert sent == ["stores", "orders"]
 
 
 @pytest.mark.asyncio

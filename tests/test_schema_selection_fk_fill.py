@@ -19,7 +19,7 @@ import pytest
 from pydantic import ValidationError
 from test_schema_context_whole_schema import _coffee_chain, _manager, _table, _tables_in
 
-from nlp2sql.config.settings import Settings
+from nlp2sql.config.settings import Settings, settings
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.ports.cache import CachePort
 from nlp2sql.ports.schema_repository import TableInfo
@@ -139,6 +139,34 @@ async def test_a_child_named_after_a_selected_table_comes_before_one_that_sorts_
     sent = _tables_in(await manager.get_optimal_schema_context(REVENUE_BY_STORE, PG, max_tokens=BUDGET))
 
     assert sent.index("order_items") < sent.index("inventory_moves")
+
+
+def _unrelated(count: int) -> list[TableInfo]:
+    """Small tables that no question here names, so that the schema does not fit in 200 or 300 tokens."""
+    return [_table(f"zz_unrelated_{number:02d}", [("id", "bigint"), ("label", "text")]) for number in range(count)]
+
+
+@pytest.mark.asyncio
+async def test_a_table_linked_to_two_selected_tables_comes_before_one_linked_to_one() -> None:
+    """zone_moves references orders and products, audit_log orders only, and sorts first by name."""
+    tables = [
+        _table("orders", [("order_id", "integer"), ("total", "numeric(10,2)")]),
+        _table("products", [("product_id", "integer"), ("name", "text")]),
+        _table(
+            "audit_log", [("audit_log_id", "integer"), ("order_id", "integer")], (("order_id", "orders", "order_id"),)
+        ),
+        _table(
+            "zone_moves",
+            [("zone_move_id", "integer"), ("order_id", "integer"), ("product_id", "integer")],
+            (("order_id", "orders", "order_id"), ("product_id", "products", "product_id")),
+        ),
+        *_unrelated(30),
+    ]
+    manager = _manager(tables, relevant=SELECTED)
+
+    sent = _tables_in(await manager.get_optimal_schema_context(REVENUE_BY_STORE, PG, max_tokens=300))
+
+    assert sent == [*SELECTED, "zone_moves", "audit_log"]
 
 
 @pytest.mark.asyncio
@@ -480,6 +508,18 @@ async def test_the_order_of_the_repository_does_not_change_a_schema_sent_whole(q
 
 
 # ── The setting ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_manager_takes_the_table_limit_of_the_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    limit = NO_FILL + 2
+    monkeypatch.setattr(settings, "max_schema_tables", limit)
+    manager = _manager(_shop(), relevant=SELECTED)
+
+    sent = _tables_in(await manager.get_optimal_schema_context(REVENUE_BY_STORE, PG, max_tokens=BUDGET))
+
+    assert manager.max_schema_tables == limit
+    assert len(sent) == limit
 
 
 def test_the_table_limit_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
