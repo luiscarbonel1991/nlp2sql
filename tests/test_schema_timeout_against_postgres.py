@@ -16,7 +16,7 @@ import asyncio
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -95,24 +95,29 @@ def _lock_statement(schema: str, table: str) -> sql.Composed:
 
 
 @contextmanager
-def _locked(url: str, schema: str, table: str = "orders") -> Iterator[None]:
-    """Another session holds ACCESS EXCLUSIVE on the table, as ALTER TABLE does, until the block ends."""
+def _locked(url: str, schema: str, table: str = "orders") -> Iterator[Callable[[], bool]]:
+    """Another session holds ACCESS EXCLUSIVE on the table, as ALTER TABLE does, until the block ends.
+
+    It yields whether the session still holds the lock.
+    """
     conn = psycopg2.connect(url)
+    holder = conn.get_backend_pid()
+    held = "SELECT 1 FROM pg_locks WHERE pid = %s AND mode = 'AccessExclusiveLock' AND granted"
     try:
         with conn.cursor() as cursor:
             cursor.execute(_lock_statement(schema, table))
-        yield
+        yield lambda: bool(_run(url, held, (holder,)))
     finally:
         conn.rollback()
         conn.close()
 
 
 @contextmanager
-def _lock_queued(url: str, schema: str, table: str = "orders") -> Iterator[None]:
+def _lock_queued(url: str, schema: str, table: str = "orders") -> Iterator[Callable[[], bool]]:
     """A session waits for ACCESS EXCLUSIVE behind an open transaction that read the table.
 
     What a migration does on a busy database: every session that opens the table after it
-    waits too, until the reader ends.
+    waits too, until the reader ends. It yields whether the session still waits.
     """
     reader, migration = psycopg2.connect(url), psycopg2.connect(url)
     waiting = migration.get_backend_pid()
@@ -131,10 +136,11 @@ def _lock_queued(url: str, schema: str, table: str = "orders") -> Iterator[None]
             cursor.execute(sql.SQL("SELECT count(*) FROM {}.{}").format(sql.Identifier(schema), sql.Identifier(table)))
         thread.start()
         deadline = time.monotonic() + 10
-        while not _run(url, "SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted", (waiting,)):
+        queued = "SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted"
+        while not _run(url, queued, (waiting,)):
             assert time.monotonic() < deadline, "the migration's lock never queued"
             time.sleep(0.05)
-        yield
+        yield lambda: bool(_run(url, queued, (waiting,)))
     finally:
         reader.rollback()
         reader.close()
@@ -170,8 +176,10 @@ async def test_get_tables_does_not_wait_for_a_lock_on_a_table(shop: tuple[str, s
     repository = PostgreSQLRepository(url, schema_name=schema)
     unlocked = {table.name: _shape(table) for table in await repository.get_tables(force_refresh=True)}
 
-    with lock(url, schema):
+    with lock(url, schema) as locking:
         tables, elapsed = await _bounded(repository.get_tables(force_refresh=True))
+        # The read did not wait for the lock to go
+        assert locking()
 
     assert elapsed < PROMPT
     # Sizes and defaults as without the lock
@@ -199,11 +207,12 @@ async def test_the_other_schema_reads_do_not_wait_for_a_lock(shop: tuple[str, st
     unlocked_info = _shape(await repository.get_table_info("orders"))
     unlocked_metadata = await repository.get_schema_metadata()
 
-    with _locked(url, schema):
+    with _locked(url, schema) as locking:
         info, info_elapsed = await _bounded(repository.get_table_info("orders"))
         found, search_elapsed = await _bounded(repository.search_tables("ord"))
         related, related_elapsed = await _bounded(repository.get_related_tables("customers"))
         metadata, metadata_elapsed = await _bounded(repository.get_schema_metadata())
+        assert locking()
 
     assert max(info_elapsed, search_elapsed, related_elapsed, metadata_elapsed) < PROMPT
     assert _shape(info) == unlocked_info
@@ -220,10 +229,11 @@ async def test_the_other_schema_reads_do_not_wait_for_a_lock(shop: tuple[str, st
 async def test_connect_does_not_wait_for_a_lock_on_a_table(shop: tuple[str, str], fake_openai: FakeOpenAI) -> None:
     url, schema = shop
 
-    with _locked(url, schema):
+    with _locked(url, schema) as locking:
         nlp, elapsed = await _bounded(
             nlp2sql.connect(url, provider=ProviderConfig(provider="openai", api_key="sk-test"), schema=schema)
         )
+        assert locking()
 
     assert elapsed < PROMPT
     assert nlp is not None
@@ -262,26 +272,31 @@ async def test_a_read_that_must_wait_stops_at_the_schema_timeout(
 
 
 class _OneConnection:
-    """The one connection of a "pool": close() gives it back and ends its transaction, as a pool does."""
+    """The one connection of a "pool": close() gives it back and ends its transaction, as a pool does.
 
-    def __init__(self, conn: Any) -> None:  # noqa: ANN401 - psycopg2's connection
+    ``ending`` is how: "commit" or "rollback". A plain SET outlives a commit.
+    """
+
+    def __init__(self, conn: Any, ending: str) -> None:  # noqa: ANN401 - psycopg2's connection
         self.conn = conn
+        self.ending = ending
 
     def cursor(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - psycopg2's cursor
         return self.conn.cursor(*args, **kwargs)
 
     def close(self) -> None:
-        self.conn.rollback()
+        getattr(self.conn, self.ending)()
 
 
 @pytest.mark.asyncio
-async def test_the_schema_timeout_lasts_for_the_read_only(shop: tuple[str, str]) -> None:
+@pytest.mark.parametrize("ending", ["commit", "rollback"])
+async def test_the_schema_timeout_lasts_for_the_read_only(shop: tuple[str, str], ending: str) -> None:
     url, schema = shop
     conn = psycopg2.connect(url)
     try:
         conn.set_session(readonly=True)
         repository = PostgreSQLRepository(url, schema_name=schema)
-        repository._get_connection = lambda: _OneConnection(conn)
+        repository._get_connection = lambda: _OneConnection(conn, ending)
 
         read = await asyncio.to_thread(repository._execute_query, "SHOW statement_timeout")
         after = await asyncio.to_thread(repository._execute_query, "SHOW statement_timeout", schema_read=False)
@@ -291,3 +306,35 @@ async def test_the_schema_timeout_lasts_for_the_read_only(shop: tuple[str, str])
     assert read == [{"statement_timeout": "1min"}]
     # SET LOCAL: the connection goes back to the next user with its own limit
     assert after == [{"statement_timeout": _run(url, "SHOW statement_timeout")[0][0]}]
+
+
+@pytest.mark.asyncio
+async def test_a_statement_timeout_in_the_url_is_kept(shop: tuple[str, str]) -> None:
+    url, schema = shop
+    repository = PostgreSQLRepository(f"{url}?options=-c%20statement_timeout%3D5s", schema_name=schema)
+
+    read = await asyncio.to_thread(repository._execute_query, "SHOW statement_timeout")
+
+    # The user's own limit: nlp2sql sets none
+    assert read == [{"statement_timeout": "5s"}]
+
+
+@pytest.mark.asyncio
+async def test_a_table_never_vacuumed_nor_analyzed_has_no_size(shop: tuple[str, str]) -> None:
+    # Its pages are not counted until VACUUM or ANALYZE (reltuples is -1 from PostgreSQL 14):
+    # no size, rather than a size of 0. Autovacuum is off on it, so that it stays so
+    url, schema = shop
+    drafts = sql.Identifier(schema, "it164_drafts")
+    _run(url, sql.SQL("CREATE TABLE {} (id integer, note text) WITH (autovacuum_enabled = off)").format(drafts))
+    _run(url, sql.SQL("INSERT INTO {} SELECT n, repeat('x', 200) FROM generate_series(1, 2000) n").format(drafts))
+    repository = PostgreSQLRepository(url, schema_name=schema)
+
+    tables = {table.name: table for table in await repository.get_tables(force_refresh=True)}
+    info = await repository.get_table_info("it164_drafts")
+    metadata = await repository.get_schema_metadata()
+
+    assert (tables["it164_drafts"].size_bytes, info.size_bytes) == (None, None)
+    sized = [table.size_bytes for name, table in tables.items() if name != "it164_drafts"]
+    assert all(size > 0 for size in sized)
+    # The total leaves it out
+    assert (metadata.total_tables, metadata.total_size_bytes) == (4, sum(sized))
