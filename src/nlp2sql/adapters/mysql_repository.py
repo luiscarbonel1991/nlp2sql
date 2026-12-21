@@ -287,7 +287,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         none for a timeout of 0. The statement limit stops the read, waits for a metadata
         lock included, with an error. lock_wait_timeout (the servers' defaults are a year on
         MySQL and a day on MariaDB) is only a backstop, 5 s later: when it ended a lock wait
-        first, the servers read the catalog without the locked table and said nothing.
+        first, the servers returned no error and wrong details for the locked table.
         Measured with a 2 s limit, MySQL 8.4 gave the table 4294967295 rows and a size of 0,
         and MariaDB 11.4 gave it no columns, after 12 s.
         """

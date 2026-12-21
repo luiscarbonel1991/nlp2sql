@@ -3,9 +3,9 @@
 Measured on 0.2.5: a schema read waited for a metadata lock as long as the server's
 lock_wait_timeout, a year on MySQL 8.4 and a day on MariaDB 11.4, and a server that
 accepted the connection and never answered hung initialize() for good. Every schema read
-after initialize() now sets lock_wait_timeout and max_execution_time (MySQL) or
-max_statement_time (MariaDB) to NLP2SQL_SCHEMA_TIMEOUT, and its client stops waiting 5
-seconds later.
+after initialize() now sets max_execution_time (MySQL) or max_statement_time (MariaDB) to
+NLP2SQL_SCHEMA_TIMEOUT, and lock_wait_timeout to 5 seconds more as a backstop, and its
+client stops waiting 5 seconds later.
 
 A read waits when a statement holds an exclusive metadata lock on a table: RENAME TABLE
 of two tables holds it on the one whose name comes first while it waits for the other.
@@ -189,8 +189,8 @@ async def test_a_read_behind_a_metadata_lock_stops_at_the_schema_timeout(
             errors[action] = str(raised.value)
             assert time.monotonic() - started < PROMPT, action
 
-    # The statement limit stops each read. With lock_wait_timeout first, the servers read the
-    # catalog without the locked table, and said nothing
+    # The statement limit stops each read. With lock_wait_timeout first, the servers gave no
+    # error and wrong details for the locked table
     stopped = r"reading the schema stopped after 1 s \(NLP2SQL_SCHEMA_TIMEOUT\): \((3024|1969), .+\)\. "
     for action, message in errors.items():
         assert re.fullmatch(f"Failed to {action}: {stopped}{re.escape(ADVICE)}", message), message
