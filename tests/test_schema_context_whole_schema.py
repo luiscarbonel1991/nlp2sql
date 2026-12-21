@@ -181,6 +181,8 @@ async def test_a_table_that_is_not_relevant_is_sent_when_the_schema_fits() -> No
 @pytest.mark.asyncio
 async def test_a_schema_that_does_not_fit_keeps_only_the_relevant_tables() -> None:
     manager = _manager(_coffee_chain(), relevant=["orders"])
+    # Without the tables linked to them by a foreign key (tests/test_schema_selection_fk_fill.py)
+    manager.max_schema_tables = 10
 
     # Room for the table orders, not for the eight
     context = await manager.get_optimal_schema_context(REVENUE_QUESTION, DatabaseType.POSTGRES, max_tokens=300)

@@ -128,6 +128,7 @@ But examples work best when the semantic layer has already narrowed the solution
 - metadata discovery uses Redshift-appropriate system views
 - disk caching is especially helpful because warehouse catalog scans are relatively expensive
 - Redshift benefits more than small PostgreSQL databases from warm retrieval caches and strong schema filters
+- foreign keys are not loaded, so a schema that does not fit in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent with the tables chosen by relevance only, without the tables linked to them that PostgreSQL and MySQL get (`NLP2SQL_MAX_SCHEMA_TABLES`); name the tables a question needs in the `supporting_tables` of a semantic context, or narrow the schema with schema filters
 
 ### Reading at most the row cap
 

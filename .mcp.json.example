@@ -16,6 +16,7 @@
 
         "_comment_schema": "Schema Management",
         "NLP2SQL_MAX_SCHEMA_TOKENS": "8000",
+        "NLP2SQL_MAX_SCHEMA_TABLES": "20",
         "NLP2SQL_SCHEMA_CACHE_ENABLED": "true",
         "NLP2SQL_SCHEMA_REFRESH_HOURS": "24",
         "NLP2SQL_SCHEMA_TIMEOUT": "60",

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import pickle
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -34,6 +35,11 @@ logger = get_logger(__name__)
 # more tables than the budget divided by it cannot fit, so it is not worth measuring.
 _MIN_TABLE_TOKENS = 10
 
+# The most tables chosen by relevance when the schema does not fit: the default max_tables of
+# _find_relevant_tables(). Tables linked to them by a foreign key are added only when
+# NLP2SQL_MAX_SCHEMA_TABLES is above it
+_RELEVANT_TABLES = 10
+
 # Next to the schema index: the last refresh of the repository's tables is recorded in it
 _REFRESH_STATE_FILE = "refresh_state.json"
 # The schema index's metadata, where 0.2.5 and earlier recorded the last refresh
@@ -42,6 +48,29 @@ _METADATA_FILE = "schema_metadata.pkl"
 
 def _digest(text: str) -> str:
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def _linked_tables(selected: Iterable[str], all_tables: dict[str, TableInfo]) -> tuple[set[str], dict[str, set[str]]]:
+    """The tables one foreign key away from the selected ones, read from the foreign keys of ``all_tables``.
+
+    Returns the tables that a selected table references, and every linked table outside the
+    selection with the selected tables it is linked to. A foreign key to a table missing from
+    ``all_tables`` (one the schema filters exclude) links nothing.
+    """
+    chosen = set(selected)
+    parents: set[str] = set()
+    links: dict[str, set[str]] = {}
+    for table in all_tables.values():
+        for foreign_key in table.foreign_keys:
+            ref_table = foreign_key.get("ref_table")
+            if ref_table == table.name or ref_table not in all_tables:
+                continue
+            if table.name in chosen and ref_table not in chosen:
+                parents.add(ref_table)
+                links.setdefault(ref_table, set()).add(table.name)
+            elif ref_table in chosen and table.name not in chosen:
+                links.setdefault(table.name, set()).add(ref_table)
+    return parents, links
 
 
 def tables_refresh_due(database_url: str, schema_name: str) -> bool:
@@ -186,6 +215,7 @@ class SchemaManager:
             self.analyzer = analyzer
 
         self.max_schema_tokens = settings.max_schema_tokens
+        self.max_schema_tables = settings.max_schema_tables
         self.cache_enabled = settings.schema_cache_enabled
         self.refresh_interval = timedelta(hours=settings.schema_refresh_interval_hours)
 
@@ -310,7 +340,9 @@ class SchemaManager:
         """Get optimal schema context for a query."""
         max_tokens = max_tokens or self.max_schema_tokens
 
-        cache_key = f"schema_context:{query}:{database_type.value}:{max_tokens}{self._cache_suffix}"
+        cache_key = (
+            f"schema_context:{query}:{database_type.value}:{max_tokens}:{self.max_schema_tables}{self._cache_suffix}"
+        )
         if self.cache_enabled and self.cache:
             cached_context = await self.cache.get(cache_key)
             if cached_context:
@@ -343,6 +375,8 @@ class SchemaManager:
             table_details.append(table_dict)
 
         table_details = self._with_the_rest_if_it_fits(context, table_details, cached_tables)
+        if len(table_details) < len(cached_tables):
+            table_details = self._with_linked_tables(context, table_details, cached_tables)
 
         schema_context = await self.analyzer.build_context(context, table_details)
 
@@ -383,6 +417,66 @@ class SchemaManager:
         if rest and self.analyzer.fits_token_budget(context, relevant + rest):
             return relevant + rest
         return relevant
+
+    def _with_linked_tables(
+        self,
+        context: SchemaContext,
+        selected: list[dict[str, Any]],
+        all_tables: dict[str, TableInfo],
+    ) -> list[dict[str, Any]]:
+        """Add the tables one foreign key away from the selected ones, up to NLP2SQL_MAX_SCHEMA_TABLES.
+
+        For a schema that does not fit whole. A join often needs a table that no word of the
+        question names (the amounts of "revenue by store" live in order_items, which links
+        orders to products), and the relevance score cannot find it. The ranking reads only
+        the selected tables, their scores and the foreign keys of the filtered table list, so
+        a cached selection gets the same tables as a new one: first the tables a selected
+        table references, then those named after a selected table (order_items for orders),
+        by that table's score, then those linked to more selected tables, then by name. A
+        table that does not fit in the budget left by the ones before it is skipped, so no
+        selected table is ever compressed to make room.
+        """
+        scores = {table["name"]: table["relevance_score"] for table in selected}
+        if not scores or self.max_schema_tables <= _RELEVANT_TABLES or len(selected) >= self.max_schema_tables:
+            return selected
+
+        parents, links = _linked_tables(scores.keys(), all_tables)
+        candidates = sorted(
+            links,
+            key=lambda name: (
+                name not in parents,
+                -self._score_of_namesake(name, links[name], scores),
+                -len(links[name]),
+                name,
+            ),
+        )
+
+        tokens = 10 + sum(self.analyzer.table_tokens(context, table) for table in selected)  # as build_context()
+        linked_tables = []
+        for name in candidates:
+            if len(selected) + len(linked_tables) >= self.max_schema_tables:
+                break
+            table_dict = self._table_info_to_dict(all_tables[name])
+            table_tokens = self.analyzer.table_tokens(context, table_dict)
+            if tokens + table_tokens > context.max_tokens:
+                continue
+            table_dict["relevance_score"] = RELEVANCE_THRESHOLD
+            linked_tables.append(table_dict)
+            tokens += table_tokens
+        return selected + linked_tables
+
+    def _score_of_namesake(self, name: str, linked: set[str], scores: dict[str, float]) -> float:
+        """The best score of the tables in ``linked`` whose name, plural or singular, and "_" start ``name``."""
+        lowered = name.lower()
+        best = 0.0
+        for table_name in linked:
+            plural = table_name.lower()
+            # _normalize_word() cuts "es" off every plural (stores gives stor), so the name
+            # itself and the name without its last "s" count too
+            stems = {self.analyzer._normalize_word(plural), plural, plural.removesuffix("s")}
+            if any(stem and lowered.startswith(f"{stem}_") for stem in stems):
+                best = max(best, scores[table_name])
+        return best
 
     async def find_relevant_tables(
         self, query: str, database_type: DatabaseType, max_tables: int = 10
@@ -574,8 +668,9 @@ class SchemaManager:
         exact_matches = [(name, score) for name, score in table_scores.items() if score >= 1.0]
         other_matches = [(name, score) for name, score in table_scores.items() if score < 1.0]
 
-        exact_matches.sort(key=lambda x: x[1], reverse=True)
-        other_matches.sort(key=lambda x: x[1], reverse=True)
+        # Ties go by name, not by the order in which the repository listed the tables
+        exact_matches.sort(key=lambda x: (-x[1], x[0]))
+        other_matches.sort(key=lambda x: (-x[1], x[0]))
 
         # Combine: exact matches first, then others
         sorted_tables = exact_matches + other_matches

@@ -55,6 +55,9 @@ class Settings(BaseSettings):
 
     # Schema settings
     max_schema_tokens: int = Field(default=8000, validation_alias="NLP2SQL_MAX_SCHEMA_TOKENS")
+    # Most tables of a schema that does not fit whole: up to 10 relevant ones, then tables
+    # linked to them by a foreign key; 10 turns that fill off
+    max_schema_tables: int = Field(default=20, ge=10, validation_alias="NLP2SQL_MAX_SCHEMA_TABLES")
     schema_cache_enabled: bool = Field(default=True, validation_alias="NLP2SQL_SCHEMA_CACHE_ENABLED")
     schema_refresh_interval_hours: int = Field(default=24, validation_alias="NLP2SQL_SCHEMA_REFRESH_HOURS")
 

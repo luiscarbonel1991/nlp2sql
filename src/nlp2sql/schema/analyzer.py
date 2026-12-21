@@ -337,10 +337,14 @@ class SchemaAnalyzer(SchemaStrategyPort):
         """
         tokens = 10  # the database type line
         for table in tables:
-            tokens += self._estimate_tokens({"text": self._build_table_context(table, context)})
+            tokens += self.table_tokens(context, table)
             if tokens > context.max_tokens:
                 return False
         return True
+
+    def table_tokens(self, context: SchemaContext, table: dict[str, Any]) -> int:
+        """Tokens that build_context() counts for this table written in full."""
+        return self._estimate_tokens({"text": self._build_table_context(table, context)})
 
     def _estimate_tokens(self, element: Dict[str, Any]) -> int:
         """Estimate token count for an element."""
