@@ -440,14 +440,15 @@ class SchemaManager:
         Relevance decides what to leave out when something has to be left out. A question
         often needs a table it does not name ("revenue" lives in order_items), and the score
         of that table is low; on a schema that fits whole, dropping it only hides from the
-        model what it needs. The relevant tables stay first.
+        model what it needs. The relevant tables stay first, and the others follow by name,
+        whatever order the repository lists them in.
         """
         if len(all_tables) * _MIN_TABLE_TOKENS > context.max_tokens:
             return relevant
 
         already = {table["name"] for table in relevant}
         rest = []
-        for name, table_info in all_tables.items():
+        for name, table_info in sorted(all_tables.items()):
             if name not in already:
                 table_dict = self._table_info_to_dict(table_info)
                 table_dict["relevance_score"] = RELEVANCE_THRESHOLD

@@ -114,13 +114,14 @@ async def test_the_relevant_tables_the_intent_plan_and_the_suggestions_do_not_ch
 
 
 @pytest.mark.asyncio
-async def test_a_schema_that_fits_is_sent_whole_in_the_order_of_the_repository(warning: MagicMock) -> None:
-    tables = sorted(_coffee_chain(), key=lambda table: table.name)
+async def test_a_schema_that_fits_is_sent_whole_by_name(warning: MagicMock) -> None:
+    """No table scores 0.2, so none comes first, and the fallback does not change that."""
+    tables = _coffee_chain()
     manager = _manager(tables)
 
     sent = _tables_in(await manager.get_optimal_schema_context(BARISTAS, PG))
 
-    assert sent == [table.name for table in tables]
+    assert sent == sorted(table.name for table in tables)
     assert _tables_of_the_fallback_warnings(warning) == []
 
 

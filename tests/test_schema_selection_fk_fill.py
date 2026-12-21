@@ -358,7 +358,7 @@ WHOLE_SCHEMA_CONTEXTS = {
         "10a140ee1c782eeda6a307efd251363c6733b13f0febc1961b9bd7c37864c6d8",
     ),
     # 0.2.5: orders first, "us" found inside "status" and "customer_id". No table scores 0.2
-    # now, so the schema is sent in the order of the repository
+    # now, so the schema is sent by name
     "What is the average hourly rate of the baristas who still work with us?": (
         "customers employees order_items orders product_categories products reviews stores",
         "2e9cf3fc3999b95b420b0fe2b2cb22d50c2e51040c9605fa2f0b4cb3c6e2f722",
@@ -418,6 +418,24 @@ async def test_a_schema_that_fits_gets_the_whole_schema_context(question: str) -
     tables, digest = WHOLE_SCHEMA_CONTEXTS[question]
     assert " ".join(_tables_in(context)) == tables
     assert hashlib.sha256(context.encode()).hexdigest() == digest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", sorted(WHOLE_SCHEMA_CONTEXTS))
+async def test_the_order_of_the_repository_does_not_change_a_schema_sent_whole(question: str) -> None:
+    """The tables after the relevant ones go by name, as PostgreSQL and MySQL 8.4 list them.
+
+    MariaDB lists orders before order_items, and a custom repository can list them in any order.
+    """
+    tables = _coffee_chain()
+    orders = [tables, tables[::-1], tables[3:] + tables[:3], tables[1::2] + tables[::2]]
+
+    digests = set()
+    for listed in orders:
+        context = await _manager(listed).get_optimal_schema_context(question, PG)
+        digests.add(hashlib.sha256(context.encode()).hexdigest())
+
+    assert digests == {WHOLE_SCHEMA_CONTEXTS[question][1]}
 
 
 # ── The setting ────────────────────────────────────────────────────────────
