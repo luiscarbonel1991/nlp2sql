@@ -113,8 +113,12 @@ class TablesRepository(SchemaRepositoryPort):
         self.schema_name = "public"
         self.tables = list(tables)
         self.refreshes = 0
+        # Set when the database cannot be reached
+        self.unreachable = False
 
     async def get_tables(self, schema_name: str | None = None) -> list[TableInfo]:
+        if self.unreachable:
+            raise RuntimeError("catalog query timed out")
         return list(self.tables)
 
     async def get_table_info(self, table_name: str, schema_name: str | None = None) -> TableInfo:
@@ -497,6 +501,52 @@ async def test_a_schema_index_given_to_the_manager_is_not_synced_and_embeds_no_t
     assert embeddings.calls == []
     assert index.index.ntotal == 20 * 4
     assert await _calls_per_question(manager, embeddings) == [[[question]] for question in QUESTIONS]
+
+
+# ── Tables that cannot be read ────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_cannot_read_the_tables_uses_the_index_on_disk(
+    index_dir: Path, warnings_logged: pytest.LogCaptureFixture
+) -> None:
+    # As before 0.2.6, a start with a schema index needs no database: a catalog query that
+    # times out does not fail it
+    await _started(_tables(20))
+    embeddings = CountingEmbeddings()
+    manager = _manager(_tables(22), embeddings)
+    manager.repository.unreachable = True
+
+    await manager.initialize(PG)
+
+    assert embeddings.calls == []
+    assert manager.embedding_manager.index.ntotal == 20 * 4
+    assert any("Failed to read the tables" in message for message in _warnings(warnings_logged))
+
+    # Without an index to start with, the error is raised
+    shutil.rmtree(index_dir)
+    manager = _manager(_tables(22), CountingEmbeddings())
+    manager.repository.unreachable = True
+    with pytest.raises(SchemaException, match="catalog query timed out"):
+        await manager.initialize(PG)
+
+
+@pytest.mark.usefixtures("isolated_caches")
+@pytest.mark.asyncio
+async def test_a_refresh_that_cannot_read_the_tables_keeps_the_index(
+    warnings_logged: pytest.LogCaptureFixture,
+) -> None:
+    manager = await _started(_tables(20))
+    embeddings = CountingEmbeddings()
+    manager.embedding_manager.embedding_provider = embeddings
+    manager.repository.tables = _tables(22)
+    manager.repository.unreachable = True
+
+    await manager.refresh_schema()
+
+    assert embeddings.calls == []
+    assert manager.embedding_manager.index.ntotal == 20 * 4
+    assert any("Failed to read the tables" in message for message in _warnings(warnings_logged))
 
 
 # ── refresh_schema() ───────────────────────────────────────────────────────
