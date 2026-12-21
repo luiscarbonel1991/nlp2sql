@@ -22,12 +22,18 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from ..core.row_limit import check_max_rows, cut_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
-from ..core.statement_timeout import client_timeout_error, statement_timeout_error
+from ..core.statement_timeout import (
+    client_timeout_error,
+    schema_limit_error,
+    schema_timeout_error,
+    statement_timeout_error,
+)
 from ..exceptions import ConfigurationException, SchemaException, SchemaNotFoundException, SecurityException
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
 from ._tables_cache import TablesCacheMixin
+from ._timeouts import connect_timeout, schema_timeout
 
 if TYPE_CHECKING:
     from pymysql.connections import Connection
@@ -59,6 +65,19 @@ DATABASE_ACCESS_DENIED = 1044  # ER_DBACCESS_DENIED_ERROR
 STATEMENT_TIMEOUT_ERRORS = frozenset({3024, 1969})  # ER_QUERY_TIMEOUT, ER_STATEMENT_TIMEOUT
 # PyMySQL's error when the connection breaks or, with "(timed out)", when read_timeout passed
 SERVER_LOST = 2013  # CR_SERVER_LOST
+# lock_wait_timeout stopped a statement that waited for a metadata lock, such as a schema read
+# behind ALTER TABLE
+LOCK_WAIT_TIMEOUT = 1205  # ER_LOCK_WAIT_TIMEOUT
+# The limits that stop a schema read, named in its error when nlp2sql did not set them (#164)
+SERVER_LIMITS = {
+    LOCK_WAIT_TIMEOUT: "the server's lock_wait_timeout",
+    3024: "the server's max_execution_time",
+    1969: "the server's max_statement_time",
+}
+# MySQL's largest max_execution_time, in milliseconds, and the largest lock_wait_timeout of
+# both servers, in seconds
+MAX_EXECUTION_TIME_MS = 4_294_967_295
+MAX_LOCK_WAIT_TIMEOUT = 31_536_000
 # The server's own databases, not offered when a schema name is wrong
 SYSTEM_DATABASES = frozenset({"information_schema", "mysql", "performance_schema", "sys"})
 
@@ -198,6 +217,18 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         self.schema_name = url_database if schema_name in (None, "", DEFAULT_SCHEMA_NAME) else schema_name
         if not self.schema_name:
             raise ConfigurationException("The MySQL URL names no database: mysql://user:password@host:3306/database")
+        # NLP2SQL_CONNECT_TIMEOUT, unless the URL sets one; with 0 PyMySQL's own, 10 s, applies
+        seconds = connect_timeout()
+        if seconds and "connect_timeout" not in self._connection_params:
+            self._connection_params["connect_timeout"] = seconds
+        # NLP2SQL_SCHEMA_TIMEOUT, 0 for none. A schema read's connection also stops waiting a
+        # little after it, unless the URL sets read_timeout: PyMySQL reads the server's greeting
+        # with read_timeout too, so a server that accepts the connection and never answers
+        # does not hang it
+        self._schema_timeout = schema_timeout()
+        self._schema_read_timeout: int | None = None
+        if self._schema_timeout and "read_timeout" not in self._connection_params:
+            self._schema_read_timeout = self._schema_timeout + CLIENT_TIMEOUT_MARGIN_SECONDS
         self._initialized = False
         self._cache_dir: Path | None = None
         self._server_version = ""
@@ -227,13 +258,67 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             client_flag=0,
         )
 
-    def _execute_query(self, query: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
-        """Run one metadata query on its own connection."""
-        conn = self._get_connection()
+    def _execute_query(
+        self, query: str, params: Sequence[Any] | None = None, *, schema_read: bool = True
+    ) -> list[dict[str, Any]]:
+        """Run one metadata query on its own connection.
+
+        A schema read (the default) runs under NLP2SQL_SCHEMA_TIMEOUT; the sample rows of a
+        table are not one.
+        """
+        conn = self._get_connection(read_timeout=self._schema_read_timeout if schema_read else None)
+        limits = self._schema_read_limits() if schema_read else []
         try:
+            if limits:
+                self._fetch(conn, f"SET SESSION {', '.join(limits)}")
             return self._fetch(conn, query, params)
+        except Exception as e:
+            schema_error = self._schema_read_error(e, limits_set=bool(limits)) if schema_read else None
+            if schema_error is None:
+                raise
+            raise schema_error from e
         finally:
             conn.close()
+
+    def _schema_read_limits(self) -> list[str]:
+        """The session variables that stop a schema read at NLP2SQL_SCHEMA_TIMEOUT.
+
+        None before initialize(), which learns whether the server is MySQL or MariaDB, and
+        none for a timeout of 0. The statement limit stops the read, waits for a metadata
+        lock included, with an error. lock_wait_timeout (the servers' defaults are a year on
+        MySQL and a day on MariaDB) is only a backstop, 5 s later: when it ended a lock wait
+        first, the servers read the catalog without the locked table and said nothing.
+        Measured with a 2 s limit, MySQL 8.4 gave the table 4294967295 rows and a size of 0,
+        and MariaDB 11.4 gave it no columns, after 12 s.
+        """
+        seconds = self._schema_timeout
+        if not (seconds and self._initialized):
+            return []
+        if self._is_mariadb:
+            statement_limit = f"max_statement_time = {seconds}"
+        else:
+            statement_limit = f"max_execution_time = {min(seconds * 1000, MAX_EXECUTION_TIME_MS)}"
+        lock_wait = min(seconds + CLIENT_TIMEOUT_MARGIN_SECONDS, MAX_LOCK_WAIT_TIMEOUT)
+        return [f"lock_wait_timeout = {lock_wait}", statement_limit]
+
+    def _schema_read_error(self, error: Exception, *, limits_set: bool) -> SchemaException | None:
+        """The error of a schema read that a time limit stopped, None for any other ``error``.
+
+        It names NLP2SQL_SCHEMA_TIMEOUT only when nlp2sql set the limit (``limits_set``, or
+        the read_timeout it chose), else the server's or the URL's limit.
+        """
+        code, words = _error_code(error), str(error)
+        if code in SERVER_LIMITS:
+            if limits_set:
+                return SchemaException(schema_timeout_error(self._schema_timeout, words))
+            return SchemaException(schema_limit_error(SERVER_LIMITS[code], words))
+        if code == SERVER_LOST and "(timed out)" in words and self._initialized:
+            if self._schema_read_timeout is not None:
+                return SchemaException(
+                    schema_timeout_error(self._schema_timeout, words, waited_seconds=self._schema_read_timeout)
+                )
+            return SchemaException(schema_limit_error("the read_timeout of the URL", words))
+        return None
 
     @staticmethod
     def _fetch(conn: Connection, query: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
@@ -294,7 +379,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
     def _available_schemas(self) -> list[str]:
         """The databases this user can see, but the server's own, on a connection that names none."""
-        conn = self._get_connection(name_database=False)
+        conn = self._get_connection(read_timeout=self._schema_read_timeout, name_database=False)
         try:
             rows = self._fetch(conn, "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
         finally:
@@ -392,7 +477,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         # Names are quoted here; the row count is sent as a parameter
         query = f"SELECT * FROM {_quote_name(self.schema_name)}.{_quote_name(table_name)} LIMIT %s"  # noqa: S608
         try:
-            return await asyncio.to_thread(self._execute_query, query, (int(limit),))
+            return await asyncio.to_thread(self._execute_query, query, (int(limit),), schema_read=False)
         except Exception as e:
             logger.error("Failed to get sample data", table=table_name, error=str(e))
             raise SchemaException(f"Failed to get sample data: {e!s}") from e
@@ -418,12 +503,14 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
         The number of queries does not grow with the number of tables.
         """
-        conn = self._get_connection()
+        conn = self._get_connection(read_timeout=self._schema_read_timeout)
+        limits = self._schema_read_limits()
         try:
-            if not self._is_mariadb:
-                # MySQL 8 answers TABLE_ROWS and the sizes from statistics it caches for a
-                # day by default; 0 reads them from the storage engine
-                self._fetch(conn, "SET SESSION information_schema_stats_expiry = 0")
+            # MySQL 8 answers TABLE_ROWS and the sizes from statistics it caches for a day by
+            # default; 0 reads them from the storage engine
+            session = limits if self._is_mariadb else ["information_schema_stats_expiry = 0", *limits]
+            if session:
+                self._fetch(conn, f"SET SESSION {', '.join(session)}")
 
             table_rows = self._fetch(conn, *self._tables_query(schema, names, pattern))
             if not table_rows:
@@ -436,6 +523,11 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             column_rows = self._fetch(conn, *self._columns_query(schema, narrow))
             index_rows = self._fetch(conn, *self._indexes_query(schema, narrow))
             foreign_key_rows = self._fetch(conn, *self._foreign_keys_query(schema, narrow))
+        except Exception as e:
+            schema_error = self._schema_read_error(e, limits_set=bool(limits))
+            if schema_error is None:
+                raise
+            raise schema_error from e
         finally:
             conn.close()
 
