@@ -26,6 +26,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import faiss
@@ -862,6 +863,32 @@ async def test_a_directory_that_is_not_writable_is_not_synced_and_nothing_is_emb
     finally:
         index_dir.chmod(0o755)
     assert _files(index_dir) == files
+
+
+@pytest.mark.asyncio
+async def test_a_disk_without_room_for_the_save_is_not_synced_and_nothing_is_embedded(
+    index_dir: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture
+) -> None:
+    # The save writes a copy of both files before replacing them: with a full disk, the
+    # change embedded at each start was thrown away at each start
+    await _started(_tables(20))
+    files = _files(index_dir)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(total=2**40, used=2**40, free=4096))
+
+    embeddings = CountingEmbeddings()
+    manager = await _started(_tables(22), embeddings)
+
+    assert embeddings.calls == []
+    assert manager.embedding_manager.index.ntotal == 20 * 4
+    assert any("Too little free space" in message for message in _warnings(warnings_logged))
+    assert await _calls_per_question(manager, embeddings) == [[[question]] for question in QUESTIONS]
+    assert _files(index_dir) == files
+
+    # With room for it, the next start embeds the two tables
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(total=2**40, used=0, free=2**40))
+    embeddings = CountingEmbeddings()
+    await _started(_tables(22), embeddings)
+    assert [len(texts) for texts in embeddings.calls] == [2 * 4]
 
 
 @pytest.mark.asyncio

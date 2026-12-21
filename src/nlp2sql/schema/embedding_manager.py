@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import pickle
+import shutil
 import tempfile
 import threading
 import time
@@ -410,12 +411,13 @@ class SchemaEmbeddingManager:
         their TF-IDF), nothing is encoded or written.
 
         The index is left as it is, with a warning, when ``elements`` is empty, when its
-        directory is not writable (checked before anything is encoded), and when the provider
-        returns no vectors or another number of them. An error of the provider is raised,
-        with the index left as it was. The new index is built and saved in a thread, then
-        takes the place of the old one; when it cannot be saved, it is still used, with a
-        warning, and the next start embeds the change again. When another process is saving
-        the directory at the same time, this one does not save (see replace_files()).
+        directory is not writable or has too little free space for the save (checked before
+        anything is encoded), and when the provider returns no vectors or another number of
+        them. An error of the provider is raised, with the index left as it was. The new index
+        is built and saved in a thread, then takes the place of the old one; when it cannot be
+        saved, it is still used, with a warning, and the next start embeds the change again.
+        When another process is saving the directory at the same time, this one does not
+        save (see replace_files()).
         """
         if self.embedding_provider is None or self.index is None:
             return
@@ -436,13 +438,7 @@ class SchemaEmbeddingManager:
             stored.setdefault(self.id_to_schema[idx]["description"], idx)
         missing = list(dict.fromkeys(description for _, _, description in wanted if description not in stored))
 
-        if not self._directory_is_writable():
-            logger.warning(
-                "Schema index directory is not writable: the index is not updated, and the tables "
-                "it holds no vector for are matched by their text",
-                path=str(self.index_path),
-                texts_not_embedded=len(missing),
-            )
+        if not self._can_save(len(wanted), len(missing)):
             return
 
         vectors = None
@@ -524,6 +520,32 @@ class SchemaEmbeddingManager:
                 return False
         return True
 
+    def _can_save(self, elements: int, texts: int) -> bool:
+        """Whether an index of ``elements`` can be saved: its directory is writable, with room for it.
+
+        When it cannot, a warning says so, with the number of ``texts`` that are then not embedded.
+        """
+        if not self._directory_is_writable():
+            logger.warning(
+                "Schema index directory is not writable: the index is not updated, and the tables "
+                "it holds no vector for are matched by their text",
+                path=str(self.index_path),
+                texts_not_embedded=texts,
+            )
+            return False
+        free, needed = self._free_space(), self._space_to_save(elements)
+        if free is not None and free < needed:
+            logger.warning(
+                "Too little free space to save the schema index: the index is not updated, and the "
+                "tables it holds no vector for are matched by their text",
+                path=str(self.index_path),
+                free_bytes=free,
+                needed_bytes=needed,
+                texts_not_embedded=texts,
+            )
+            return False
+        return True
+
     def _directory_is_writable(self) -> bool:
         """Whether a file can be created in the index directory (one is, and deleted at once)."""
         try:
@@ -532,6 +554,25 @@ class SchemaEmbeddingManager:
         except OSError:
             return False
         return True
+
+    def _free_space(self) -> int | None:
+        """The free space of the index directory's disk, in bytes, or None when it cannot be read."""
+        try:
+            return shutil.disk_usage(self.index_path).free
+        except OSError:
+            return None
+
+    def _space_to_save(self, elements: int) -> int:
+        """About the disk space a save of an index of ``elements`` needs, in bytes.
+
+        Its temporary files are written whole before the old files are replaced: the vectors,
+        4 bytes per dimension, and a metadata file taken to be the size of the current one.
+        """
+        try:
+            metadata = (self.index_path / _METADATA_FILE).stat().st_size
+        except OSError:
+            metadata = 0
+        return elements * self.embedding_dim * 4 + metadata
 
     def _build_and_save(self, plan: _SyncPlan) -> tuple[_IndexState, Exception | None]:
         """Build the index of ``plan.wanted`` and save it, without changing this manager.
