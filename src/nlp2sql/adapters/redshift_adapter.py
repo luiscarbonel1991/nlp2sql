@@ -135,9 +135,10 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
     async def _detect_system_views(self) -> None:
         """Auto-detect which system views are available for this connection.
 
-        Fallback chain: svv_tables → svv_all_tables → information_schema. After a probe that a
-        time limit stopped only information_schema is tried, and if it lists no table either
-        the limit's error is raised.
+        Fallback chain: svv_tables → svv_all_tables → information_schema, after an error or an
+        empty result. A probe that a time limit stopped raises the limit's error instead:
+        information_schema lists no table of an external or datashare schema, so reading it in
+        place of the system views could leave tables out with no error.
         """
         probes = [
             {
@@ -172,13 +173,7 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             },
         ]
 
-        # The error of the last probe that a time limit stopped
-        timeout: SchemaException | None = None
         for probe in probes:
-            information_schema = probe["table_view"] == "information_schema.tables"
-            if timeout and not information_schema:
-                # svv_all_tables lists what svv_tables does, and more: it is no faster to read
-                continue
             try:
                 row = await asyncio.to_thread(self._execute_query_one, probe["query"], (self.schema_name,))
                 if row and row["cnt"] > 0:
@@ -195,17 +190,13 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
                     )
                     return
             except SchemaException as e:
-                # A time limit stopped the probe: the system views can be slow to read (svv_tables
-                # covers external schemas too), so information_schema is tried, once
-                logger.warning("Probe stopped by a time limit", view=probe["table_view"], error=str(e))
-                timeout = e
+                # A time limit stopped the probe. svv_all_tables lists what svv_tables does, and
+                # more, so it would stop at the same limit, and information_schema could give
+                # fewer tables with no error: the limit's error is raised
+                raise SchemaException(f"Database initialization failed: {e!s}") from e
             except Exception as e:
                 logger.debug("Probe failed", view=probe["table_view"], error=str(e))
 
-        if timeout is not None:
-            # information_schema lists no table of an external or datashare schema: the tables
-            # may be there, unread, and reading them again would stop at the same limit
-            raise SchemaException(f"Database initialization failed: {timeout!s}") from timeout
         logger.warning(
             "All schema discovery probes returned 0 tables",
             schema=self.schema_name,

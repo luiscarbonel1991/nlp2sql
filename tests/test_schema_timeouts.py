@@ -519,42 +519,57 @@ def _probes(fake: FakePostgres) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_redshift_probe_stopped_by_the_limit_goes_to_information_schema(warehouse: FakePostgres) -> None:
-    warehouse.errors["FROM svv_tables"] = FakeServerError("57014", STATEMENT_TIMEOUT)
+@pytest.mark.parametrize(
+    ("words", "seconds_per_call"),
+    [(STATEMENT_TIMEOUT, 0.0), (CANCELED, 61.0)],
+    ids=["postgres-words", "redshift-words"],
+)
+async def test_a_redshift_probe_stopped_by_the_limit_fails_initialize(
+    warehouse: FakePostgres, monkeypatch: pytest.MonkeyPatch, words: str, seconds_per_call: float
+) -> None:
+    # information_schema lists tables here, but none of an external or datashare schema:
+    # read in place of svv_tables, it could leave tables out with no error
+    monkeypatch.setattr("nlp2sql.adapters.redshift_adapter.time", _clock(seconds_per_call))
+    warehouse.errors["FROM svv_tables"] = FakeServerError("57014", words)
     repository = RedshiftRepository(REDSHIFT_URL)
 
-    await repository.initialize()
+    with pytest.raises(SchemaException) as raised:
+        await repository.initialize()
 
-    # svv_all_tables lists what svv_tables does, and more: it is not tried
-    assert _probes(warehouse) == ["svv_tables", "information_schema.tables"]
-    assert repository._table_view == "information_schema.tables"
+    assert str(raised.value) == (
+        "Database initialization failed: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): "
+        f"{words}. {ADVICE}"
+    )
+    assert isinstance(raised.value.__cause__, SchemaException)
+    # svv_all_tables lists what svv_tables does, and more: it would stop at the same limit
+    assert _probes(warehouse) == ["svv_tables"]
+    assert not repository._initialized
 
 
 @pytest.mark.asyncio
-async def test_a_redshift_catalog_the_limit_stops_twice_fails(warehouse: FakePostgres) -> None:
-    warehouse.errors = {
-        "FROM svv_tables": FakeServerError("57014", STATEMENT_TIMEOUT),
-        "FROM information_schema.tables": FakeServerError("57014", STATEMENT_TIMEOUT),
-    }
+async def test_a_redshift_probe_stopped_by_a_limit_nlp2sql_did_not_set_fails_initialize(
+    warehouse: FakePostgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # NLP2SQL_SCHEMA_TIMEOUT=0: nlp2sql sets no limit, and the role's own stops the probe
+    monkeypatch.setattr(settings, "schema_timeout", 0)
+    warehouse.errors["FROM svv_tables"] = FakeServerError("57014", STATEMENT_TIMEOUT)
 
     with pytest.raises(SchemaException) as raised:
         await RedshiftRepository(REDSHIFT_URL).initialize()
 
+    assert not [statement for statement in warehouse.statements if "SET" in statement]
     assert str(raised.value) == (
-        "Database initialization failed: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): "
-        f"{STATEMENT_TIMEOUT}. {ADVICE}"
+        "Database initialization failed: reading the schema stopped at a statement_timeout of the server, "
+        f"the database, the role or the connection (not set by nlp2sql): {STATEMENT_TIMEOUT}"
     )
-    assert _probes(warehouse) == ["svv_tables", "information_schema.tables"]
+    assert _probes(warehouse) == ["svv_tables"]
 
 
 @pytest.mark.asyncio
-async def test_a_redshift_probe_stopped_by_the_limit_with_no_table_in_information_schema_fails(
+async def test_a_redshift_probe_stopped_by_the_limit_fails_connect(
     monkeypatch: pytest.MonkeyPatch, caches: Path
 ) -> None:
-    # information_schema lists no table of an external or datashare schema: the tables are
-    # unread, not missing. The error was that the schema has no tables, after svv_tables was
-    # read a second time and information_schema in its place
-    fake = FakePostgres(rows=[{**CATALOG_ROW, "cnt": 0}])
+    fake = FakePostgres(rows=[CATALOG_ROW])
     fake.errors["svv_tables"] = FakeServerError("57014", STATEMENT_TIMEOUT)
     monkeypatch.setattr(psycopg2, "connect", fake.connect)
 
@@ -567,8 +582,24 @@ async def test_a_redshift_probe_stopped_by_the_limit_with_no_table_in_informatio
         "Service initialization failed: Database initialization failed: reading the schema stopped after 60 s "
         f"(NLP2SQL_SCHEMA_TIMEOUT): {STATEMENT_TIMEOUT}. {ADVICE}"
     )
-    assert _probes(fake) == ["svv_tables", "information_schema.tables"]
+    assert _probes(fake) == ["svv_tables"]
     assert not [statement for statement in fake.statements if "LEFT JOIN" in statement]
+
+
+@pytest.mark.asyncio
+async def test_a_redshift_probe_that_fails_another_way_still_falls_through(
+    warehouse: FakePostgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Redshift's words before the limit are another user's cancel, not the limit: as in 0.2.5,
+    # the next view is tried
+    monkeypatch.setattr("nlp2sql.adapters.redshift_adapter.time", _clock(1.0))
+    warehouse.errors["FROM svv_tables"] = FakeServerError("57014", CANCELED)
+    repository = RedshiftRepository(REDSHIFT_URL)
+
+    await repository.initialize()
+
+    assert _probes(warehouse) == ["svv_tables", "svv_all_tables"]
+    assert repository._table_view == "svv_all_tables"
 
 
 @pytest.mark.asyncio
