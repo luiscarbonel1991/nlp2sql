@@ -10,6 +10,7 @@ run the same rules against the servers; tests/test_mysql_repository.py has MySQL
 """
 
 import asyncio
+import itertools
 import re
 import socket
 import time
@@ -80,6 +81,14 @@ class FakeServerError(Exception):
 
 STATEMENT_TIMEOUT = "canceling statement due to statement timeout"
 LOCK_TIMEOUT = "canceling statement due to lock timeout"
+# What Redshift says when its statement_timeout stops a query, and when another user cancels it
+CANCELED = "Query (150) canceled on user's request"
+
+
+def _clock(seconds_per_call: float) -> SimpleNamespace:
+    """A time module whose monotonic() moves ``seconds_per_call`` at each call: each read takes that long."""
+    ticks = itertools.count(step=seconds_per_call)
+    return SimpleNamespace(monotonic=lambda: next(ticks), time=time.time)
 
 
 @pytest.fixture(autouse=True)
@@ -506,3 +515,79 @@ async def test_a_redshift_catalog_the_limit_stops_twice_fails(warehouse: FakePos
         f"{STATEMENT_TIMEOUT}. {ADVICE}"
     )
     assert _probes(warehouse) == ["svv_tables", "information_schema.tables"]
+
+
+@pytest.mark.asyncio
+async def test_a_redshift_probe_stopped_by_the_limit_with_no_table_in_information_schema_fails(
+    monkeypatch: pytest.MonkeyPatch, caches: Path
+) -> None:
+    # information_schema lists no table of an external or datashare schema: the tables are
+    # unread, not missing. The error was that the schema has no tables, after svv_tables was
+    # read a second time and information_schema in its place
+    fake = FakePostgres(rows=[{**CATALOG_ROW, "cnt": 0}])
+    fake.errors["svv_tables"] = FakeServerError("57014", STATEMENT_TIMEOUT)
+    monkeypatch.setattr(psycopg2, "connect", fake.connect)
+
+    with pytest.raises(QueryGenerationException) as raised:
+        await create_and_initialize_service(
+            REDSHIFT_URL, ai_provider=MockAIProvider(), embedding_provider=MockEmbeddingProvider()
+        )
+
+    assert str(raised.value) == (
+        "Service initialization failed: Database initialization failed: reading the schema stopped after 60 s "
+        f"(NLP2SQL_SCHEMA_TIMEOUT): {STATEMENT_TIMEOUT}. {ADVICE}"
+    )
+    assert _probes(fake) == ["svv_tables", "information_schema.tables"]
+    assert not [statement for statement in fake.statements if "LEFT JOIN" in statement]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("words", "seconds_per_call"),
+    [(STATEMENT_TIMEOUT, 0.0), (CANCELED, 61.0)],
+    ids=["postgres-words", "redshift-words"],
+)
+async def test_a_redshift_read_of_the_tables_stopped_by_the_limit_is_not_read_from_information_schema(
+    warehouse: FakePostgres, monkeypatch: pytest.MonkeyPatch, words: str, seconds_per_call: float
+) -> None:
+    repository = RedshiftRepository(REDSHIFT_URL)
+    await repository.initialize()
+    assert repository._table_view == "svv_tables"
+    # Redshift's words count as the limit's when the read lasted the limit
+    monkeypatch.setattr("nlp2sql.adapters.redshift_adapter.time", _clock(seconds_per_call))
+    warehouse.errors["svv_tables"] = FakeServerError("57014", words)
+
+    with pytest.raises(SchemaException) as raised:
+        await repository.get_tables(force_refresh=True)
+
+    assert str(raised.value) == (
+        f"Failed to get tables: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): {words}. {ADVICE}"
+    )
+    # information_schema lists no external table: read in place of svv_tables, it would hide
+    # the error behind fewer tables, cached for a day
+    assert not [statement for statement in warehouse.statements if "FROM information_schema.tables t" in statement]
+    assert not repository._tables_cache_file("public").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds_per_call", "error"),
+    [
+        (61.0, f"reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): {CANCELED}. {ADVICE}"),
+        # A cancel before the limit is another user's: its words, as before
+        (1.0, f"{CANCELED}\n"),
+    ],
+    ids=["at-the-limit", "before-the-limit"],
+)
+async def test_a_redshift_table_read_canceled_names_the_limit_only_at_the_limit(
+    warehouse: FakePostgres, monkeypatch: pytest.MonkeyPatch, seconds_per_call: float, error: str
+) -> None:
+    repository = RedshiftRepository(REDSHIFT_URL)
+    await repository.initialize()
+    monkeypatch.setattr("nlp2sql.adapters.redshift_adapter.time", _clock(seconds_per_call))
+    warehouse.errors["svv_tables"] = FakeServerError("57014", CANCELED)
+
+    with pytest.raises(SchemaException) as raised:
+        await repository.get_table_info("orders")
+
+    assert str(raised.value) == f"Failed to get table info: {error}"

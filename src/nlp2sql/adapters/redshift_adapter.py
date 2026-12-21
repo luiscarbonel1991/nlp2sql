@@ -135,7 +135,9 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
     async def _detect_system_views(self) -> None:
         """Auto-detect which system views are available for this connection.
 
-        Fallback chain: svv_tables → svv_all_tables → information_schema
+        Fallback chain: svv_tables → svv_all_tables → information_schema. After a probe that a
+        time limit stopped only information_schema is tried, and if it lists no table either
+        the limit's error is raised.
         """
         probes = [
             {
@@ -170,10 +172,11 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             },
         ]
 
-        timed_out = False
+        # The error of the last probe that a time limit stopped
+        timeout: SchemaException | None = None
         for probe in probes:
             information_schema = probe["table_view"] == "information_schema.tables"
-            if timed_out and not information_schema:
+            if timeout and not information_schema:
                 # svv_all_tables lists what svv_tables does, and more: it is no faster to read
                 continue
             try:
@@ -193,14 +196,16 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
                     return
             except SchemaException as e:
                 # A time limit stopped the probe: the system views can be slow to read (svv_tables
-                # covers external schemas too), information_schema is tried once, then it fails
-                if information_schema:
-                    raise SchemaException(f"Database initialization failed: {e!s}") from e
+                # covers external schemas too), so information_schema is tried, once
                 logger.warning("Probe stopped by a time limit", view=probe["table_view"], error=str(e))
-                timed_out = True
+                timeout = e
             except Exception as e:
                 logger.debug("Probe failed", view=probe["table_view"], error=str(e))
 
+        if timeout is not None:
+            # information_schema lists no table of an external or datashare schema: the tables
+            # may be there, unread, and reading them again would stop at the same limit
+            raise SchemaException(f"Database initialization failed: {timeout!s}") from timeout
         logger.warning(
             "All schema discovery probes returned 0 tables",
             schema=self.schema_name,
@@ -368,6 +373,11 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             logger.info("Bulk query completed", rows=len(rows), elapsed_ms=elapsed_ms)
             return self._process_bulk_rows(rows)
 
+        except SchemaException as e:
+            # A time limit stopped the read. information_schema is not read in its place: it
+            # lists no external table, so it would hide the error behind fewer tables, or none
+            logger.error("Bulk query stopped by a time limit", error=str(e))
+            raise SchemaException(f"Failed to get tables: {e!s}") from e
         except Exception as e:
             if self._table_view != "information_schema.tables":
                 logger.warning(
