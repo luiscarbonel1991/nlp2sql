@@ -60,6 +60,7 @@ CATALOG_ROW = {
     "column_comment": None,
     "referenced_table": "users",
     "referenced_column": "id",
+    "referenced_schema": "sales",
     "constraint_name": "orders_user_fk",
     "index_name": "orders_pkey",
     "columns": ["id"],

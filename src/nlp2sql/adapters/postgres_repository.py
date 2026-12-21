@@ -34,7 +34,8 @@ logger = get_logger(__name__)
 
 # Cache configuration
 # v2: pg_catalog queries (Issue #32); v2.1: row_count is estimated rows; v2.2: size_bytes is
-# estimated from relpages (#164)
+# estimated from relpages (#164), and foreign keys name the schema of the referenced table,
+# without the copies made for partitions (#159)
 SCHEMA_CACHE_VERSION = "2.2"
 
 # row_count is the planner's estimate, pg_class.reltuples: kept current by autovacuum and
@@ -387,17 +388,30 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                 a.attname AS column_name,
                 refc.relname AS ref_table,
                 refa.attname AS ref_column,
-                con.conname AS constraint_name
+                con.conname AS constraint_name,
+                refn.nspname AS ref_schema
             FROM pg_constraint con
             JOIN pg_class c ON c.oid = con.conrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_class refc ON refc.oid = con.confrelid
+            JOIN pg_namespace refn ON refn.oid = refc.relnamespace
             CROSS JOIN LATERAL unnest(con.conkey, con.confkey)
                 WITH ORDINALITY AS k(attnum, refattnum, ordinality)
             JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
             JOIN pg_attribute refa ON refa.attrelid = con.confrelid AND refa.attnum = k.refattnum
             WHERE n.nspname = %(schema)s
             AND con.contype = 'f'
+            -- PostgreSQL 12+ copies a foreign key to a partitioned table for each partition,
+            -- under another name: only the key to the partitioned table is read
+            AND NOT EXISTS (
+                SELECT 1
+                FROM pg_inherits inh
+                JOIN pg_constraint parent_key ON parent_key.confrelid = inh.inhparent
+                WHERE inh.inhrelid = con.confrelid
+                AND parent_key.conrelid = con.conrelid
+                AND parent_key.contype = 'f'
+                AND parent_key.conkey = con.conkey
+            )
         )
         SELECT
             t.table_name,
@@ -418,7 +432,8 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             fk.column_name as fk_column,
             fk.ref_table,
             fk.ref_column,
-            fk.constraint_name as fk_constraint
+            fk.constraint_name as fk_constraint,
+            fk.ref_schema
         FROM table_info t
         LEFT JOIN columns_info c ON t.table_name = c.table_name
         LEFT JOIN primary_keys pk ON t.table_name = pk.table_name
@@ -484,6 +499,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                                 "ref_table": row["ref_table"],
                                 "ref_column": row["ref_column"],
                                 "constraint_name": fk_constraint,
+                                "ref_schema": row["ref_schema"],
                             }
                         )
 
@@ -806,17 +822,29 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             a.attname AS column_name,
             refc.relname AS referenced_table,
             refa.attname AS referenced_column,
-            con.conname AS constraint_name
+            con.conname AS constraint_name,
+            refn.nspname AS referenced_schema
         FROM pg_constraint con
         JOIN pg_class c ON c.oid = con.conrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_class refc ON refc.oid = con.confrelid
+        JOIN pg_namespace refn ON refn.oid = refc.relnamespace
         CROSS JOIN LATERAL unnest(con.conkey, con.confkey)
             WITH ORDINALITY AS k(attnum, refattnum, ordinality)
         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
         JOIN pg_attribute refa ON refa.attrelid = con.confrelid AND refa.attnum = k.refattnum
         WHERE c.relname = %s AND n.nspname = %s
         AND con.contype = 'f'
+        -- The copies of a foreign key to a partitioned table, as in _get_tables_bulk()
+        AND NOT EXISTS (
+            SELECT 1
+            FROM pg_inherits inh
+            JOIN pg_constraint parent_key ON parent_key.confrelid = inh.inhparent
+            WHERE inh.inhrelid = con.confrelid
+            AND parent_key.conrelid = con.conrelid
+            AND parent_key.contype = 'f'
+            AND parent_key.conkey = con.conkey
+        )
         ORDER BY k.ordinality
         """
 
@@ -830,6 +858,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                     "ref_table": row["referenced_table"],
                     "ref_column": row["referenced_column"],
                     "constraint_name": row["constraint_name"],
+                    "ref_schema": row["referenced_schema"],
                 }
             )
 

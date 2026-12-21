@@ -249,6 +249,47 @@ async def test_a_schema_without_foreign_keys_gets_no_linked_table() -> None:
     assert alone == SELECTED
 
 
+def _orders_with_a_key_to_customers_in(ref_schema: str | None) -> list[TableInfo]:
+    """orders references the customers of ``ref_schema``; this schema (public) has customers too.
+
+    The repositories record the referenced table by name, and its schema as ref_schema.
+    """
+    key_to_customers = {"column": "customer_id", "ref_table": "customers", "ref_column": "customer_id"}
+    if ref_schema is not None:
+        key_to_customers["ref_schema"] = ref_schema
+    orders = _table("orders", [("order_id", "integer"), ("customer_id", "integer"), ("total", "numeric(10,2)")])
+    return [
+        _table("customers", [("customer_id", "integer"), ("legacy_code", "text")]),
+        dataclasses.replace(orders, foreign_keys=[key_to_customers]),
+        _table(
+            "order_items",
+            [("order_item_id", "integer"), ("order_id", "integer")],
+            (("order_id", "orders", "order_id"),),
+        ),
+        *(_table(f"zz_unrelated_{number:02d}", [("id", "bigint"), ("label", "text")]) for number in range(30)),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref_schema", "expected"),
+    [
+        ("crm", ["orders", "order_items"]),
+        ("public", ["orders", "customers", "order_items"]),
+        (None, ["orders", "customers", "order_items"]),
+    ],
+)
+async def test_a_table_of_the_same_name_in_another_schema_is_not_linked(
+    ref_schema: str | None, expected: list[str]
+) -> None:
+    """A key to crm.customers does not bring in the customers table of this schema."""
+    manager = _manager(_orders_with_a_key_to_customers_in(ref_schema), relevant=["orders"])
+
+    sent = _tables_in(await manager.get_optimal_schema_context("How many orders?", PG, max_tokens=200))
+
+    assert sent == expected
+
+
 @pytest.mark.asyncio
 async def test_a_table_excluded_by_the_schema_filters_is_not_added() -> None:
     manager = _manager(_shop(), relevant=["orders"], schema_filters={"exclude_tables": ["employees", "order_items"]})

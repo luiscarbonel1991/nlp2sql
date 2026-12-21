@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 from test_schema_context_whole_schema import _coffee_chain, _manager, _tables_in
 from test_schema_filters_index import CapturingProvider, ShopRepository, WordEmbeddings
-from test_schema_selection_fk_fill import BUDGET, NO_FILL, PG, _DictCache, _shop
+from test_schema_selection_fk_fill import BUDGET, NO_FILL, PG, _DictCache, _orders_with_a_key_to_customers_in, _shop
 
 from nlp2sql.config.settings import settings
 from nlp2sql.schema import manager as manager_module
@@ -67,6 +67,16 @@ async def test_without_a_close_table_the_most_referenced_tables_are_sent() -> No
 
     assert sent[: len(MOST_REFERENCED)] == MOST_REFERENCED
     assert "order_items" in sent
+
+
+@pytest.mark.asyncio
+async def test_a_key_to_a_table_of_another_schema_does_not_count() -> None:
+    """orders references crm.customers, not the customers table of this schema."""
+    manager = _manager(_orders_with_a_key_to_customers_in("crm"))
+
+    sent = _tables_in(await manager.get_optimal_schema_context(NOTHING, PG, max_tokens=200))
+
+    assert sent == ["orders", "order_items"]
 
 
 @pytest.mark.asyncio

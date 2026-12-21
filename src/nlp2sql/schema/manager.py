@@ -53,19 +53,33 @@ def _digest(text: str) -> str:
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()[:12]
 
 
+def _referenced_table(table: TableInfo, foreign_key: dict[str, Any]) -> str | None:
+    """The table that a foreign key of ``table`` references, or None for a table of another schema.
+
+    The PostgreSQL and MySQL repositories record its schema as ref_schema: without it, a key
+    to crm.customers would name the customers table of the schema read. A key without
+    ref_schema, as a repository of your own may give, is taken to reference a table of the
+    same schema.
+    """
+    ref_schema = foreign_key.get("ref_schema")
+    if ref_schema is not None and ref_schema != table.schema:
+        return None
+    return foreign_key.get("ref_table")
+
+
 def _linked_tables(selected: Iterable[str], all_tables: dict[str, TableInfo]) -> tuple[set[str], dict[str, set[str]]]:
     """The tables one foreign key away from the selected ones, read from the foreign keys of ``all_tables``.
 
     Returns the tables that a selected table references, and every linked table outside the
     selection with the selected tables it is linked to. A foreign key to a table missing from
-    ``all_tables`` (one the schema filters exclude) links nothing.
+    ``all_tables`` (one the schema filters exclude) or of another schema links nothing.
     """
     chosen = set(selected)
     parents: set[str] = set()
     links: dict[str, set[str]] = {}
     for table in all_tables.values():
         for foreign_key in table.foreign_keys:
-            ref_table = foreign_key.get("ref_table")
+            ref_table = _referenced_table(table, foreign_key)
             if ref_table == table.name or ref_table not in all_tables:
                 continue
             if table.name in chosen and ref_table not in chosen:
@@ -100,7 +114,7 @@ def _fallback_tables(
     referenced_by: dict[str, set[str]] = {}
     for table in all_tables:
         for foreign_key in table.foreign_keys:
-            ref_table = foreign_key.get("ref_table")
+            ref_table = _referenced_table(table, foreign_key)
             if ref_table != table.name and ref_table in names:
                 referenced_by.setdefault(ref_table, set()).add(table.name)
     referenced = sorted(referenced_by, key=lambda name: (-len(referenced_by[name]), name))
