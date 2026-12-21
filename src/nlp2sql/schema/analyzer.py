@@ -28,6 +28,11 @@ def _counts_inside_a_column_name(token: str) -> bool:
     return len(token) >= _MIN_COLUMN_MATCH_LENGTH and token not in STOP_WORDS
 
 
+def _column_match_tokens(query_tokens: list[str]) -> list[str]:
+    """The words of the question that count inside a column name, each once."""
+    return [token for token in dict.fromkeys(query_tokens) if _counts_inside_a_column_name(token)]
+
+
 def _cosine_similarity(a: Any, b: Any) -> np.ndarray:
     # scikit-learn takes about a second to import, so it loads on first use instead of
     # on "import nlp2sql" (CLI commands and processes that never search pay nothing)
@@ -482,6 +487,7 @@ class SchemaAnalyzer(SchemaStrategyPort):
         query_lower = query.lower()
         query_tokens = self._tokenize(query_lower)
         normalized_query_tokens = {self._normalize_word(t) for t in query_tokens}
+        column_tokens = _column_match_tokens(query_tokens)
 
         for element in schema_elements:
             element_name = element.get("name", "")
@@ -510,7 +516,7 @@ class SchemaAnalyzer(SchemaStrategyPort):
                     col_name = column.get("name", "").lower()
                     if col_name in query_lower:
                         column_matches += 2
-                    elif any(token in col_name for token in query_tokens if _counts_inside_a_column_name(token)):
+                    elif any(token in col_name for token in column_tokens):
                         column_matches += 1
                 if column_matches > 0:
                     column_score = min(column_matches / len(columns_to_check), 1.0) * 0.8
