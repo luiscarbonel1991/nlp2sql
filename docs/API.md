@@ -752,6 +752,9 @@ filters other than the defaults has its own index (see
 [Schema Filters](CONFIGURATION.md#schema-filters)).
 
 Clearing embeddings is required when switching embedding models or providers for an existing on-disk index.
+It is not needed when tables change: each connect brings the schema index in line with the
+table list it reads, and embeds only the new or changed tables (see
+[Practical Notes](CONFIGURATION.md#practical-notes)).
 There is no query cache on disk; `--queries` is kept for compatibility.
 
 ## Integration Example

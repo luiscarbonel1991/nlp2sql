@@ -6,13 +6,15 @@ Desktop MCP where the working directory may be read-only).
 
 Used by SchemaEmbeddingManager, ExampleStore, the schema repositories' table caches
 and the ``nlp2sql cache`` commands, which must look where the library writes.
+replace_files() writes the schema index and the record of the last refresh of the
+tables without leaving a file half written.
 """
 
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ..schema.filters import schema_filters_key
 from .logger import get_logger
@@ -45,6 +47,39 @@ def index_directory_name(database_url: str, schema_name: str, schema_filters: Ma
 def tables_cache_directory_name(database_url: str) -> str:
     """Directory of one database's table caches (``tables_cache_<schema>.pkl``)."""
     return hashlib.md5(database_url.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def temporary_file(path: Path) -> Path:
+    """The name ``path`` is written under before replace_files() moves it into place."""
+    return path.with_name(f"{path.name}.tmp")
+
+
+def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) -> None:
+    """Write each file to its temporary name, then move them all into place, in order.
+
+    Each function writes its file's content to the file object it is given, which is then
+    flushed and synced to disk. Only once every file is written does each replace its
+    path (os.replace), so a reader never finds a file half written. When a write fails,
+    the temporary files are deleted and the files in place are left as they were. A
+    crash between two replacements leaves the first files new and the others old: a
+    reader that needs them to match checks them. The temporary names are fixed
+    (temporary_file()), so a file left by a crash is overwritten by the next write.
+    """
+    written: list[Path] = []
+    try:
+        for path, write in files:
+            temporary = temporary_file(path)
+            written.append(temporary)
+            with open(temporary, "wb") as f:
+                write(f)
+                f.flush()
+                os.fsync(f.fileno())
+        for temporary, (path, _) in zip(written, files, strict=True):
+            os.replace(temporary, path)
+    except BaseException:
+        for temporary in written:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def _tmp_fallback_directory(tmp_fallback: str) -> Path:

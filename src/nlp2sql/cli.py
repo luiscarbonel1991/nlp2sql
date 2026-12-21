@@ -1504,7 +1504,16 @@ def cache():
     pass
 
 
-SCHEMA_INDEX_FILES = ("schema_index.faiss", "schema_metadata.pkl")
+# The schema index, the record of the last refresh of the tables, and the temporary files
+# a save interrupted by a crash leaves (see replace_files())
+SCHEMA_INDEX_FILES = (
+    "schema_index.faiss",
+    "schema_metadata.pkl",
+    "refresh_state.json",
+    "schema_index.faiss.tmp",
+    "schema_metadata.pkl.tmp",
+    "refresh_state.json.tmp",
+)
 EXAMPLE_INDEX_FILES = ("examples_index.faiss", "examples_metadata.pkl")
 
 

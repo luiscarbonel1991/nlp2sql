@@ -1,8 +1,13 @@
 """Embedding manager for schema vectorization and search."""
 
+import asyncio
 import hashlib
 import pickle
+import tempfile
+import threading
+import time
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,9 +20,27 @@ from ..exceptions import SchemaException
 from ..ports.cache import CachePort
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..utils.logger import get_logger
-from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_directory_name
+from ..utils.storage import (
+    EMBEDDINGS_LOCATION,
+    get_data_directory,
+    index_directory_name,
+    replace_files,
+    temporary_file,
+)
 
 logger = get_logger(__name__)
+
+_INDEX_FILE = "schema_index.faiss"
+_METADATA_FILE = "schema_metadata.pkl"
+# A temporary file of a save older than this was left by a crash; a younger one may be
+# another process's save in progress (see _remove_stale_temporary_files())
+_STALE_TEMPORARY_SECONDS = 600
+# Vectors hashed in the fingerprint saved with the metadata (see _vectors_fingerprint())
+_FINGERPRINT_ROWS = 256
+# Vectors added to a new index at a time, so a sync holds about one more copy of them
+_BUILD_CHUNK_ROWS = 4096
+# Saves of one directory write the same temporary files: one save at a time in a process
+_SAVE_LOCK = threading.Lock()
 
 
 def _table_of(element: dict[str, Any]) -> str | None:
@@ -32,6 +55,81 @@ def _table_of(element: dict[str, Any]) -> str | None:
 def _tables_digest(tables: Collection[str]) -> str:
     """A short digest of a set of table names, the same whatever their order."""
     return hashlib.md5("\n".join(sorted(tables)).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def _vectors_fingerprint(index: Any) -> str:  # noqa: ANN401 - a faiss index
+    """The number of vectors of ``index`` and a digest of up to 256 of them, evenly spaced.
+
+    Saved with the metadata. At load, a fingerprint that is not the one of the index file
+    next to it says the two files were not saved together: another process saved between
+    the two, or a crash came between their replacements.
+    """
+    total = index.ntotal
+    digest = hashlib.sha256()
+    if total:
+        rows = sorted({int(row) for row in np.linspace(0, total - 1, num=min(total, _FINGERPRINT_ROWS))})
+        for row in rows:
+            digest.update(index.reconstruct(row).tobytes())
+    return f"{total}:{digest.hexdigest()}"
+
+
+def _pair_problem(index: Any, metadata: dict[str, Any]) -> str | None:  # noqa: ANN401 - a faiss index
+    """Why an index file and a metadata file were not saved together, or None when they were.
+
+    Metadata saved before 0.2.6 has no fingerprint: only the number of its elements is checked.
+    """
+    id_to_schema = metadata["id_to_schema"]
+    total = index.ntotal
+    if len(id_to_schema) != total or any(idx not in id_to_schema for idx in range(total)):
+        return f"{total} vectors for {len(id_to_schema)} elements"
+    fingerprint = metadata.get("vectors_fingerprint")
+    if fingerprint is not None and fingerprint != _vectors_fingerprint(index):
+        return "the vectors are not the ones the metadata was saved with"
+    return None
+
+
+def _fit_tfidf(texts: list[str]) -> tuple[Any, Any]:
+    """A TF-IDF vectorizer fitted on ``texts``, and their matrix."""
+    # scikit-learn takes about a second to import: load it only when indexing
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    vectorizer = TfidfVectorizer(
+        analyzer="word",
+        ngram_range=(1, 2),  # Use unigrams and bigrams
+        min_df=1,  # Include terms that appear even once
+        stop_words="english",
+    )
+    return vectorizer, vectorizer.fit_transform(texts)
+
+
+@dataclass
+class _IndexState:
+    """An index and what goes with it: what the metadata file holds, the fingerprint aside."""
+
+    index: Any
+    id_to_schema: dict[int, dict[str, Any]]
+    schema_to_id: dict[str, int]
+    next_id: int
+    tfidf_vectorizer: Any
+    tfidf_matrix: Any
+    tfidf_texts: list[str]
+
+
+@dataclass
+class _SyncPlan:
+    """What a sync builds: the elements wanted, and where each vector comes from."""
+
+    # The key, the element and the description of each element, in the order of the index
+    wanted: list[tuple[str, dict[str, Any], str]]
+    database_type: DatabaseType
+    # The index and metadata the vectors of known descriptions are read from
+    old_index: Any
+    old_info: dict[int, dict[str, Any]]
+    # The id in old_index of each description it holds
+    stored: dict[str, int]
+    # The descriptions encoded for this sync, and their vectors, row by row
+    missing: list[str]
+    vectors: np.ndarray | None
 
 
 class SchemaEmbeddingManager:
@@ -107,89 +205,119 @@ class SchemaEmbeddingManager:
             self.embedding_dim = None
             return
 
-        # Try to load dimension from metadata if index exists
-        index_file = self.index_path / "schema_index.faiss"
-        metadata_file = self.index_path / "schema_metadata.pkl"
-
-        if index_file.exists() and metadata_file.exists():
-            try:
-                with open(metadata_file, "rb") as f:
-                    pickle.load(f)  # validate file is readable
-                    provider_dim = self.embedding_provider.get_embedding_dimension()
-                    self.embedding_dim = provider_dim
-            except Exception as e:
-                logger.warning("Failed to load dimension from metadata, loading model", error=str(e))
-                self.embedding_dim = self.embedding_provider.get_embedding_dimension()
-        else:
-            self.embedding_dim = self.embedding_provider.get_embedding_dimension()
+        self.embedding_dim = self.embedding_provider.get_embedding_dimension()
 
         self._initialize_index()
 
     def _initialize_index(self) -> None:
-        """Initialize or load FAISS index with dimension validation."""
-        index_file = self.index_path / "schema_index.faiss"
-        metadata_file = self.index_path / "schema_metadata.pkl"
+        """Load the FAISS index and its metadata, or start an empty index.
 
-        if index_file.exists() and metadata_file.exists():
-            self.index = faiss.read_index(str(index_file))
-            with open(metadata_file, "rb") as f:
-                metadata = pickle.load(f)
-                self.id_to_schema = metadata["id_to_schema"]
-                self.schema_to_id = metadata["schema_to_id"]
-                self._next_id = metadata["next_id"]
+        Files that cannot be read, or that were not saved together (see _pair_problem()),
+        are read a second time, in case another process was replacing them. When they still
+        cannot be used, the index starts empty, with a warning, and the next
+        sync_schema_elements() builds it again. The temporary files of a save that a crash
+        left are deleted first.
+        """
+        self._remove_stale_temporary_files()
+        index_file = self.index_path / _INDEX_FILE
+        metadata_file = self.index_path / _METADATA_FILE
 
-                # Load TF-IDF data if available
-                if "tfidf_vectorizer" in metadata:
-                    self.tfidf_vectorizer = metadata["tfidf_vectorizer"]
-                    self.tfidf_matrix = metadata["tfidf_matrix"]
-                    self.tfidf_texts = metadata.get("tfidf_texts", [])
+        problem = None
+        for _ in range(2):
+            if not (index_file.exists() and metadata_file.exists()):
+                problem = None
+                break
+            try:
+                index = faiss.read_index(str(index_file))
+                with open(metadata_file, "rb") as f:
+                    metadata = pickle.load(f)
+                problem = _pair_problem(index, metadata)
+            except Exception as e:
+                problem = f"cannot be read: {e}"
+            if problem is None:
+                self._load(index, metadata)
+                return
 
-            # Check dimension mismatch
-            existing_dim = self.index.d
-            stored_provider = metadata.get("provider_type", "unknown")
-            provider_dimension = self.embedding_provider.get_embedding_dimension()
-
-            # Compare with current provider dimension, not stored dimension
-            if existing_dim != provider_dimension:
-                logger.error(
-                    "Embedding dimension mismatch detected",
-                    existing_dim=existing_dim,
-                    provider_dimension=provider_dimension,
-                    stored_provider=stored_provider,
-                    current_provider=self.embedding_provider.provider_type,
-                )
-                error_msg = (
-                    f"Embedding provider changed. Existing index dimensions ({existing_dim}) "
-                    f"don't match new provider ({provider_dimension}). "
-                    f"Please clear the index or migrate to the new provider. "
-                    f"Previous provider: {stored_provider}, "
-                    f"Current provider: {self.embedding_provider.provider_type}. "
-                    f"Run: nlp2sql cache clear --embeddings"
-                )
-                raise SchemaException(error_msg)
-
-            # Warn if provider type changed but dimensions match (unlikely but possible)
-            if stored_provider != "unknown" and stored_provider != self.embedding_provider.provider_type:
-                logger.warning(
-                    "Embedding provider type changed but dimensions match",
-                    previous_provider=stored_provider,
-                    current_provider=self.embedding_provider.provider_type,
-                    dimension=self.embedding_dim,
-                )
-
-            logger.info(
-                "Loaded existing embedding index",
-                elements=len(self.id_to_schema),
-                dimension=self.embedding_dim,
-                provider=self.embedding_provider.provider_type,
+        if problem is not None:
+            logger.warning(
+                "Schema index files not used: they are built again at the next sync",
+                path=str(self.index_path),
+                problem=problem,
             )
-        else:
-            self.index = faiss.IndexFlatIP(self.embedding_dim)  # Inner product for cosine similarity
-            logger.info(
-                "Created new embedding index",
-                dimension=self.embedding_dim,
-                provider=self.embedding_provider.provider_type,
+        self.index = faiss.IndexFlatIP(self.embedding_dim)  # Inner product for cosine similarity
+        logger.info(
+            "Created new embedding index",
+            dimension=self.embedding_dim,
+            provider=self.embedding_provider.provider_type,
+        )
+
+    def _load(self, index: Any, metadata: dict[str, Any]) -> None:  # noqa: ANN401 - a faiss index
+        """Use an index and its metadata read from disk, with dimension validation."""
+        self.index = index
+        self.id_to_schema = metadata["id_to_schema"]
+        self.schema_to_id = metadata["schema_to_id"]
+        self._next_id = metadata["next_id"]
+
+        # Load TF-IDF data if available
+        if "tfidf_vectorizer" in metadata:
+            self.tfidf_vectorizer = metadata["tfidf_vectorizer"]
+            self.tfidf_matrix = metadata["tfidf_matrix"]
+            self.tfidf_texts = metadata.get("tfidf_texts", [])
+
+        # Check dimension mismatch
+        existing_dim = self.index.d
+        stored_provider = metadata.get("provider_type", "unknown")
+        provider_dimension = self.embedding_provider.get_embedding_dimension()
+
+        # Compare with current provider dimension, not stored dimension
+        if existing_dim != provider_dimension:
+            logger.error(
+                "Embedding dimension mismatch detected",
+                existing_dim=existing_dim,
+                provider_dimension=provider_dimension,
+                stored_provider=stored_provider,
+                current_provider=self.embedding_provider.provider_type,
             )
+            error_msg = (
+                f"Embedding provider changed. Existing index dimensions ({existing_dim}) "
+                f"don't match new provider ({provider_dimension}). "
+                f"Please clear the index or migrate to the new provider. "
+                f"Previous provider: {stored_provider}, "
+                f"Current provider: {self.embedding_provider.provider_type}. "
+                f"Run: nlp2sql cache clear --embeddings"
+            )
+            raise SchemaException(error_msg)
+
+        # Warn if provider type changed but dimensions match (unlikely but possible)
+        if stored_provider != "unknown" and stored_provider != self.embedding_provider.provider_type:
+            logger.warning(
+                "Embedding provider type changed but dimensions match",
+                previous_provider=stored_provider,
+                current_provider=self.embedding_provider.provider_type,
+                dimension=self.embedding_dim,
+            )
+
+        logger.info(
+            "Loaded existing embedding index",
+            elements=len(self.id_to_schema),
+            dimension=self.embedding_dim,
+            provider=self.embedding_provider.provider_type,
+        )
+
+    def _remove_stale_temporary_files(self) -> None:
+        """Delete the temporary files that a save interrupted by a crash left (see replace_files()).
+
+        A temporary file written in the last few minutes is left alone: it may be the save
+        of another process sharing the directory.
+        """
+        for name in (_INDEX_FILE, _METADATA_FILE):
+            temporary = temporary_file(self.index_path / name)
+            try:
+                if time.time() - temporary.stat().st_mtime > _STALE_TEMPORARY_SECONDS:
+                    temporary.unlink()
+                    logger.info("Removed a file left by an interrupted save of the schema index", path=str(temporary))
+            except OSError:
+                pass  # none there, or removed by another process
 
     async def add_schema_elements(self, elements: List[Dict[str, Any]], database_type: DatabaseType) -> None:
         """Add schema elements to the embedding index."""
@@ -268,6 +396,170 @@ class SchemaEmbeddingManager:
         logger.info(
             "Added schema elements to index", new_elements=len(new_elements), total_elements=len(self.id_to_schema)
         )
+
+    async def sync_schema_elements(self, elements: list[dict[str, Any]], database_type: DatabaseType) -> None:
+        """Make the index hold ``elements``, in their order, as a first build of them would.
+
+        The index is built again in the order of ``elements``. An element whose description
+        (the text that is embedded) the index already holds keeps its vector, read back from
+        the index; the others are encoded in one encode() call. So a table added or changed
+        since the last sync costs its own texts, and a dropped table costs nothing. When the
+        index already holds ``elements`` (their keys and descriptions, in that order, and
+        their TF-IDF), nothing is encoded or written.
+
+        The index is left as it is, with a warning, when ``elements`` is empty, when its
+        directory is not writable (checked before anything is encoded), and when the provider
+        returns no vectors or another number of them. An error of the provider is raised,
+        with the index left as it was. The new index is built and saved in a thread, then
+        takes the place of the old one; when it cannot be saved, it is still used, with a
+        warning, and the change is embedded again at the next start.
+        """
+        if self.embedding_provider is None or self.index is None:
+            return
+
+        wanted = self._wanted_elements(elements, database_type)
+        if not wanted:
+            if self.index.ntotal:
+                logger.warning("No schema elements to index: the schema index is left as it is")
+            return
+        if self._holds(wanted):
+            logger.debug("Schema index is up to date", elements=len(wanted))
+            return
+
+        # The vector depends on the description only: one stored under another key (say
+        # another database type) or at another place is reused as well
+        stored: dict[str, int] = {}
+        for idx in range(self.index.ntotal):
+            stored.setdefault(self.id_to_schema[idx]["description"], idx)
+        missing = list(dict.fromkeys(description for _, _, description in wanted if description not in stored))
+
+        if not self._directory_is_writable():
+            logger.warning(
+                "Schema index directory is not writable: the index is not updated, and the tables "
+                "it holds no vector for are matched by their text",
+                path=str(self.index_path),
+                texts_not_embedded=len(missing),
+            )
+            return
+
+        vectors = None
+        if missing:
+            vectors = await self.embedding_provider.encode(missing)
+            if vectors.size == 0 or len(vectors) != len(missing):
+                logger.warning(
+                    "No vectors, or not one per text, from the embedding provider: the schema index is not updated",
+                    texts=len(missing),
+                    vectors=len(vectors),
+                )
+                return
+
+        plan = _SyncPlan(wanted, database_type, self.index, self.id_to_schema, stored, missing, vectors)
+        state, save_error = await asyncio.to_thread(self._build_and_save, plan)
+        removed = len(self.schema_to_id.keys() - state.schema_to_id.keys())
+        self.index, self.id_to_schema, self.schema_to_id, self._next_id = (
+            state.index,
+            state.id_to_schema,
+            state.schema_to_id,
+            state.next_id,
+        )
+        self.tfidf_vectorizer, self.tfidf_matrix, self.tfidf_texts = (
+            state.tfidf_vectorizer,
+            state.tfidf_matrix,
+            state.tfidf_texts,
+        )
+        if save_error is not None:
+            logger.warning(
+                "Schema index could not be saved: this process uses the new index, "
+                "which is built again at the next start",
+                path=str(self.index_path),
+                error=str(save_error),
+            )
+        logger.info(
+            "Schema index updated",
+            elements=len(wanted),
+            embedded=len(missing),
+            removed=removed,
+        )
+
+    def _wanted_elements(
+        self, elements: list[dict[str, Any]], database_type: DatabaseType
+    ) -> list[tuple[str, dict[str, Any], str]]:
+        """The key, the element and the description of each of ``elements`` that can be embedded."""
+        wanted = []
+        for element in elements:
+            description = self._create_element_description(element)
+            if not description or not isinstance(description, str) or not description.strip():
+                logger.warning("Skipping element with invalid description", element=element.get("name"))
+                continue
+            wanted.append((self._create_element_key(element, database_type), element, description))
+        return wanted
+
+    def _holds(self, wanted: list[tuple[str, dict[str, Any], str]]) -> bool:
+        """Whether the index is the one a sync of ``wanted`` builds: the same elements, in order, with TF-IDF."""
+        total = self.index.ntotal
+        if total != len(wanted) or len(self.id_to_schema) != total:
+            return False
+        # An index older than TF-IDF has none: it is built again, with nothing to embed
+        if self.tfidf_vectorizer is None or self.tfidf_matrix is None or self.tfidf_matrix.shape[0] != total:
+            return False
+        if self.tfidf_texts != [description for _, _, description in wanted]:
+            return False
+        for idx, (key, _, description) in enumerate(wanted):
+            info = self.id_to_schema.get(idx)
+            if info is None or info.get("key") != key or info.get("description") != description:
+                return False
+        return True
+
+    def _directory_is_writable(self) -> bool:
+        """Whether a file can be created in the index directory (one is, and deleted at once)."""
+        try:
+            with tempfile.TemporaryFile(dir=self.index_path):
+                pass
+        except OSError:
+            return False
+        return True
+
+    def _build_and_save(self, plan: _SyncPlan) -> tuple[_IndexState, Exception | None]:
+        """Build the index of ``plan.wanted`` and save it, without changing this manager.
+
+        Runs in a thread. Returns the new index, and the error that stopped its save, if any.
+        """
+        position = {description: row for row, description in enumerate(plan.missing)}
+        now = datetime.now().isoformat()
+        index = faiss.IndexFlatIP(self.embedding_dim)
+        id_to_schema: dict[int, dict[str, Any]] = {}
+        schema_to_id: dict[str, int] = {}
+        chunk: list[np.ndarray] = []
+        for idx, (key, element, description) in enumerate(plan.wanted):
+            if description in position:
+                chunk.append(np.asarray(plan.vectors[position[description]], dtype=np.float32))
+                indexed_at = now
+            else:
+                old_idx = plan.stored[description]
+                chunk.append(plan.old_index.reconstruct(old_idx))
+                indexed_at = plan.old_info[old_idx].get("indexed_at", now)
+            id_to_schema[idx] = {
+                "element": element,
+                "database_type": plan.database_type.value,
+                "key": key,
+                "description": description,
+                "indexed_at": indexed_at,
+            }
+            schema_to_id[key] = idx
+            if len(chunk) == _BUILD_CHUNK_ROWS:
+                index.add(np.vstack(chunk))
+                chunk = []
+        if chunk:
+            index.add(np.vstack(chunk))
+
+        texts = [description for _, _, description in plan.wanted]
+        tfidf_vectorizer, tfidf_matrix = _fit_tfidf(texts)
+        state = _IndexState(index, id_to_schema, schema_to_id, len(texts), tfidf_vectorizer, tfidf_matrix, texts)
+        try:
+            self._write_index_files(state)
+        except Exception as e:
+            return state, e
+        return state, None
 
     async def search_similar(
         self,
@@ -450,8 +742,14 @@ class SchemaEmbeddingManager:
                 found.append((int(sparse_idx), score))
         return found
 
-    async def get_table_embeddings(self, table_names: List[str], database_type: DatabaseType) -> Dict[str, np.ndarray]:
-        """Get embeddings for specific tables."""
+    async def get_table_embeddings(
+        self, table_names: List[str], database_type: DatabaseType, *, encode_missing: bool = True
+    ) -> Dict[str, np.ndarray]:
+        """Get embeddings for specific tables.
+
+        A table the index holds no vector for is embedded with the provider, one call per
+        table; with ``encode_missing`` false it is left out of the result instead.
+        """
         if self.embedding_provider is None or self.index is None:
             return {}
 
@@ -465,7 +763,7 @@ class SchemaEmbeddingManager:
                 # Reconstruct embedding from index
                 embedding = self.index.reconstruct(idx)
                 embeddings[table_name] = embedding
-            else:
+            elif encode_missing:
                 # Create new embedding using provider
                 description = f"Table {table_name}"
                 embedding_array = await self.embedding_provider.encode([description])
@@ -554,41 +852,50 @@ class SchemaEmbeddingManager:
         return " | ".join(parts)
 
     async def _save_index(self) -> None:
-        """Save FAISS index and metadata."""
-        index_file = self.index_path / "schema_index.faiss"
-        metadata_file = self.index_path / "schema_metadata.pkl"
+        """Save FAISS index and metadata (see _write_index_files()). An empty index is not saved."""
+        if self.index is None or self.index.ntotal == 0:
+            return
+        self._write_index_files(
+            _IndexState(
+                self.index,
+                self.id_to_schema,
+                self.schema_to_id,
+                self._next_id,
+                self.tfidf_vectorizer,
+                self.tfidf_matrix,
+                self.tfidf_texts,
+            )
+        )
 
-        faiss.write_index(self.index, str(index_file))
+    def _write_index_files(self, state: _IndexState) -> None:
+        """Write the index file and the metadata file, which holds the index's fingerprint.
 
-        # Load existing metadata to preserve fields managed by other components
-        existing_metadata = {}
-        if metadata_file.exists():
-            try:
-                with open(metadata_file, "rb") as f:
-                    existing_metadata = pickle.load(f)
-            except Exception:
-                pass
-
+        Neither file is ever half written (see replace_files()). The record of the last
+        refresh of the tables is in a file of its own since 0.2.6, so nothing else writes
+        the metadata file.
+        """
         metadata = {
-            "id_to_schema": self.id_to_schema,
-            "schema_to_id": self.schema_to_id,
-            "next_id": self._next_id,
+            "id_to_schema": state.id_to_schema,
+            "schema_to_id": state.schema_to_id,
+            "next_id": state.next_id,
             "saved_at": datetime.now().isoformat(),
             "provider_type": self.embedding_provider.provider_type,
             "embedding_dimension": self.embedding_dim,
-            "tfidf_vectorizer": self.tfidf_vectorizer,
-            "tfidf_matrix": self.tfidf_matrix,
-            "tfidf_texts": self.tfidf_texts,
+            "tfidf_vectorizer": state.tfidf_vectorizer,
+            "tfidf_matrix": state.tfidf_matrix,
+            "tfidf_texts": state.tfidf_texts,
+            "vectors_fingerprint": _vectors_fingerprint(state.index),
         }
-
-        # Preserve refresh state fields managed by SchemaManager
-        if "last_refresh" in existing_metadata:
-            metadata["last_refresh"] = existing_metadata["last_refresh"]
-        if "refresh_interval_hours" in existing_metadata:
-            metadata["refresh_interval_hours"] = existing_metadata["refresh_interval_hours"]
-
-        with open(metadata_file, "wb") as f:
-            pickle.dump(metadata, f)
+        with _SAVE_LOCK:
+            replace_files(
+                [
+                    (
+                        self.index_path / _INDEX_FILE,
+                        lambda f: faiss.write_index(state.index, faiss.PyCallbackIOWriter(f.write)),
+                    ),
+                    (self.index_path / _METADATA_FILE, lambda f: pickle.dump(metadata, f)),
+                ]
+            )
 
     def _update_tfidf_index(self, new_texts: List[str]) -> None:
         """Update TF-IDF index with new texts."""
@@ -598,16 +905,7 @@ class SchemaEmbeddingManager:
         # Note: For very large schemas, this might be slow and need optimization
         # (e.g., incremental fitting or batching), but for <100k elements it's fine.
         if self.tfidf_texts:
-            # scikit-learn takes about a second to import: load it only when indexing
-            from sklearn.feature_extraction.text import TfidfVectorizer
-
-            self.tfidf_vectorizer = TfidfVectorizer(
-                analyzer="word",
-                ngram_range=(1, 2),  # Use unigrams and bigrams
-                min_df=1,  # Include terms that appear even once
-                stop_words="english",
-            )
-            self.tfidf_matrix = self.tfidf_vectorizer.fit_transform(self.tfidf_texts)
+            self.tfidf_vectorizer, self.tfidf_matrix = _fit_tfidf(self.tfidf_texts)
 
     async def clear_index(self) -> None:
         """Clear the embedding index."""
@@ -623,12 +921,10 @@ class SchemaEmbeddingManager:
         if self.cache:
             await self.cache.clear()
 
-        index_file = self.index_path / "schema_index.faiss"
-        metadata_file = self.index_path / "schema_metadata.pkl"
-
-        if index_file.exists():
-            index_file.unlink()
-        if metadata_file.exists():
-            metadata_file.unlink()
+        for name in (_INDEX_FILE, _METADATA_FILE):
+            path = self.index_path / name
+            for file in (path, temporary_file(path)):
+                if file.exists():
+                    file.unlink()
 
         logger.info("Cleared embedding index")
