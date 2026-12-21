@@ -658,18 +658,31 @@ async def test_every_schema_read_after_initialize_sets_the_session_limits(driver
     assert "read_timeout" not in driver.connections[-1]
 
 
+AT_THE_LIMIT = "reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT)"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("version", "error"),
+    ("version", "error", "stopped"),
     [
-        (MYSQL, LOCK_WAIT),
-        (MYSQL, ServerError(3024, "Query execution was interrupted, maximum statement execution time exceeded")),
-        (MARIADB, ServerError(1969, "Query execution was interrupted (max_statement_time exceeded)")),
+        (
+            MYSQL,
+            LOCK_WAIT,
+            # lock_wait_timeout, the backstop, comes 5 s after the limit
+            "reading the schema stopped after 65 s, because the server did not stop it at the 60 s of "
+            "NLP2SQL_SCHEMA_TIMEOUT",
+        ),
+        (
+            MYSQL,
+            ServerError(3024, "Query execution was interrupted, maximum statement execution time exceeded"),
+            AT_THE_LIMIT,
+        ),
+        (MARIADB, ServerError(1969, "Query execution was interrupted (max_statement_time exceeded)"), AT_THE_LIMIT),
     ],
     ids=["lock-wait", "max-execution-time", "max-statement-time"],
 )
 async def test_a_read_stopped_by_the_schema_timeout_names_it(
-    driver: FakeDriver, version: str, error: ServerError
+    driver: FakeDriver, version: str, error: ServerError, stopped: str
 ) -> None:
     driver.version = version
     repository = await _initialized(driver)
@@ -681,9 +694,7 @@ async def test_a_read_stopped_by_the_schema_timeout_names_it(
         await repository.get_schema_metadata()
 
     for raised, prefix in ((tables, "Failed to get tables"), (metadata, "Failed to get schema metadata")):
-        assert str(raised.value) == (
-            f"{prefix}: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): {error!s}. {ADVICE}"
-        )
+        assert str(raised.value) == f"{prefix}: {stopped}: {error!s}. {ADVICE}"
         assert raised.value.__cause__.__cause__ is error
 
 

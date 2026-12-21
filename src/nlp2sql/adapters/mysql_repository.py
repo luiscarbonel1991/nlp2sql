@@ -298,8 +298,11 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             statement_limit = f"max_statement_time = {seconds}"
         else:
             statement_limit = f"max_execution_time = {min(seconds * 1000, MAX_EXECUTION_TIME_MS)}"
-        lock_wait = min(seconds + CLIENT_TIMEOUT_MARGIN_SECONDS, MAX_LOCK_WAIT_TIMEOUT)
-        return [f"lock_wait_timeout = {lock_wait}", statement_limit]
+        return [f"lock_wait_timeout = {self._schema_lock_wait_timeout()}", statement_limit]
+
+    def _schema_lock_wait_timeout(self) -> int:
+        """The lock_wait_timeout of a schema read: 5 s past NLP2SQL_SCHEMA_TIMEOUT."""
+        return min(self._schema_timeout + CLIENT_TIMEOUT_MARGIN_SECONDS, MAX_LOCK_WAIT_TIMEOUT)
 
     def _schema_read_error(self, error: Exception, *, limits_set: bool) -> SchemaException | None:
         """The error of a schema read that a time limit stopped, None for any other ``error``.
@@ -309,9 +312,14 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         """
         code, words = _error_code(error), str(error)
         if code in SERVER_LIMITS:
-            if limits_set:
-                return SchemaException(schema_timeout_error(self._schema_timeout, words))
-            return SchemaException(schema_limit_error(SERVER_LIMITS[code], words))
+            if not limits_set:
+                return SchemaException(schema_limit_error(SERVER_LIMITS[code], words))
+            if code == LOCK_WAIT_TIMEOUT:
+                # The backstop, 5 s after the statement limit, which did not stop the wait
+                return SchemaException(
+                    schema_timeout_error(self._schema_timeout, words, waited_seconds=self._schema_lock_wait_timeout())
+                )
+            return SchemaException(schema_timeout_error(self._schema_timeout, words))
         if code == SERVER_LOST and "(timed out)" in words and self._initialized:
             if self._schema_read_timeout is not None:
                 return SchemaException(
