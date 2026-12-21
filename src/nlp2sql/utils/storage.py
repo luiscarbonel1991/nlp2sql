@@ -12,6 +12,7 @@ tables without leaving a file half written.
 
 import hashlib
 import os
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -24,6 +25,13 @@ logger = get_logger(__name__)
 # (environment variable, ./default subdirectory, /tmp fallback) for get_data_directory
 EMBEDDINGS_LOCATION = ("NLP2SQL_EMBEDDINGS_DIR", "embeddings", "nlp2sql_embeddings")
 EXAMPLES_LOCATION = ("NLP2SQL_EXAMPLES_DIR", "examples_index", "nlp2sql_examples")
+# A temporary file of replace_files() older than this was left by a crash; a younger one
+# may be another process's save in progress
+STALE_TEMPORARY_SECONDS = 600
+
+
+class SaveInProgressError(Exception):
+    """replace_files() found a temporary file of another save of the same files, a recent one."""
 
 
 def index_directory_name(database_url: str, schema_name: str, schema_filters: Mapping[str, Any] | None = None) -> str:
@@ -59,18 +67,24 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) ->
 
     Each function writes its file's content to the file object it is given, which is then
     flushed and synced to disk. Only once every file is written does each replace its
-    path (os.replace), so a reader never finds a file half written. When a write fails,
-    the temporary files are deleted and the files in place are left as they were. A
-    crash between two replacements leaves the first files new and the others old: a
-    reader that needs them to match checks them. The temporary names are fixed
-    (temporary_file()), so a file left by a crash is overwritten by the next write.
+    path (os.replace), so a reader never finds a file half written. A crash between two
+    replacements leaves the first files new and the others old: a reader that needs them
+    to match checks them.
+
+    The temporary names are fixed (temporary_file()), and each is created only when it is
+    not there: of two processes saving the same files at once, the first to create one
+    writes them all, and the other gets a SaveInProgressError, having written and removed
+    nothing. One older than STALE_TEMPORARY_SECONDS was left by a crash, and is replaced.
+    When a write fails, the temporary files this save created are deleted, and the files
+    in place are left as they were.
     """
     written: list[Path] = []
     try:
         for path, write in files:
             temporary = temporary_file(path)
+            descriptor = _create_temporary_file(temporary)
             written.append(temporary)
-            with open(temporary, "wb") as f:
+            with os.fdopen(descriptor, "wb") as f:
                 write(f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -80,6 +94,26 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) ->
         for temporary in written:
             temporary.unlink(missing_ok=True)
         raise
+
+
+def _create_temporary_file(temporary: Path) -> int:
+    """Create ``temporary`` and open it for writing, unless another save has created it.
+
+    One older than STALE_TEMPORARY_SECONDS, left by a crash, is deleted first.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for attempt in range(2):
+        try:
+            return os.open(temporary, flags, 0o666)
+        except FileExistsError:
+            try:
+                age = time.time() - temporary.stat().st_mtime
+            except FileNotFoundError:
+                continue  # the other save has just moved it into place
+            if attempt or age <= STALE_TEMPORARY_SECONDS:
+                raise SaveInProgressError(f"another save is writing {temporary}") from None
+            temporary.unlink(missing_ok=True)
+    raise SaveInProgressError(f"another save is writing {temporary}")
 
 
 def _tmp_fallback_directory(tmp_fallback: str) -> Path:

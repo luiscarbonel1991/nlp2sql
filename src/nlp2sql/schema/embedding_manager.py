@@ -22,6 +22,8 @@ from ..ports.embedding_provider import EmbeddingProviderPort
 from ..utils.logger import get_logger
 from ..utils.storage import (
     EMBEDDINGS_LOCATION,
+    STALE_TEMPORARY_SECONDS,
+    SaveInProgressError,
     get_data_directory,
     index_directory_name,
     replace_files,
@@ -32,14 +34,14 @@ logger = get_logger(__name__)
 
 _INDEX_FILE = "schema_index.faiss"
 _METADATA_FILE = "schema_metadata.pkl"
-# A temporary file of a save older than this was left by a crash; a younger one may be
-# another process's save in progress (see _remove_stale_temporary_files())
-_STALE_TEMPORARY_SECONDS = 600
+# Written next to the index without filters by SchemaManager: the last refresh of the tables
+_REFRESH_STATE_FILE = "refresh_state.json"
 # Vectors hashed in the fingerprint saved with the metadata (see _vectors_fingerprint())
 _FINGERPRINT_ROWS = 256
 # Vectors added to a new index at a time, so a sync holds about one more copy of them
 _BUILD_CHUNK_ROWS = 4096
 # Saves of one directory write the same temporary files: one save at a time in a process
+# (between processes, the second save of a directory gets a SaveInProgressError)
 _SAVE_LOCK = threading.Lock()
 
 
@@ -310,10 +312,10 @@ class SchemaEmbeddingManager:
         A temporary file written in the last few minutes is left alone: it may be the save
         of another process sharing the directory.
         """
-        for name in (_INDEX_FILE, _METADATA_FILE):
+        for name in (_INDEX_FILE, _METADATA_FILE, _REFRESH_STATE_FILE):
             temporary = temporary_file(self.index_path / name)
             try:
-                if time.time() - temporary.stat().st_mtime > _STALE_TEMPORARY_SECONDS:
+                if time.time() - temporary.stat().st_mtime > STALE_TEMPORARY_SECONDS:
                     temporary.unlink()
                     logger.info("Removed a file left by an interrupted save of the schema index", path=str(temporary))
             except OSError:
@@ -412,7 +414,8 @@ class SchemaEmbeddingManager:
         returns no vectors or another number of them. An error of the provider is raised,
         with the index left as it was. The new index is built and saved in a thread, then
         takes the place of the old one; when it cannot be saved, it is still used, with a
-        warning, and the change is embedded again at the next start.
+        warning, and the next start embeds the change again. When another process is saving
+        the directory at the same time, this one does not save (see replace_files()).
         """
         if self.embedding_provider is None or self.index is None:
             return
@@ -468,17 +471,28 @@ class SchemaEmbeddingManager:
             state.tfidf_texts,
         )
         if save_error is not None:
-            logger.warning(
-                "Schema index could not be saved: this process uses the new index, "
-                "which is built again at the next start",
-                path=str(self.index_path),
-                error=str(save_error),
-            )
+            self._log_save_error(save_error)
         logger.info(
             "Schema index updated",
             elements=len(wanted),
             embedded=len(missing),
             removed=removed,
+        )
+
+    def _log_save_error(self, error: Exception) -> None:
+        """Say why the index a sync built is used without being saved."""
+        if isinstance(error, SaveInProgressError):
+            logger.info(
+                "Schema index not saved: another process is saving it, or stopped while saving it "
+                "in the last ten minutes. This process uses the new index",
+                path=str(self.index_path),
+            )
+            return
+        logger.warning(
+            "Schema index could not be saved: this process uses the new index, "
+            "and the next start embeds the change again",
+            path=str(self.index_path),
+            error=str(error),
         )
 
     def _wanted_elements(
@@ -852,20 +866,26 @@ class SchemaEmbeddingManager:
         return " | ".join(parts)
 
     async def _save_index(self) -> None:
-        """Save FAISS index and metadata (see _write_index_files()). An empty index is not saved."""
+        """Save FAISS index and metadata (see _write_index_files()). An empty index is not saved.
+
+        When another process is saving the directory at the same time, this one does not.
+        """
         if self.index is None or self.index.ntotal == 0:
             return
-        self._write_index_files(
-            _IndexState(
-                self.index,
-                self.id_to_schema,
-                self.schema_to_id,
-                self._next_id,
-                self.tfidf_vectorizer,
-                self.tfidf_matrix,
-                self.tfidf_texts,
+        try:
+            self._write_index_files(
+                _IndexState(
+                    self.index,
+                    self.id_to_schema,
+                    self.schema_to_id,
+                    self._next_id,
+                    self.tfidf_vectorizer,
+                    self.tfidf_matrix,
+                    self.tfidf_texts,
+                )
             )
-        )
+        except SaveInProgressError:
+            logger.info("Schema index not saved: another process is saving it", path=str(self.index_path))
 
     def _write_index_files(self, state: _IndexState) -> None:
         """Write the index file and the metadata file, which holds the index's fingerprint.

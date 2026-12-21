@@ -39,6 +39,7 @@ from nlp2sql.core.entities import DatabaseType
 from nlp2sql.exceptions import SchemaException
 from nlp2sql.ports.embedding_provider import EmbeddingProviderPort
 from nlp2sql.ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
+from nlp2sql.schema import embedding_manager
 from nlp2sql.schema.embedding_manager import SchemaEmbeddingManager
 from nlp2sql.schema.manager import SchemaManager, record_tables_refresh, tables_refresh_due
 from nlp2sql.utils.storage import index_directory_name
@@ -571,6 +572,21 @@ async def test_the_refresh_record_never_rewrites_the_index_metadata(index_dir: P
     assert set(json.loads((index_dir / "refresh_state.json").read_text())) == {"last_refresh", "refresh_interval_hours"}
 
 
+@pytest.mark.usefixtures("isolated_caches")
+def test_a_refresh_recorded_while_another_process_records_one_is_left_to_it(
+    index_dir: Path, warnings_logged: pytest.LogCaptureFixture
+) -> None:
+    index_dir.mkdir(parents=True)
+    in_progress = index_dir / "refresh_state.json.tmp"
+    in_progress.write_bytes(b"another record")
+
+    record_tables_refresh(URL, "public")
+
+    assert _warnings(warnings_logged) == []
+    assert in_progress.read_bytes() == b"another record"
+    assert not (index_dir / "refresh_state.json").exists()
+
+
 @pytest.mark.asyncio
 async def test_the_refresh_recorded_by_0_2_5_survives_the_first_sync(index_dir: Path) -> None:
     # 0.2.5 kept the time of the last refresh in the index's metadata, which a sync writes
@@ -691,21 +707,101 @@ async def test_files_replaced_while_they_are_read_are_read_again(
 @pytest.mark.asyncio
 async def test_files_left_by_an_interrupted_save_are_removed(index_dir: Path, embeddings_dir: Path) -> None:
     await _started(_tables(10))
-    stale = index_dir / "schema_index.faiss.tmp"
+    stale = [index_dir / "schema_index.faiss.tmp", index_dir / "refresh_state.json.tmp"]
     in_progress = index_dir / "schema_metadata.pkl.tmp"
-    stale.write_bytes(b"x" * 1024)
     in_progress.write_bytes(b"x" * 1024)
     an_hour_ago = time.time() - 3600
-    os.utime(stale, (an_hour_ago, an_hour_ago))
+    for path in stale:
+        path.write_bytes(b"x" * 1024)
+        os.utime(path, (an_hour_ago, an_hour_ago))
 
     await _started(_tables(10))
 
     # A recent one may be another process's save
-    assert not stale.exists()
+    assert not any(path.exists() for path in stale)
     assert in_progress.exists()
     result = CliRunner().invoke(cli, ["cache", "clear", "--embeddings", "--database-url", URL])
     assert result.exit_code == 0, result.output
     assert not index_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_two_processes_saving_one_index_at_once_leave_a_pair_that_is_used(
+    index_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Workers that share the directory start together after a migration: both sync, and
+    # both save. The second save truncated the first one's temporary files, and its
+    # cleanup deleted them: the next start threw the pair away and embedded everything
+    caplog.set_level(logging.INFO, logger="nlp2sql")
+    await _started(_tables(10))
+    other = await _fresh_build(_tables(11), tmp_path / "other")
+    other.index_path = index_dir
+    # The lock of one process does not hold between two processes
+    monkeypatch.setattr(embedding_manager, "_SAVE_LOCK", threading.RLock())
+    dump = pickle.dump
+
+    def other_process_saves_meanwhile(content: Any, file: Any) -> None:  # noqa: ANN401
+        monkeypatch.setattr(pickle, "dump", dump)
+        asyncio.run(other._save_index())
+        dump(content, file)
+
+    monkeypatch.setattr(pickle, "dump", other_process_saves_meanwhile)
+    await _started(_tables(12))
+
+    assert any("another process is saving it" in record.getMessage() for record in caplog.records)
+    caplog.clear()
+    embeddings = CountingEmbeddings()
+    manager = await _started(_tables(12), embeddings)
+    assert embeddings.calls == []
+    assert _warnings(caplog) == []
+    _assert_same_index(manager.embedding_manager, await _fresh_build(_tables(12), tmp_path / "fresh"))
+
+
+@pytest.mark.asyncio
+async def test_a_save_waits_for_no_other_save_but_replaces_files_a_crash_left(
+    index_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="nlp2sql")
+    manager = await _started(_tables(10))
+    # Another process is saving the index: this one goes on with its new index unsaved
+    temporary = index_dir / "schema_metadata.pkl.tmp"
+    temporary.write_bytes(b"another save")
+    manager.repository.tables = _tables(11)
+    await manager.refresh_schema()
+
+    assert manager.embedding_manager.index.ntotal == 11 * 4
+    assert any("another process is saving it" in record.getMessage() for record in caplog.records)
+    assert _warnings(caplog) == []
+    assert temporary.read_bytes() == b"another save"
+    assert SchemaEmbeddingManager(database_url=URL, embedding_provider=CountingEmbeddings()).index.ntotal == 10 * 4
+
+    # Ten minutes later, the file was left by a crash
+    an_hour_ago = time.time() - 3600
+    os.utime(temporary, (an_hour_ago, an_hour_ago))
+    manager.repository.tables = _tables(12)
+    await manager.refresh_schema()
+
+    assert not temporary.exists()
+    assert SchemaEmbeddingManager(database_url=URL, embedding_provider=CountingEmbeddings()).index.ntotal == 12 * 4
+
+
+@pytest.mark.asyncio
+async def test_a_schema_index_given_to_the_manager_is_built_while_another_process_saves_it(
+    index_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="nlp2sql")
+    index_dir.mkdir(parents=True)
+    in_progress = index_dir / "schema_index.faiss.tmp"
+    in_progress.write_bytes(b"another save")
+    index = SchemaEmbeddingManager(database_url=URL, embedding_provider=CountingEmbeddings())
+
+    await _manager(_tables(10), CountingEmbeddings(), embedding_manager=index).initialize(PG)
+
+    assert index.index.ntotal == 10 * 4
+    assert any("another process is saving it" in record.getMessage() for record in caplog.records)
+    # This save removed its own temporary file, and only its own
+    assert sorted(path.name for path in index_dir.iterdir()) == ["refresh_state.json", "schema_index.faiss.tmp"]
+    assert in_progress.read_bytes() == b"another save"
 
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a directory the tests cannot write")

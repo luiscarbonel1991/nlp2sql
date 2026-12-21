@@ -17,7 +17,13 @@ from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.schema_repository import SchemaRepositoryPort, TableInfo
 from ..ports.schema_strategy import SchemaContext
 from ..utils.logger import get_logger
-from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_directory_name, replace_files
+from ..utils.storage import (
+    EMBEDDINGS_LOCATION,
+    SaveInProgressError,
+    get_data_directory,
+    index_directory_name,
+    replace_files,
+)
 from .analyzer import RELEVANCE_THRESHOLD, SchemaAnalyzer
 from .embedding_manager import SchemaEmbeddingManager
 from .filters import filter_tables, schema_filters_key
@@ -95,7 +101,8 @@ def _write_last_refresh(directory: Path, last_refresh: datetime, refresh_interva
     """Save the refresh time in refresh_state.json, in a schema index directory.
 
     A file of its own: the schema index's metadata, where 0.2.5 kept it, is written only
-    with the index (rewriting it here could put an old copy next to a newer index).
+    with the index (rewriting it here could put an old copy next to a newer index). When
+    another process is recording a refresh at the same time, this one does not.
     """
     state = {
         "last_refresh": last_refresh.isoformat(),
@@ -105,6 +112,8 @@ def _write_last_refresh(directory: Path, last_refresh: datetime, refresh_interva
         directory.mkdir(parents=True, exist_ok=True)
         content = json.dumps(state).encode()
         replace_files([(directory / _REFRESH_STATE_FILE, lambda f: f.write(content))])
+    except SaveInProgressError:
+        logger.debug("Refresh state not saved: another process is saving it", path=str(directory))
     except Exception as e:
         logger.warning("Failed to save refresh state", error=str(e))
 
