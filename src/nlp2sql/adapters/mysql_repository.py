@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-SCHEMA_CACHE_VERSION = "1.0"  # Change when the queries fill TableInfo differently
+SCHEMA_CACHE_VERSION = "1.1"  # Change when the queries fill TableInfo differently. 1.1: ref_schema
 
 DEFAULT_PORT = 3306
 # What connect(), the CLI and the MCP server pass when the caller names no schema
@@ -592,10 +592,13 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
     def _foreign_keys_query(self, schema: str, names: list[str] | None) -> tuple[str, list[Any]]:
         name_filter, name_params = self._names_filter(names)
+        # same_schema: compared by the server, which may spell the name of a database otherwise
+        # than the schema it was asked for (lower_case_table_names)
         query = f"""
         SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name,
                REFERENCED_TABLE_NAME AS ref_table, REFERENCED_COLUMN_NAME AS ref_column,
-               CONSTRAINT_NAME AS constraint_name
+               CONSTRAINT_NAME AS constraint_name, REFERENCED_TABLE_SCHEMA AS ref_schema,
+               REFERENCED_TABLE_SCHEMA = TABLE_SCHEMA AS same_schema
         FROM information_schema.KEY_COLUMN_USAGE
         WHERE TABLE_SCHEMA = %s AND REFERENCED_TABLE_NAME IS NOT NULL{name_filter}
         ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
@@ -678,6 +681,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                     "ref_table": row["ref_table"],
                     "ref_column": row["ref_column"],
                     "constraint_name": row["constraint_name"],
+                    "ref_schema": schema if row["same_schema"] else row["ref_schema"],
                 }
             )
 

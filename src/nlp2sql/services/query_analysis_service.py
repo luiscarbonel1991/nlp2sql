@@ -5,38 +5,7 @@ from __future__ import annotations
 import re
 
 from ..core.entities import QueryIntent, QueryIntentContext, RetrievalPlan
-
-_STOP_WORDS = {
-    "a",
-    "all",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "for",
-    "from",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "last",
-    "me",
-    "of",
-    "on",
-    "or",
-    "show",
-    "the",
-    "this",
-    "to",
-    "was",
-    "what",
-    "which",
-    "with",
-}
+from ..utils.stopwords import STOP_WORDS as _STOP_WORDS
 
 _METRIC_KEYWORDS = {
     "amount",

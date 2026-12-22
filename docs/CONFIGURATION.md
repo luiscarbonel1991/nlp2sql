@@ -84,6 +84,7 @@ The PostgreSQL schema reads take no lock on a table, so a table that a migration
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NLP2SQL_MAX_SCHEMA_TOKENS` | `8000` | Maximum schema tokens sent to the model |
+| `NLP2SQL_MAX_SCHEMA_TABLES` | `20` | Most tables sent when the schema does not fit in `NLP2SQL_MAX_SCHEMA_TOKENS`: up to 10 chosen by relevance, then tables linked to them by a foreign key. At least 10; 10 adds no linked table |
 | `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` | `24` | Age at which the cached list of tables, columns and keys of a database stops being used |
 | `NLP2SQL_SCHEMA_REFRESH_HOURS` | `24` | Time since the last refresh after which `connect()` drops that cached list and the in-memory schema caches |
 | `NLP2SQL_EMBEDDINGS_DIR` | `./embeddings` | Disk location for schema indexes and table caches (`/tmp/nlp2sql_embeddings` if the working directory is read-only) |
@@ -94,6 +95,7 @@ The PostgreSQL schema reads take no lock on a table, so a table that a migration
 
 ```bash
 export NLP2SQL_MAX_SCHEMA_TOKENS=8000
+export NLP2SQL_MAX_SCHEMA_TABLES=20
 export NLP2SQL_SCHEMA_CACHE_TTL_HOURS=24
 export NLP2SQL_SCHEMA_REFRESH_HOURS=24
 export NLP2SQL_EMBEDDINGS_DIR=/data/nlp2sql/embeddings
@@ -113,6 +115,7 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 ### Practical Notes
 
 - `NLP2SQL_MAX_SCHEMA_TOKENS` controls how much schema detail can fit into the prompt. A schema that fits in it is sent whole, with the tables most relevant to the question first; a larger one is cut by relevance and compressed. Lower it to send fewer tables.
+- `NLP2SQL_MAX_SCHEMA_TABLES` limits the tables of a schema that does not fit in `NLP2SQL_MAX_SCHEMA_TOKENS`. Up to 10 are chosen by relevance to the question; then the tables one foreign key away from them are added, within the token budget, until there are this many: first the tables a chosen table references, then those named after a chosen one (`order_items` for `orders`), then those linked to more chosen tables, then by name. Raise it to send more of the tables a join may need, or set it to 10 to add none. A schema whose foreign keys are not declared, or not loaded (Redshift), gets no linked table.
 - `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` and `NLP2SQL_SCHEMA_REFRESH_HOURS` both end with the tables being read from the database again, and the shorter one decides. Lower both to pick up schema changes sooner, or run `nlp2sql cache clear --tables`.
 - Each `connect()` brings the schema index in line with the table list it reads: tables and columns that are new, or whose description changed, are embedded in one call to the embedding provider, the stored vectors of the others are kept, and dropped tables leave the index. A start with no change embeds nothing and writes nothing. So a table added to the database is embedded once, at the first connect after the table list is read again (see the two settings above), not at every question. `SchemaManager.refresh_schema()` does the same after `initialize()`.
 - `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments. A schema index in a directory that is not writable, or whose disk has less free space than a save needs, is used as it is, with a warning: nothing is embedded for it at connect, and the tables it holds no vector for are matched by their text.
@@ -282,7 +285,7 @@ nlp2sql query \
 The schema sent with a question depends on the size of the schema.
 
 - A schema that fits in `NLP2SQL_MAX_SCHEMA_TOKENS` is sent whole. Nothing has to be configured for the model to see every table. Semantic context is then for what the schema cannot say: how a metric is computed, which filter always applies, which of two similar tables is the right one.
-- A larger schema is cut by relevance to the question, and a question often needs a table it does not name. The names in `canonical_tables`, and the first three of `supporting_tables`, are added to the search for relevant tables. In a context for one subject, put the tables that subject cannot be answered without in `canonical_tables`. With any context, or none, use `schema_filters` (in `connect()`, or `--schema-filters` in the CLI) to leave out the tables that are never queried; see [Schema Filters](#schema-filters).
+- A larger schema is cut by relevance to the question, and a question often needs a table it does not name. Up to 10 tables are chosen by relevance, and the tables one foreign key away from them are added up to `NLP2SQL_MAX_SCHEMA_TABLES` (20 by default), so a link table such as `order_items` can come with `orders` without being named; a table further away, or in a schema without declared foreign keys, cannot. A question that matches no table gets the tables that came closest instead, or the tables that other tables reference most, and a warning is logged. The names in `canonical_tables`, and the first three of `supporting_tables`, are added to the search for relevant tables. In a context for one subject, put the tables that subject cannot be answered without in `canonical_tables`. With any context, or none, use `schema_filters` (in `connect()`, or `--schema-filters` in the CLI) to leave out the tables that are never queried; see [Schema Filters](#schema-filters).
 
 A metric with its expression, such as `"expression": "SUM(order_items.line_total)"`, tells the model where the value is. The name of the metric alone does not.
 
@@ -507,6 +510,7 @@ This is the recommended baseline for public experimentation.
 ```bash
 export NLP2SQL_LOG_LEVEL=INFO
 export NLP2SQL_MAX_SCHEMA_TOKENS=8000
+export NLP2SQL_MAX_SCHEMA_TABLES=20
 export NLP2SQL_SCHEMA_CACHE_TTL_HOURS=24
 export NLP2SQL_SCHEMA_REFRESH_HOURS=24
 export NLP2SQL_EMBEDDINGS_DIR=/data/nlp2sql/embeddings

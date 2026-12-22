@@ -1,0 +1,35 @@
+"""English words too common to tell one table or column of a schema from another."""
+
+# Read by the question analysis (business terms of the intent plan) and by the column
+# match of the schema analyzer
+STOP_WORDS = {
+    "a",
+    "all",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "how",
+    "i",
+    "in",
+    "is",
+    "it",
+    "last",
+    "me",
+    "of",
+    "on",
+    "or",
+    "show",
+    "the",
+    "this",
+    "to",
+    "was",
+    "what",
+    "which",
+    "with",
+}
