@@ -252,13 +252,24 @@ async def test_an_index_built_without_filters_sends_no_excluded_table(embeddings
 
 
 @pytest.mark.asyncio
-async def test_excluded_tables_held_by_the_index_never_reach_the_prompt(embeddings_dir: Path) -> None:
+async def test_excluded_tables_held_by_the_index_never_reach_the_prompt(
+    embeddings_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # An index that holds tables the filters exclude, where the filtered run looks for its
     # own: the embedding hits of those tables, of their columns too, are dropped
     repository = ShopRepository()
     await _service(repository, None)
     filtered_index = embeddings_dir / index_directory_name(URL, "public", FILTERS)
     shutil.copytree(embeddings_dir / _legacy_name(), filtered_index)
+
+    # Since 0.2.6 the start removes them from the index (#163); one that could not be
+    # brought up to date still holds them
+    async def not_synced(
+        self: SchemaEmbeddingManager, elements: list[dict[str, Any]], database_type: DatabaseType
+    ) -> None:
+        return None
+
+    monkeypatch.setattr(SchemaEmbeddingManager, "sync_schema_elements", not_synced)
 
     filtered = await _service(repository, FILTERS)
 
@@ -460,10 +471,11 @@ async def test_the_refresh_is_recorded_where_tables_refresh_due_looks(embeddings
     await filtered.initialize(DatabaseType.POSTGRES)
 
     assert not tables_refresh_due(URL, "public")
-    metadata = pickle.loads((embeddings_dir / _legacy_name() / "schema_metadata.pkl").read_bytes())  # noqa: S301
-    assert "last_refresh" in metadata
+    # In a file of its own since 0.2.6 (#163), not in the metadata of a schema index
+    assert [path.name for path in (embeddings_dir / _legacy_name()).iterdir()] == ["refresh_state.json"]
     filtered_index = filtered.embedding_manager.index_path
     assert filtered_index != embeddings_dir / _legacy_name()
+    assert not (filtered_index / "refresh_state.json").exists()
     assert "last_refresh" not in pickle.loads((filtered_index / "schema_metadata.pkl").read_bytes())  # noqa: S301
 
 

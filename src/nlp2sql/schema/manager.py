@@ -1,6 +1,7 @@
 """Schema manager that coordinates all schema strategies."""
 
 import hashlib
+import json
 import pickle
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,7 +17,13 @@ from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.schema_repository import SchemaRepositoryPort, TableInfo
 from ..ports.schema_strategy import SchemaContext
 from ..utils.logger import get_logger
-from ..utils.storage import EMBEDDINGS_LOCATION, get_data_directory, index_directory_name
+from ..utils.storage import (
+    EMBEDDINGS_LOCATION,
+    SaveInProgressError,
+    get_data_directory,
+    index_directory_name,
+    replace_files,
+)
 from .analyzer import RELEVANCE_THRESHOLD, SchemaAnalyzer
 from .embedding_manager import SchemaEmbeddingManager
 from .filters import filter_tables, schema_filters_key
@@ -28,6 +35,8 @@ logger = get_logger(__name__)
 _MIN_TABLE_TOKENS = 10
 
 # Next to the schema index: the last refresh of the repository's tables is recorded in it
+_REFRESH_STATE_FILE = "refresh_state.json"
+# The schema index's metadata, where 0.2.5 and earlier recorded the last refresh
 _METADATA_FILE = "schema_metadata.pkl"
 
 
@@ -45,7 +54,7 @@ def tables_refresh_due(database_url: str, schema_name: str) -> bool:
     ./embeddings if it is missing and probes it with a file it removes, or creates its /tmp
     fallback when ./embeddings is not writable).
     """
-    last_refresh = _read_last_refresh(_schema_metadata_file(database_url, schema_name))
+    last_refresh = _read_last_refresh(_refresh_state_directory(database_url, schema_name))
     return last_refresh is None or datetime.now() - last_refresh > _refresh_interval()
 
 
@@ -56,26 +65,31 @@ def record_tables_refresh(database_url: str, schema_name: str) -> None:
     service's SchemaManager then finds them in the repository's cache instead of refreshing
     them again.
     """
-    _write_last_refresh(_schema_metadata_file(database_url, schema_name), datetime.now(), _refresh_interval())
+    _write_last_refresh(_refresh_state_directory(database_url, schema_name), datetime.now(), _refresh_interval())
 
 
-def _schema_metadata_file(database_url: str, schema_name: str) -> Path:
-    return get_data_directory(*EMBEDDINGS_LOCATION) / index_directory_name(database_url, schema_name) / _METADATA_FILE
+def _refresh_state_directory(database_url: str, schema_name: str) -> Path:
+    return get_data_directory(*EMBEDDINGS_LOCATION) / index_directory_name(database_url, schema_name)
 
 
 def _refresh_interval() -> timedelta:
     return timedelta(hours=settings.schema_refresh_interval_hours)
 
 
-def _read_last_refresh(metadata_file: Path) -> datetime | None:
-    """Last refresh time from a metadata file."""
-    if not metadata_file.exists():
-        return None
+def _read_last_refresh(directory: Path) -> datetime | None:
+    """Last refresh time recorded in a schema index directory.
 
+    It is in refresh_state.json; in a directory where 0.2.5 or earlier recorded it, and
+    0.2.6 has not yet, in the schema index's metadata.
+    """
+    state_file = directory / _REFRESH_STATE_FILE
+    metadata_file = directory / _METADATA_FILE
     try:
-        with open(metadata_file, "rb") as f:
-            metadata = pickle.load(f)
-            last_refresh_str = metadata.get("last_refresh")
+        if state_file.exists():
+            return datetime.fromisoformat(json.loads(state_file.read_text())["last_refresh"])
+        if metadata_file.exists():
+            with open(metadata_file, "rb") as f:
+                last_refresh_str = pickle.load(f).get("last_refresh")
             if last_refresh_str:
                 return datetime.fromisoformat(last_refresh_str)
     except Exception as e:
@@ -83,20 +97,23 @@ def _read_last_refresh(metadata_file: Path) -> datetime | None:
     return None
 
 
-def _write_last_refresh(metadata_file: Path, last_refresh: datetime, refresh_interval: timedelta) -> None:
-    """Save the refresh time in a metadata file, keeping what else it holds."""
+def _write_last_refresh(directory: Path, last_refresh: datetime, refresh_interval: timedelta) -> None:
+    """Save the refresh time in refresh_state.json, in a schema index directory.
+
+    A file of its own: the schema index's metadata, where 0.2.5 kept it, is written only
+    with the index (rewriting it here could put an old copy next to a newer index). When
+    another process is recording a refresh at the same time, this one does not.
+    """
+    state = {
+        "last_refresh": last_refresh.isoformat(),
+        "refresh_interval_hours": refresh_interval.total_seconds() / 3600,
+    }
     try:
-        metadata = {}
-        if metadata_file.exists():
-            with open(metadata_file, "rb") as f:
-                metadata = pickle.load(f)
-
-        metadata["last_refresh"] = last_refresh.isoformat()
-        metadata["refresh_interval_hours"] = refresh_interval.total_seconds() / 3600
-
-        metadata_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(metadata_file, "wb") as f:
-            pickle.dump(metadata, f)
+        directory.mkdir(parents=True, exist_ok=True)
+        content = json.dumps(state).encode()
+        replace_files([(directory / _REFRESH_STATE_FILE, lambda f: f.write(content))])
+    except SaveInProgressError:
+        logger.debug("Refresh state not saved: another process is saving it", path=str(directory))
     except Exception as e:
         logger.warning("Failed to save refresh state", error=str(e))
 
@@ -153,14 +170,15 @@ class SchemaManager:
             )
             # The last refresh of the repository's tables, whose cache all filters share,
             # stays where tables_refresh_due() looks for it: next to the index without filters
-            self._refresh_state_file = (
-                self.embedding_manager.index_path.parent
-                / index_directory_name(repository.database_url, schema_name)
-                / _METADATA_FILE
+            self._refresh_state_dir = self.embedding_manager.index_path.parent / index_directory_name(
+                repository.database_url, schema_name
             )
         else:
             self.embedding_manager = embedding_manager
-            self._refresh_state_file = self.embedding_manager.index_path / _METADATA_FILE
+            self._refresh_state_dir = self.embedding_manager.index_path
+        # Only the index built here is kept in line with the tables: one given to the
+        # manager may serve other schema filters as well
+        self._owns_index = embedding_manager is None
 
         if analyzer is None:
             self.analyzer = SchemaAnalyzer(embedding_provider=embedding_provider)
@@ -174,80 +192,117 @@ class SchemaManager:
         self._last_refresh = None
         # Set when the caller refreshed the repository's tables just before initialize()
         self._refreshed_before_initialize = False
+        # Set by initialize(): refresh_schema() then brings the schema index up to date
+        self._database_type: DatabaseType | None = None
         self._schema_cache = {}
         self._table_relevance_cache = {}
 
         self._load_refresh_state_early()
 
     async def initialize(self, database_type: DatabaseType) -> None:
-        """Initialize schema manager with database schema."""
+        """Initialize schema manager with database schema.
+
+        Refreshes the repository's tables when it is due, reads the tables the schema
+        filters keep, and brings the schema index built by the manager in line with them
+        (SchemaEmbeddingManager.sync_schema_elements()): tables added or changed since it
+        was built are embedded, in one call to the embedding provider, and dropped tables
+        leave it. A failure to read the tables is logged when a schema index is on disk,
+        and a failure to embed them when the index held elements: the old index is then
+        used. Otherwise they are raised. A schema index given to the manager is only built
+        when it is empty, as before.
+        """
         try:
-            index_file = self.embedding_manager.index_path / "schema_index.faiss"
-            metadata_file = self.embedding_manager.index_path / "schema_metadata.pkl"
-
-            if index_file.exists() and metadata_file.exists():
-                try:
-                    with open(metadata_file, "rb") as f:
-                        metadata = pickle.load(f)
-                        existing_elements = len(metadata.get("id_to_schema", {}))
-
-                    if existing_elements > 0:
-                        logger.info(
-                            "Schema index already exists, skipping full initialization",
-                            elements=existing_elements,
-                        )
-                        await self._refresh_schema_if_needed()
-                        if self.embedding_provider:
-                            try:
-                                # Encoding a dummy text here cost one paid request per start
-                                # with remote providers; warmup() does nothing for them.
-                                await self.embedding_provider.warmup()
-                            except Exception as e:
-                                logger.warning("Embedding provider warmup failed", error=str(e))
-                        return
-                except Exception as e:
-                    logger.warning("Failed to check existing index, proceeding with full initialization", error=str(e))
-
+            index_existed = self._index_has_elements()
             await self._refresh_schema_if_needed()
+            self._keep_refresh_state()
 
-            tables = await self.repository.get_tables()
+            try:
+                tables = await self._get_cached_tables()
+            except Exception as e:
+                if not (self.embedding_manager.index_path / "schema_index.faiss").exists():
+                    raise
+                # As before 0.2.6, a start with a schema index needs no database
+                logger.warning("Failed to read the tables: the schema index is not brought up to date", error=str(e))
+                tables = None
 
-            tables = self._apply_schema_filters(tables)
+            if tables is not None:
+                if self._owns_index:
+                    await self._sync_index(tables, database_type, raise_errors=not index_existed)
+                elif not index_existed:
+                    await self.embedding_manager.add_schema_elements(self._schema_elements(tables), database_type)
+            self._database_type = database_type
 
-            schema_elements = []
-            for table in tables:
-                schema_elements.append(
-                    {
-                        "type": "table",
-                        "name": table.name,
-                        "description": table.description or f"Table {table.name}",
-                        "columns": [{"name": col["name"], "type": col["type"]} for col in table.columns],
-                        "foreign_keys": table.foreign_keys,
-                        "primary_keys": table.primary_keys,
-                    }
-                )
+            if index_existed and self.embedding_provider:
+                try:
+                    # Encoding a dummy text here cost one paid request per start
+                    # with remote providers; warmup() does nothing for them.
+                    await self.embedding_provider.warmup()
+                except Exception as e:
+                    logger.warning("Embedding provider warmup failed", error=str(e))
 
-                for column in table.columns:
-                    schema_elements.append(
-                        {
-                            "type": "column",
-                            "name": column["name"],
-                            "table_name": table.name,
-                            "data_type": column["type"],
-                            "nullable": column.get("nullable", True),
-                            "description": column.get("description", "") or f"Column {column['name']} in {table.name}",
-                        }
-                    )
-
-            await self.embedding_manager.add_schema_elements(schema_elements, database_type)
-
-            logger.info("Schema manager initialized", tables=len(tables), elements=len(schema_elements))
+            logger.info("Schema manager initialized", tables=None if tables is None else len(tables))
 
         except SchemaNotFoundException:
             raise
         except Exception as e:
             logger.error("Failed to initialize schema manager", error=str(e))
             raise SchemaException(f"Schema initialization failed: {e!s}")
+
+    def _index_has_elements(self) -> bool:
+        index = self.embedding_manager.index
+        return index is not None and index.ntotal > 0
+
+    @staticmethod
+    def _schema_elements(tables: list[TableInfo]) -> list[dict[str, Any]]:
+        """The schema elements of ``tables`` that the schema index holds: each table, then its columns."""
+        schema_elements = []
+        for table in tables:
+            schema_elements.append(
+                {
+                    "type": "table",
+                    "name": table.name,
+                    "description": table.description or f"Table {table.name}",
+                    "columns": [{"name": col["name"], "type": col["type"]} for col in table.columns],
+                    "foreign_keys": table.foreign_keys,
+                    "primary_keys": table.primary_keys,
+                }
+            )
+
+            for column in table.columns:
+                schema_elements.append(
+                    {
+                        "type": "column",
+                        "name": column["name"],
+                        "table_name": table.name,
+                        "data_type": column["type"],
+                        "nullable": column.get("nullable", True),
+                        "description": column.get("description", "") or f"Column {column['name']} in {table.name}",
+                    }
+                )
+        return schema_elements
+
+    async def _sync_index(self, tables: list[TableInfo], database_type: DatabaseType, *, raise_errors: bool) -> None:
+        """Bring the schema index in line with ``tables`` (see SchemaEmbeddingManager.sync_schema_elements()).
+
+        With ``raise_errors`` false a failure is logged instead, and the old index kept: the
+        tables it holds no vector for are matched by their text until the next start or
+        refresh_schema() tries again.
+        """
+        try:
+            await self.embedding_manager.sync_schema_elements(self._schema_elements(tables), database_type)
+        except Exception as e:
+            if raise_errors:
+                raise
+            indexed = self.embedding_manager.schema_to_id
+            missing = [table for table in tables if f"{database_type.value}:table:{table.name}" not in indexed]
+            logger.warning(
+                "Failed to bring the schema index up to date: the old index is kept, and the tables it holds "
+                "no vector for are matched by their text until the next start or refresh_schema()",
+                tables_without_vector=len(missing),
+                error=str(e),
+            )
+        # Relevance found with the old index is not served again
+        self._table_relevance_cache.clear()
 
     async def get_optimal_schema_context(
         self, query: str, database_type: DatabaseType, max_tokens: Optional[int] = None
@@ -394,7 +449,26 @@ class SchemaManager:
         }
 
     async def refresh_schema(self) -> None:
-        """Manually refresh schema cache."""
+        """Manually refresh schema cache.
+
+        Drops the repository's cached tables and the manager's own caches. After
+        initialize(), the tables are then read again (from the database, with the built-in
+        repositories) and the schema index built by the manager is brought in line with
+        them, which embeds new and changed tables with the embedding provider. A failure
+        there is logged, and the old index kept.
+        """
+        await self._refresh_tables()
+        if self._database_type is None or not self._owns_index:
+            return
+        try:
+            tables = await self._get_cached_tables()
+        except Exception as e:
+            logger.warning("Failed to read the tables: the schema index is not brought up to date", error=str(e))
+            return
+        await self._sync_index(tables, self._database_type, raise_errors=False)
+
+    async def _refresh_tables(self) -> None:
+        """Refresh the repository's tables, and drop what the manager cached of them."""
         await self.repository.refresh_schema()
         self._record_refresh()
 
@@ -489,29 +563,7 @@ class SchemaManager:
 
         # Use batch scoring for all tables to analyze (single API call)
         if tables_to_analyze:
-            table_dicts = [self._table_info_to_dict(t) for t in tables_to_analyze]
-
-            # Fetch precomputed embeddings from FAISS for tables being analyzed (zero API calls)
-            table_names_to_analyze = [t.name for t in tables_to_analyze]
-            precomputed_element_embeddings = await self.embedding_manager.get_table_embeddings(
-                table_names_to_analyze, database_type
-            )
-
-            # Prepare query embedding for reuse (avoid redundant API call in analyzer)
-            precomputed_query_emb: Optional[np.ndarray] = None
-            if query_embedding.size > 0:
-                precomputed_query_emb = query_embedding
-
-            # Batch score all tables (uses precomputed embeddings — zero additional API calls)
-            scored_tables = await self.analyzer.score_relevance_batch(
-                query,
-                table_dicts,
-                use_semantic=True,
-                precomputed_query_embedding=precomputed_query_emb,
-                precomputed_element_embeddings=precomputed_element_embeddings
-                if precomputed_element_embeddings
-                else None,
-            )
+            scored_tables = await self._score_tables(query, tables_to_analyze, database_type, query_embedding)
 
             for table_dict, score in scored_tables:
                 if score > 0.1:  # Minimum threshold
@@ -540,6 +592,42 @@ class SchemaManager:
             await self.cache.set(cache_key, relevant_tables)
 
         return relevant_tables
+
+    async def _score_tables(
+        self, query: str, tables: list[TableInfo], database_type: DatabaseType, query_embedding: np.ndarray
+    ) -> list[tuple[dict[str, Any], float]]:
+        """Score ``tables`` for ``query`` in batch, with the vectors of the schema index.
+
+        A table the index holds no vector for (it could not be brought up to date) is
+        scored by its text: embedding it here cost one request per table and question.
+        """
+        table_dicts = [self._table_info_to_dict(t) for t in tables]
+
+        # Fetch precomputed embeddings from FAISS for tables being analyzed (zero API calls)
+        precomputed_element_embeddings = await self.embedding_manager.get_table_embeddings(
+            [t.name for t in tables], database_type, encode_missing=False
+        )
+
+        # Prepare query embedding for reuse (avoid redundant API call in analyzer)
+        precomputed_query_emb: Optional[np.ndarray] = None
+        if query_embedding.size > 0:
+            precomputed_query_emb = query_embedding
+
+        # Batch score all tables (uses precomputed embeddings — zero additional API calls)
+        with_vector = [t for t in table_dicts if t["name"] in precomputed_element_embeddings]
+        without_vector = [t for t in table_dicts if t["name"] not in precomputed_element_embeddings]
+        scored_tables = []
+        if with_vector:
+            scored_tables += await self.analyzer.score_relevance_batch(
+                query,
+                with_vector,
+                use_semantic=True,
+                precomputed_query_embedding=precomputed_query_emb,
+                precomputed_element_embeddings=precomputed_element_embeddings,
+            )
+        if without_vector:
+            scored_tables += await self.analyzer.score_relevance_batch(query, without_vector, use_semantic=False)
+        return scored_tables
 
     @staticmethod
     def _embedding_table_scores(
@@ -573,22 +661,29 @@ class SchemaManager:
             self._last_refresh = self._load_refresh_state()
 
         if self._last_refresh is None or datetime.now() - self._last_refresh > self.refresh_interval:
-            await self.refresh_schema()
+            await self._refresh_tables()
 
     def _load_refresh_state_early(self) -> None:
-        """Load refresh state early in initialization if index exists."""
-        if self._refresh_state_file.exists():
-            self._last_refresh = self._load_refresh_state()
+        """Load refresh state early in initialization if one is recorded."""
+        self._last_refresh = self._load_refresh_state()
 
     def _load_refresh_state(self) -> Optional[datetime]:
-        """Load last refresh time from metadata file."""
-        return _read_last_refresh(self._refresh_state_file)
+        """Load last refresh time from the refresh state file."""
+        return _read_last_refresh(self._refresh_state_dir)
 
     def _save_refresh_state(self) -> None:
-        """Save refresh state to metadata file."""
+        """Save refresh state to the refresh state file."""
         if self._last_refresh is None:
             return
-        _write_last_refresh(self._refresh_state_file, self._last_refresh, self.refresh_interval)
+        _write_last_refresh(self._refresh_state_dir, self._last_refresh, self.refresh_interval)
+
+    def _keep_refresh_state(self) -> None:
+        """Record in refresh_state.json a refresh time read from the schema index's metadata.
+
+        Where 0.2.5 or earlier recorded it: a sync of the index writes that file again, without it.
+        """
+        if self._last_refresh is not None and not (self._refresh_state_dir / _REFRESH_STATE_FILE).exists():
+            self._save_refresh_state()
 
     def _record_refresh(self) -> None:
         """Record a refresh of the repository's tables done just now."""

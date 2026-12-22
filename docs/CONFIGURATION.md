@@ -114,7 +114,9 @@ The embedding provider is not set by an environment variable. `connect()` uses O
 
 - `NLP2SQL_MAX_SCHEMA_TOKENS` controls how much schema detail can fit into the prompt. A schema that fits in it is sent whole, with the tables most relevant to the question first; a larger one is cut by relevance and compressed. Lower it to send fewer tables.
 - `NLP2SQL_SCHEMA_CACHE_TTL_HOURS` and `NLP2SQL_SCHEMA_REFRESH_HOURS` both end with the tables being read from the database again, and the shorter one decides. Lower both to pick up schema changes sooner, or run `nlp2sql cache clear --tables`.
-- `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments.
+- Each `connect()` brings the schema index in line with the table list it reads: tables and columns that are new, or whose description changed, are embedded in one call to the embedding provider, the stored vectors of the others are kept, and dropped tables leave the index. A start with no change embeds nothing and writes nothing. So a table added to the database is embedded once, at the first connect after the table list is read again (see the two settings above), not at every question. `SchemaManager.refresh_schema()` does the same after `initialize()`.
+- `NLP2SQL_EMBEDDINGS_DIR` and `NLP2SQL_EXAMPLES_DIR` should point to persistent writable storage in long-lived deployments. A schema index in a directory that is not writable, or whose disk has less free space than a save needs, is used as it is, with a warning: nothing is embedded for it at connect, and the tables it holds no vector for are matched by their text.
+- Bringing the schema index up to date holds a second copy of its vectors in memory while the new index is built (elements × dimension × 4 bytes: about 1.1 GB at 10,000 tables with OpenAI embeddings), and its save needs free space in `NLP2SQL_EMBEDDINGS_DIR` for a copy of the index files, which are written whole before the old ones are replaced. Processes can share the directory: when two save the same index at once, one saves it and the other uses its new index without saving it.
 - changing the embedding provider or model for an existing cache usually requires `nlp2sql cache clear --embeddings`
 
 ### Generation Settings
@@ -476,8 +478,8 @@ of the keys and of the names in the lists does not count, but `"include_schemas"
 has its own index even when `public` is the only schema. Without filters, or with only the
 defaults (`"exclude_system_tables": True`, empty exclude lists, include lists set to `None`),
 the index is the one nlp2sql 0.2.4 and earlier built, so it is not built again. An index built by 0.2.4 with filters is under that same name: a connect
-with the same filters builds its own index once, a connect without filters keeps using it as
-0.2.4 did, though it holds only the tables those filters kept, and
+with the same filters builds its own index once, a connect without filters keeps using it
+and, since 0.2.6, embeds once the tables and columns those filters left out, and
 `nlp2sql cache clear --embeddings --database-url ...` removes both. The few-shot example
 index and the table cache do not depend on the filters.
 
