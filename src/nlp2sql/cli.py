@@ -1527,7 +1527,7 @@ class CacheFiles:
     tables_caches: list[Path]
 
 
-def _index_directories(bases: list[Path], file_names: tuple[str, ...], name: Optional[str]) -> list[Path]:
+def _index_directories(bases: list[Path], file_names: tuple[str, ...], names: Optional[list[str]]) -> list[Path]:
     """Directories holding an index: ``base/name`` for one database, else every subdirectory.
 
     For one database, the schema indexes built with schema filters are included: their
@@ -1537,31 +1537,46 @@ def _index_directories(bases: list[Path], file_names: tuple[str, ...], name: Opt
     """
     candidates: list[Path] = []
     for base in bases:
-        if name is not None:
+        if names is None:
+            candidates.extend([base, *sorted(path for path in base.iterdir() if path.is_dir())])
+            continue
+        for name in names:
             candidates.append(base / name)
             candidates.extend(sorted(path for path in base.glob(f"{name}-*") if path.is_dir()))
-        else:
-            candidates.extend([base, *sorted(path for path in base.iterdir() if path.is_dir())])
     return [directory for directory in candidates if any((directory / f).is_file() for f in file_names)]
+
+
+def _cached_schema_names(database_url: str, schema: str) -> list[str]:
+    """The names the caches of ``schema`` are kept under, the one of its table list first.
+
+    On MySQL and MariaDB "public" means the database of the URL, so that database has two.
+    """
+    if detect_database_type(database_url) is not DatabaseType.MYSQL:
+        return [schema]
+    from .adapters.mysql_repository import cached_schema_names
+
+    return cached_schema_names(database_url, schema)
 
 
 def find_cache_files(database_url: Optional[str] = None, schema: str = "public") -> CacheFiles:
     """Find schema indexes, example indexes and table caches, for one database or all."""
     embedding_bases = existing_data_directories(*EMBEDDINGS_LOCATION)
     example_bases = existing_data_directories(*EXAMPLES_LOCATION)
-    index_name = index_directory_name(database_url, schema) if database_url else None
+    index_names = None
 
     if database_url:
+        schema_names = _cached_schema_names(database_url, schema)
+        index_names = [index_directory_name(database_url, name) for name in schema_names]
         tables_dir = tables_cache_directory_name(database_url)
-        tables_caches = [base / tables_dir / f"tables_cache_{schema}.pkl" for base in embedding_bases]
+        tables_caches = [base / tables_dir / f"tables_cache_{schema_names[0]}.pkl" for base in embedding_bases]
         tables_caches = [path for path in tables_caches if path.is_file()]
     else:
         tables_caches = sorted(path for base in embedding_bases for path in base.glob("*/tables_cache_*.pkl"))
 
     return CacheFiles(
         bases=embedding_bases + example_bases,
-        schema_indexes=_index_directories(embedding_bases, SCHEMA_INDEX_FILES, index_name),
-        example_indexes=_index_directories(example_bases, EXAMPLE_INDEX_FILES, index_name),
+        schema_indexes=_index_directories(embedding_bases, SCHEMA_INDEX_FILES, index_names),
+        example_indexes=_index_directories(example_bases, EXAMPLE_INDEX_FILES, index_names),
         tables_caches=tables_caches,
     )
 
@@ -1616,7 +1631,12 @@ def _delete_files(paths: list[Path], keep_directories: list[Path]) -> list[Path]
 @click.option("--tables", is_flag=True, help="Clear table caches (re-read from the database on the next connect)")
 @click.option("--queries", is_flag=True, help="Kept for compatibility: nlp2sql keeps no query cache on disk")
 @click.option("--database-url", callback=validate_database_url, help="Clear only this database's caches")
-@click.option("--schema", default="public", show_default=True, help="Schema, used with --database-url")
+@click.option(
+    "--schema",
+    default="public",
+    show_default=True,
+    help="Schema, used with --database-url (MySQL and MariaDB: public is the database of the URL)",
+)
 def cache_clear(  # noqa: PLR0913 — one keyword per option
     clear_all: bool, embeddings: bool, tables: bool, queries: bool, database_url: Optional[str], schema: str
 ):
@@ -1657,7 +1677,12 @@ def cache_clear(  # noqa: PLR0913 — one keyword per option
 
 @cache.command("info")
 @click.option("--database-url", callback=validate_database_url, help="Show only this database's caches")
-@click.option("--schema", default="public", show_default=True, help="Schema, used with --database-url")
+@click.option(
+    "--schema",
+    default="public",
+    show_default=True,
+    help="Schema, used with --database-url (MySQL and MariaDB: public is the database of the URL)",
+)
 def cache_info(database_url: Optional[str], schema: str):
     """Show the caches nlp2sql keeps on disk, where they are and their size."""
     found = find_cache_files(database_url, schema)

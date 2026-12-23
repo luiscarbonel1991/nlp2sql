@@ -810,9 +810,14 @@ nlp2sql cache clear --tables         # table lists, re-read on the next connect
 nlp2sql cache clear --all --database-url postgresql://...   # one database only
 ```
 
-With `--database-url`, the schema indexes built with schema filters are included: each set of
-filters other than the defaults has its own index (see
-[Schema Filters](CONFIGURATION.md#schema-filters)).
+With `--database-url`, both commands act on the caches of one schema: the one `--schema` names,
+`public` by default. For MySQL and MariaDB the default means the database of the URL, as in
+`connect()`: leave `--schema` out or give the name of that database, and the same caches are
+found. Give the URL exactly as `connect()` got it: the caches are kept by its text, so
+`localhost` and `127.0.0.1` count as two databases.
+
+The schema indexes built with schema filters are included: each set of filters other than the
+defaults has its own index (see [Schema Filters](CONFIGURATION.md#schema-filters)).
 
 Clearing embeddings is required when switching embedding models or providers for an existing on-disk index.
 It is not needed when tables change: each connect brings the schema index in line with the

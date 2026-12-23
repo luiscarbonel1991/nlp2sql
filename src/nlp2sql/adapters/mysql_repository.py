@@ -153,6 +153,32 @@ def parse_mysql_url(url: str) -> dict[str, Any]:
     return params
 
 
+def _schema_of(schema_name: str | None, url_database: str) -> str:
+    """The database that ``schema_name`` names: the URL's for the default, "public"."""
+    return url_database if schema_name in (None, "", DEFAULT_SCHEMA_NAME) else schema_name
+
+
+def cached_schema_names(database_url: str, schema_name: str) -> list[str]:
+    """The names under which the caches of one database are kept on disk, for ``nlp2sql cache``.
+
+    The first is the database's own, which names its table list. The schema and example
+    indexes are named after the schema the caller of connect() gave, so those of the URL's
+    database can be under its name, under the default, "public", or under "". A URL that no
+    repository accepts has no caches: ``schema_name`` is returned as it is. Does not need
+    PyMySQL.
+    """
+    try:
+        url_database = parse_mysql_url(database_url)["database"]
+    except ConfigurationException:
+        return [schema_name]
+    database = _schema_of(schema_name, url_database)
+    if not database:
+        return [schema_name]
+    if database != url_database:
+        return [database]
+    return list(dict.fromkeys([database, DEFAULT_SCHEMA_NAME, ""]))
+
+
 def _quote_name(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
 
@@ -214,7 +240,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         self.database_url = connection_string
         self._connection_params = parse_mysql_url(connection_string)
         url_database = self._connection_params.pop("database")
-        self.schema_name = url_database if schema_name in (None, "", DEFAULT_SCHEMA_NAME) else schema_name
+        self.schema_name = _schema_of(schema_name, url_database)
         if not self.schema_name:
             raise ConfigurationException("The MySQL URL names no database: mysql://user:password@host:3306/database")
         # NLP2SQL_CONNECT_TIMEOUT, unless the URL sets one; with 0 PyMySQL's own, 10 s, applies
