@@ -415,7 +415,7 @@ The MCP server uses intelligent caching for optimal performance:
 - Database metadata queries are cached
 
 **Cache invalidation:**
-- Restart the MCP server to clear cache
+- After a table is added or changed, run `nlp2sql cache clear --tables` with the server's `NLP2SQL_EMBEDDINGS_DIR`, then restart the server. A restart alone reads the table list saved on disk, for up to 24 hours by default
 - Each database+provider combination has its own cache
 
 ## Security
