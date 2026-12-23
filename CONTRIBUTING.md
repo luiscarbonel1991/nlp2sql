@@ -75,7 +75,7 @@ All contributions must include comprehensive tests:
 uv run pytest -m "not integration and not llm"
 
 # Integration tests, against the Docker databases (cd docker && docker compose up -d postgres mysql mariadb)
-uv run pytest -m integration
+uv run pytest -m "integration and not llm"
 
 # Tests that call real LLM providers (need API keys and spend tokens)
 uv run pytest -m llm
@@ -192,7 +192,7 @@ Priority areas for enterprise contributions:
 - [ ] Run the unit tests (`uv run pytest -m "not integration and not llm"`)
 - [ ] Format and lint the files you changed (`uv run ruff format`, `uv run ruff check`): no new findings
 - [ ] Update documentation if needed
-- [ ] Test with example databases (`cd docker && docker compose up -d postgres mysql mariadb`, then `uv run pytest -m integration`)
+- [ ] Test with example databases (`cd docker && docker compose up -d postgres mysql mariadb`, then `uv run pytest -m "integration and not llm"`)
 
 ### 2. PR Requirements
 
