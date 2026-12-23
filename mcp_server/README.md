@@ -84,7 +84,7 @@ If you installed the package with `pip` into an environment of your own, point `
 "args": []
 ```
 
-**Provider keys go in the `env` block.** The server reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` from its own environment, and a client starts it in a directory of its choosing, so a `.env` file of your project is not a place it looks for them.
+**Provider keys go in the `env` block.** The server reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY` from its own environment, and a client starts it in a directory of its choosing, so a `.env` file of your project is not a place it looks for them. Claude Code replaces `${OPENAI_API_KEY}` in `.mcp.json` with the variable of your environment. The Claude Desktop documentation does not describe that replacement, so write the key itself there.
 
 **Coming from a clone of the repository?** Until 0.2.0rc22 the configuration pointed at `/path/to/nlp2sql/mcp_server/server.py`. That file still starts the server, and it will be removed in a later release: switch to the `nlp2sql-mcp` command.
 

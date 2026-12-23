@@ -101,6 +101,10 @@ Adapters implement those ports:
 | Semantic validation | no-op and custom validator implementations |
 | Query validation | regex-based validator today, swappable later |
 
+#### Adding a Database
+
+To use a database that is not built in, implement `SchemaRepositoryPort`, register the class with `RepositoryFactory.register(database_type, repository_class)`, and pass the same `database_type=` to `connect()`. [Common Parameters](API.md#common-parameters) says how `connect()` checks the schema of a registered class.
+
 ### Application Services
 
 The orchestration layer is centered on `QueryGenerationService`, which now composes several focused services:
