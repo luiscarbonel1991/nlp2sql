@@ -367,8 +367,9 @@ explain_sql("SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id 
 ```json
 {
   "explanation": "This query retrieves user names and their order counts, showing only users with more than 5 orders. It uses a LEFT JOIN to include all users, even those without orders.",
-  "tables_used": ["users", "orders"],
-  "complexity": "moderate"
+  "sql": "SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name HAVING COUNT(o.id) > 5",
+  "analysis": {},
+  "provider": "anthropic"
 }
 ```
 
@@ -414,7 +415,7 @@ The MCP server uses intelligent caching for optimal performance:
 - Database metadata queries are cached
 
 **Cache invalidation:**
-- Restart the MCP server to clear cache
+- After a table is added or changed, run `nlp2sql cache clear --tables` with the server's `NLP2SQL_EMBEDDINGS_DIR`, then restart the server. A restart alone reads the table list saved on disk, for up to 24 hours by default
 - Each database+provider combination has its own cache
 
 ## Security

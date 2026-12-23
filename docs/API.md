@@ -70,7 +70,7 @@ nlp = await nlp2sql.connect(
 - The schema is checked where its tables are read: `connect()` reads them with the repository's `get_tables()`, after its `initialize()` and before the service is built. The repository's `initialize()` does not check it, so on PostgreSQL `create_repository()` and `nlp2sql validate` work on a database that does not have the schema (by default `public`), and so does SQL that names the schema of each table, as the MCP tool `run_sql` may run. PostgreSQL's `get_tables()` raises `SchemaNotFoundException` for a schema that does not exist, and returns an empty list for one with no tables. In MySQL and MariaDB every connection opens the schema's database, so a missing one fails as soon as the repository connects, as in 0.2.3.
 - A repository class registered with `RepositoryFactory.register()`, a subclass of a built-in one included, is checked the same way, through its `get_tables()`: a schema for which it raises `SchemaNotFoundException` is reported as missing, and one for which it returns an empty list as a schema with no tables. Only the methods of the port are called, and its `initialize()`, if it has one, which runs once. With few-shot `examples` the examples are embedded before its tables are read, as in 0.2.3.
 - Redshift is not checked for existence, because a datashare schema need not be listed in `pg_namespace`: a schema that does not exist is reported there as one with no tables.
-- Each statement that reads the schema may run for `NLP2SQL_SCHEMA_TIMEOUT` seconds (60 by default), and each connection attempt may take `NLP2SQL_CONNECT_TIMEOUT` seconds (10 by default); see [Database Time Limits](CONFIGURATION.md#database-time-limits). A read that the limit stops raises `QueryGenerationException`, `Service initialization failed: Schema initialization failed: Failed to get tables: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): ...`, whose cause is the `SchemaException`. A connection that the limit stops keeps the driver's words, such as `Service initialization failed: Database initialization failed: connection to server at "10.0.0.5", port 5432 failed: timeout expired`.
+- Each statement that reads the schema may run for `NLP2SQL_SCHEMA_TIMEOUT` seconds (60 by default), and each connection attempt may take `NLP2SQL_CONNECT_TIMEOUT` seconds (10 by default; on MySQL and MariaDB, a server that accepts the connection and never answers is given up 5 seconds after the schema limit instead); see [Database Time Limits](CONFIGURATION.md#database-time-limits). A read that the limit stops raises `QueryGenerationException`, `Service initialization failed: Schema initialization failed: Failed to get tables: reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): ...`, whose cause is the `SchemaException`. A connection that the limit stops keeps the driver's words, such as `Service initialization failed: Database initialization failed: connection to server at "10.0.0.5", port 5432 failed: timeout expired`.
 - A configuration error, such as a database URL that cannot be read, a missing API key or provider SDK, or an embedding provider that cannot be created, is raised as in 0.2.3, before the database is reached. `connect()` opens the connections it opened in 0.2.3 (when the table list is due to be read again, after `NLP2SQL_SCHEMA_REFRESH_HOURS` or `NLP2SQL_SCHEMA_CACHE_TTL_HOURS`, it reads it at once instead of at the first question); with few-shot `examples`, the built-in PostgreSQL and MySQL adapters read the tables on a short-lived repository first, which takes one more connection.
 
 ### `hooks`
@@ -652,8 +652,9 @@ Without `--validate` or `--repair` the SQL is checked but not run: `[OK] SQL val
 means that the checks passed, and a line after it,
 `[INFO] SQL not executed (use --validate to run it)`, says that the SQL was not run. SQL that
 passes the checks can still fail when it runs. With either option, `[INFO] SQL not executed` is
-printed only for an answer that did not run. An answer with no SQL is never run, so its line
-has no hint, with or without the options.
+printed only for an answer that did not run. SQL that was refused when it was about to run gets no
+such line: its error, `Execution failed: ...`, is among the validation issues. An answer with no
+SQL is never run, so its line has no hint, with or without the options.
 
 `nlp2sql query` has no option for the statement timeout: with `--validate` or `--repair`, a
 query that runs longer than 30 s is cancelled, and its error, among the validation errors, says
@@ -678,7 +679,8 @@ nlp2sql did not change the SQL, as when its own LIMIT is larger than the cap.
 The validation lines come in this order: the verdict (`[OK] SQL validation: Passed` or
 `[WARNING] SQL validation issues: [...]`), then the warning for a question that asks to change
 data (`[WARNING] The question asks to change data ...`), if there is one, then
-`[INFO] SQL not executed`, if the SQL was not run, then the executed SQL and the cut, if any.
+`[INFO] SQL not executed`, if the SQL was not run nor refused, then the executed SQL and the cut,
+if any.
 
 ### `nlp2sql benchmark`
 
@@ -766,8 +768,9 @@ reports 0 rows, so `--min-rows` leaves no Redshift tables. Sizes are PostgreSQL'
 the pages of the table, of its TOAST table and of its indexes (`pg_class.relpages`), which
 VACUUM, ANALYZE and CREATE INDEX update. Reading them takes no lock on the table. On
 PostgreSQL 14 and later a table never vacuumed nor analyzed has no size (`-`); older versions
-give it the size of its indexes only. A small table can show about half its size on disk. The
-summary shows the connection string with the password replaced by `***`.
+give it the size of its indexes only. The free space and visibility maps that VACUUM creates,
+25 to 50 KB per table, are left out, so a small table can show half of its size on disk or less.
+The summary shows the connection string with the password replaced by `***`.
 
 A `--schema` that does not exist is an error (exit 1) that names the schemas that do, in
 every format. A schema with no tables is listed as empty, with a warning on stderr, and the
@@ -807,9 +810,14 @@ nlp2sql cache clear --tables         # table lists, re-read on the next connect
 nlp2sql cache clear --all --database-url postgresql://...   # one database only
 ```
 
-With `--database-url`, the schema indexes built with schema filters are included: each set of
-filters other than the defaults has its own index (see
-[Schema Filters](CONFIGURATION.md#schema-filters)).
+With `--database-url`, both commands act on the caches of one schema: the one `--schema` names,
+`public` by default. For MySQL and MariaDB the default means the database of the URL, as in
+`connect()`: leave `--schema` out or give the name of that database, and the same caches are
+found. Give the URL exactly as `connect()` got it: the caches are kept by its text, so
+`localhost` and `127.0.0.1` count as two databases.
+
+The schema indexes built with schema filters are included: each set of filters other than the
+defaults has its own index (see [Schema Filters](CONFIGURATION.md#schema-filters)).
 
 Clearing embeddings is required when switching embedding models or providers for an existing on-disk index.
 It is not needed when tables change: each connect brings the schema index in line with the

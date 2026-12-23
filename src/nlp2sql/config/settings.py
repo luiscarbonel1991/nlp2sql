@@ -108,6 +108,17 @@ class Settings(BaseSettings):
         except TypeError as error:
             raise ValueError(str(error)) from error
 
+    @field_validator("max_schema_tables", mode="before")
+    @classmethod
+    def validate_max_schema_tables(cls, v: object) -> object:
+        """An empty NLP2SQL_MAX_SCHEMA_TABLES counts as unset, as for NLP2SQL_MAX_ROWS.
+
+        Every other value goes to the field as it is, which takes a whole number of 10 or more.
+        """
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields["max_schema_tables"].default
+        return v
+
     @field_validator("connect_timeout", "schema_timeout", mode="before")
     @classmethod
     def validate_timeouts(cls, v: object, info: ValidationInfo) -> int:
