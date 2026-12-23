@@ -195,7 +195,7 @@ This step is what lets business meaning steer the rest of the pipeline without b
 
 - schema filters
 - disk-backed schema metadata
-- dense retrieval with embeddings
+- dense retrieval with embeddings, kept in a FAISS index
 - sparse retrieval with TF-IDF
 - score reuse during context compression
 
