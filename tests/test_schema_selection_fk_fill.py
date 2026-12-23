@@ -531,6 +531,22 @@ def test_the_table_limit_is_read_from_the_environment(monkeypatch: pytest.Monkey
         assert Settings().max_schema_tables == limit
 
 
+@pytest.mark.parametrize("value", ["", " "])
+def test_an_empty_table_limit_counts_as_unset(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """An MCP client that expands an unset ``${NLP2SQL_MAX_SCHEMA_TABLES}`` to nothing starts the server."""
+    monkeypatch.setenv("NLP2SQL_MAX_SCHEMA_TABLES", value)
+
+    assert Settings().max_schema_tables == DEFAULT_LIMIT
+
+
+@pytest.mark.parametrize("value", ["ten", "10.5"])
+def test_a_table_limit_that_is_not_a_whole_number_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("NLP2SQL_MAX_SCHEMA_TABLES", value)
+
+    with pytest.raises(ValidationError, match="NLP2SQL_MAX_SCHEMA_TABLES"):
+        Settings()
+
+
 @pytest.mark.parametrize("value", ["9", "0", "-1"])
 def test_a_table_limit_under_ten_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     """Fewer would leave out relevant tables that the intent plan of the prompt still names."""
