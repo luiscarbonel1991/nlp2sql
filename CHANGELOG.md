@@ -25,6 +25,8 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-23
+
 ### Changed
 
 - **Schema reads stop after 60 s by default, with an error that names the limit, and connection attempts after 10 s (behavior change).** Nothing bounded a schema read, so `connect()` could wait for as long as a lock or a slow catalog lasted, and a PostgreSQL or Redshift connection to a host that did not answer waited for the operating system (75 s on macOS), or without limit for a server that accepted the connection and never answered, as a MySQL connection did. Two settings, read from the environment or set on `nlp2sql.settings` before the repository is built, now bound them, in whole seconds from 0 to 31536000, where `0` means no limit; any other value is an error that names the variable:
