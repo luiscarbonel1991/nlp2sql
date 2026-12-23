@@ -11,6 +11,19 @@ Configuration falls into four buckets:
 - retrieval and cache behavior
 - runtime guidance for semantic context, examples, and execution modes
 
+## Optional Extras
+
+`pip install nlp2sql` brings the PostgreSQL and Redshift driver and the OpenAI, Anthropic and Gemini SDKs. An extra is the same package plus optional dependencies:
+
+| Install | What it adds |
+|---------|--------------|
+| `pip install 'nlp2sql[mysql]'` | The driver for MySQL and MariaDB |
+| `pip install 'nlp2sql[mcp]'` | The MCP server, for Claude Code, Claude Desktop and other MCP clients |
+| `pip install 'nlp2sql[embeddings-local]'` | Local embeddings with sentence-transformers |
+| `pip install 'nlp2sql[pgvector]'` | Few-shot examples stored in PostgreSQL with pgvector |
+
+Extras combine in one command: `pip install 'nlp2sql[mysql,mcp]'`. With uv, write `uv add` in place of `pip install`.
+
 ## Environment Variables
 
 ### Provider Credentials
@@ -35,7 +48,7 @@ export GOOGLE_API_KEY="AI..."
 |----------|-------------|
 | `DATABASE_URL` | Default connection URL used by scripts or tools |
 
-Supported formats:
+The scheme of the URL picks the database. Supported formats:
 
 ```bash
 export DATABASE_URL="postgresql://testuser:testpass@localhost:5432/testdb"

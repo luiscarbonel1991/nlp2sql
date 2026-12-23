@@ -138,6 +138,19 @@ not sent there. `provider` in `connect()` also takes a ready provider, such as
 `ProviderConfig.API_KEY_ENV_VARS` maps each provider to the environment variable its key is
 read from when `api_key` is not given: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY`.
 
+### Default Models
+
+Without `model`, each provider uses its default:
+
+| Provider | Default model | Context size | Max output | Best for |
+| -------- | ------------- | ------------ | ---------- | -------- |
+| OpenAI | `gpt-5.6-luna` | 1.05M (922K input) | 128K | Fast, low-cost general purpose usage |
+| Anthropic | `claude-sonnet-5` | 1M | 128K | Larger schemas and long prompts |
+| Gemini | `gemini-3.8-flash` | 1M | 64K | High-volume and very large contexts |
+
+Defaults are pinned snapshot IDs, not floating aliases. `ProviderConfig(model=...)` overrides any of
+them; for example `gpt-5.6-terra` is the higher-quality OpenAI option.
+
 
 ## `NLP2SQL.ask(...)`
 
@@ -175,7 +188,11 @@ result = await nlp.ask(
 | `generate_validate_repair` | Generate, validate, and attempt repair        |
 
 
-If you do not pass `execution_mode`, the library infers it from `validate` and `repair`.
+If you do not pass `execution_mode`, the library infers it from `validate` and `repair`:
+
+- Without either, the SQL is checked and returned, and it is not run.
+- `validate=True` runs the query in a read-only transaction and fills `rows` and `columns`.
+- `repair=True` does the same and, when the query fails or breaks a rule of the semantic context, sends the error back to the model for a corrected query. A query that runs longer than `timeout_seconds` is repaired once, and the same SQL is not run again ([Error Handling](#error-handling)).
 
 ### Row cap
 
@@ -293,6 +310,24 @@ The metadata payload is intentionally rich. Common fields include:
 
 Exact contents may vary by runtime path and enabled hooks.
 
+## `NLP2SQL.validate(...)`, `explain(...)` and `suggest(...)`
+
+The client has three more methods. None of them runs the SQL:
+
+```python
+sql = "SELECT region, COUNT(*) FROM users GROUP BY region"
+
+check = await nlp.validate(sql)       # column and dialect checks, and a review by the model
+answer = await nlp.explain(sql)       # answer["explanation"]: what the query does, in plain language
+ideas = await nlp.suggest("revenue")  # questions to ask, from the tables that match the text
+```
+
+| Method | Returns |
+| ------ | ------- |
+| `validate(sql)` | A dict with the model's review in `is_valid`, `errors` and `warnings`, the checks of nlp2sql in `column_errors` and `dialect_issues`, and `tokens_used`. `is_valid` is the model's verdict: read `column_errors` too. It always asks the model, whatever `llm_validation` says |
+| `explain(sql)` | A dict with `explanation`, `sql`, `analysis` and `provider` |
+| `suggest(partial, limit=5)` | A list of dicts, the most relevant first, with the question in `text`, and `type`, `table`, `relevance` and `description`. The questions are built from the names of tables and columns, without asking the chat model |
+
 ## Few-Shot Examples
 
 Pass examples as plain dictionaries and the library will build or reuse the retrieval index automatically:
@@ -324,7 +359,7 @@ If you need more control, provide an `ExampleRepositoryPort` implementation inst
 
 ## Semantic Context
 
-Semantic context may be passed either through `connect()` or per call via `ask()`.
+Use semantic context when the same question could map to more than one table or dimension. It may be passed either through `connect()` or per call via `ask()`.
 
 ```python
 from nlp2sql import (
@@ -332,17 +367,27 @@ from nlp2sql import (
     DomainRule,
     MetricDefinition,
     SemanticContext,
+    SemanticEntityMapping,
 )
 
 semantic_context = SemanticContext(
     domain="ecommerce_channel_performance",
     canonical_tables=["daily_channel_metrics"],
     required_filters=["s.code = 'na_flagship'"],
+    entity_mappings=[
+        SemanticEntityMapping(
+            source_term="North America flagship store",
+            target="store_scope",
+            resolved_value="na_flagship / North America",
+            filter_expression="s.code = 'na_flagship' AND s.region = 'North America'",
+        )
+    ],
     metric_definitions=[
         MetricDefinition(name="revenue", description="Channel revenue by day."),
         MetricDefinition(name="orders_count", description="Order count by day."),
     ],
     dimension_definitions=[
+        DimensionDefinition(name="metric_date", description="Daily grain."),
         DimensionDefinition(name="source_category", description="Channel grouping."),
     ],
     rules=[
@@ -356,10 +401,23 @@ semantic_context = SemanticContext(
 )
 
 result = await nlp.ask(
-    "Show revenue by source category for the flagship store",
+    "Show daily revenue and order count by source category for the North America flagship store",
     semantic_context=semantic_context,
 )
 ```
+
+`SemanticEntityMapping` ties a term your team uses to the data:
+
+| Field | Meaning |
+| ----- | ------- |
+| `source_term` | The term as people write it in a question |
+| `target` | What the term selects, such as a column or a scope |
+| `resolved_value` | The value it stands for |
+| `filter_expression` | Optional: the SQL condition that selects it |
+
+The model reads it as `source_term -> filter_expression`, or as `source_term -> target = resolved_value` when there is no `filter_expression`. The first five mappings of a context are written into the prompt.
+
+`filter_expression` is also a validation rule, like `required_filters`: a query that does not contain that text is not valid, with the error `SQL is missing required business filters: ...`. Case and repeated spaces do not count, but the alias does: with `s.code`, the SQL has to call the table `s`. The rule applies to every question the context is used for, also to one that does not name the term.
 
 This context covers one subject: no question it is used for can be answered without `daily_channel_metrics`. That matters, because `canonical_tables` is also a validation rule: a query that uses none of them is not valid, with the error `Expected one of the canonical tables [...]`, in every execution mode, and with `repair=True` the question is asked again once. For a context that covers a whole database, leave `canonical_tables` empty; [Which Tables Reach the Model](CONFIGURATION.md#which-tables-reach-the-model) says when to use `supporting_tables` instead.
 
@@ -534,6 +592,8 @@ timeouts of the question were already repaired from `error.metadata["timeouts_re
 `QueryGenerationService` adds before it asks the policy; a policy of your own can use it too.
 
 ## CLI Reference
+
+`nlp2sql --help` lists every command. `nlp2sql setup`, the interactive setup, is described in [Database Connection](CONFIGURATION.md#database-connection).
 
 ### `nlp2sql query`
 
