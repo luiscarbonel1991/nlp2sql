@@ -367,8 +367,9 @@ explain_sql("SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id 
 ```json
 {
   "explanation": "This query retrieves user names and their order counts, showing only users with more than 5 orders. It uses a LEFT JOIN to include all users, even those without orders.",
-  "tables_used": ["users", "orders"],
-  "complexity": "moderate"
+  "sql": "SELECT u.name, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name HAVING COUNT(o.id) > 5",
+  "analysis": {},
+  "provider": "anthropic"
 }
 ```
 
