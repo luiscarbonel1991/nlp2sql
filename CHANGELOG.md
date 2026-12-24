@@ -25,6 +25,17 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Installing nlp2sql next to an old version of five dependencies no longer leaves an environment that fails.** pip keeps a dependency that is already installed when the package allows its version, and nlp2sql allowed versions that do not work with the newest version of the others. Now pip updates them. A new environment already got newer versions, and nothing changes there. The new minimums:
+  - `faiss-cpu>=1.8.0.post1` (was 1.7.4). 1.7.4 does not load with `numpy` 2, which installing nlp2sql could bring, and then `import nlp2sql` failed with `numpy.core.multiarray failed to import`.
+  - `scikit-learn>=1.3.1` (was 1.3.0). 1.3.0 does not load with `numpy` 2 either, and building the schema index failed.
+  - `mcp>=1.21.1,<2` (had no minimum). `mcp` before 1.2 has no FastMCP: `nlp2sql-mcp` stopped with a message that said to run `pip install 'nlp2sql[mcp]'`, which changed nothing. `mcp` 1.2 to 1.21.0 does not load with `pydantic` 2.14. A package that needs an older `mcp` can no longer be installed next to `nlp2sql[mcp]`.
+  - `anthropic>=0.40.0` (was 0.18.0). Older versions cannot create a client with `httpx` 0.28 or later, so the Anthropic provider failed with `unexpected keyword argument 'proxies'`.
+  - `psycopg2-binary>=2.9.5` (was 2.9.0). 2.9 and 2.9.1 do not load on Python 3.11, and 2.9.5 is the first version with a wheel for it.
+
+  CI now checks each dependency at its oldest version next to the newest of the others, and runs the unit tests with all of them at their oldest.
+
 ## [0.2.6] - 2026-12-23
 
 ### Changed
