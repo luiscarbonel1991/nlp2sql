@@ -313,7 +313,11 @@ async def test_gemini_transient_errors_are_retried(fake_gemini, monkeypatch):
 @pytest.mark.asyncio
 async def test_gemini_unreachable_api_is_transient(monkeypatch):
     """httpx's ConnectError has no "Connection" in its name; it used to end the question at once."""
+    attempts = []
     monkeypatch.setattr(GeminiAdapter.generate_query.retry, "wait", wait_none())
+    monkeypatch.setattr(
+        GeminiAdapter.generate_query.retry, "after", lambda state: attempts.append(state.attempt_number)
+    )
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         closed_port = probe.getsockname()[1]
@@ -324,4 +328,4 @@ async def test_gemini_unreachable_api_is_transient(monkeypatch):
         await adapter.generate_query(_context())
 
     assert type(raised.value.__cause__).__name__ == "ConnectError"
-    assert GeminiAdapter.generate_query.statistics["attempt_number"] == 3
+    assert attempts == [1, 2, 3]
