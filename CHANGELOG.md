@@ -25,7 +25,7 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
-## [0.2.6] - 2026-12-24
+## [0.2.6rc2] - 2026-12-24
 
 ### Changed
 
