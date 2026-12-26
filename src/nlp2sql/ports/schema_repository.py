@@ -94,7 +94,9 @@ class SchemaRepositoryPort(ABC):
         Returns:
             Dictionary with:
                 - results: List of row dictionaries
-                - columns: List of column names
+                - columns: List of column names: the keys of each row, in order. The
+                  built-in repositories add a number to a name that repeats (count,
+                  count_2), so every column has its own key
                 - row_count: Number of rows returned
                 - execution_time_ms: Query execution time
             The built-in repositories also return:

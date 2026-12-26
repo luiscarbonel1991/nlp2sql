@@ -268,8 +268,8 @@ its rows in memory. The MCP tools have their own default of 100 rows, at most `N
 | `examples_used`      | `int`               | Count of selected examples                     |
 | `metadata`           | `dict[str, object]` | Runtime metadata for debugging and integration |
 | `validation`         | `dict[str, object]` | The checks behind `is_valid`: `errors`, `warnings`, `column_errors`, `dialect_issues`, `semantic_validation`, `llm_validation`, and `llm_validation_error` when the LLM review could not be done |
-| `rows`               | `list[dict] | None`  | Result rows when the query was executed (`validate=True`) and succeeded; at most `row_limit`, 1000 by default, values as returned by the database driver |
-| `columns`            | `list[str] | None`  | Column names of `rows`                         |
+| `rows`               | `list[dict] | None`  | Result rows when the query was executed (`validate=True`) and succeeded; at most `row_limit`, 1000 by default, values as returned by the database driver. Each row is a dict whose keys are `columns` |
+| `columns`            | `list[str] | None`  | Column names of `rows`, in the order of the SQL. Each column has a name of its own: when the database gives two of them the same one, the next one gets a number. On PostgreSQL, `SELECT COUNT(*), COUNT(DISTINCT user_id) ...` has `count` and `count_2` |
 | `truncated`          | `bool`              | True when the query returned more rows than `row_limit`; those were not read ([Row cap](#row-cap)) |
 | `row_limit`          | `int | None`        | The cap the query ran with; None when it ran with no cap or did not run |
 

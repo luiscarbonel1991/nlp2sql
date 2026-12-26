@@ -4,7 +4,9 @@ It answers the statements PostgreSQLRepository sends: the connection test of
 initialize(), the schema lookup in pg_namespace, the bulk query of get_tables(), the
 session settings of execute_query(), and any other query with ``rows``, whatever LIMIT
 it has. A query sent after ``SET ...;`` in the same execute, as the schema reads are, is
-answered as the query. Each table has one column, ``id``. It records the statements as
+answered as the query. As with psycopg2, a cursor gives tuples, and one opened with a
+``cursor_factory`` (RealDictCursor) gives dicts, which keep the last value of the columns
+that share a name. Each table has one column, ``id``. It records the statements as
 sent and their parameters, the parameters of every connection, the name of every cursor opened (None for a
 client cursor) and how each query was fetched. Patch it in with
 ``monkeypatch.setattr(psycopg2, "connect", fake.connect)``; install() does the same in a
@@ -26,8 +28,9 @@ class FakePostgres:
 
     database: str = "shop"
     tables: dict[str, list[str]] = field(default_factory=lambda: {"sales": ["orders"]})
-    # The answer to a query the repository does not send itself
-    rows: list[dict[str, Any]] = field(default_factory=lambda: [{"orders": 2}])
+    # The answer to a query the repository does not send itself. A row whose columns share a
+    # name is a list of (name, value) pairs
+    rows: list[dict[str, Any] | list[tuple[str, Any]]] = field(default_factory=lambda: [{"orders": 2}])
     statements: list[str] = field(default_factory=list)
     # The parameters each statement was sent with
     parameters: list[Any] = field(default_factory=list)
@@ -70,7 +73,7 @@ class FakePostgres:
             return [(1,)]
         if query.lstrip().upper().startswith("SET "):
             return []
-        return [dict(row) for row in self.rows]
+        return list(self.rows)
 
 
 def _after_settings(query: str) -> str:
@@ -110,7 +113,7 @@ class _Connection:
 
     def cursor(self, name: str | None = None, cursor_factory: object = None) -> "_Cursor":
         self.server.cursor_names.append(name)
-        return _Cursor(self.server, name)
+        return _Cursor(self.server, name, as_dicts=cursor_factory is not None)
 
     def set_session(self, **kwargs: Any) -> None:  # noqa: ANN401 - psycopg2's parameters
         return None
@@ -120,9 +123,10 @@ class _Connection:
 
 
 class _Cursor:
-    def __init__(self, server: FakePostgres, name: str | None = None) -> None:
+    def __init__(self, server: FakePostgres, name: str | None = None, *, as_dicts: bool = False) -> None:
         self.server = server
         self.name = name
+        self.as_dicts = as_dicts
         self.rows: list[Any] = []
         self.position = 0
         self.description: list[tuple[str]] | None = None
@@ -133,10 +137,14 @@ class _Cursor:
         text = query if isinstance(query, str) else "SET search_path"
         self.server.statements.append(text)
         self.server.parameters.append(params)
-        self.rows = self.server._answer(text, params)
+        rows = self.server._answer(text, params)
         self.position = 0
-        first = self.rows[0] if self.rows else None
-        self._description = [(name,) for name in first] if isinstance(first, dict) else None
+        self._description = None
+        if rows and isinstance(rows[0], dict | list):
+            pairs = [list(row.items()) if isinstance(row, dict) else row for row in rows]
+            self._description = [(name,) for name, _ in pairs[0]]
+            rows = [dict(row) if self.as_dicts else tuple(value for _, value in row) for row in pairs]
+        self.rows = rows
         # A named cursor only DECLAREs the query: its description comes with the first FETCH
         self.description = None if self.name else self._description
 

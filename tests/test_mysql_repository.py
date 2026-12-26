@@ -36,13 +36,14 @@ class FakeResult:
 
 
 class FakeCursor:
-    """A DictCursor, or with ``cursorclass`` "SSDictCursor" an unbuffered one."""
+    """A DictCursor, or the ``cursorclass`` asked for: "Cursor", which gives tuples, or
+    "SSCursor", which gives tuples too and is unbuffered."""
 
     def __init__(self, driver: "FakeDriver", cursorclass: str | None = None) -> None:
         self.driver = driver
         self.cursorclass = cursorclass
         self.description = (("n",),)
-        self._rows: list[dict[str, Any]] = []
+        self._rows: list[dict[str, Any] | tuple[Any, ...]] = []
         self._read = 0
         self._result: FakeResult | None = None
 
@@ -66,16 +67,21 @@ class FakeCursor:
             # The server sends no more rows than the LIMIT that ends the query, unless it
             # reads that LIMIT as part of a comment
             limit = None if self.driver.limit_ignored else re.search(r" LIMIT (\d+)$", query)
-            self._rows = [dict(row) for row in self.driver.rows][: int(limit.group(1)) if limit else None]
+            self._rows = self.driver.rows[: int(limit.group(1)) if limit else None]
+        if self._rows:
+            pairs = [list(row.items()) if isinstance(row, dict) else row for row in self._rows]
+            self.description = tuple((name,) for name, _ in pairs[0])
+            as_dicts = self.cursorclass in (None, "DictCursor")
+            self._rows = [dict(row) if as_dicts else tuple(value for _, value in row) for row in pairs]
         self._read = 0
-        if self.cursorclass == "SSDictCursor":
+        if self.cursorclass == "SSCursor":
             self._result = FakeResult()
 
-    def fetchall(self) -> list[dict[str, Any]]:
+    def fetchall(self) -> list[dict[str, Any] | tuple[Any, ...]]:
         self.driver.fetches.append("all")
         return self._rows
 
-    def fetchmany(self, size: int) -> list[dict[str, Any]] | tuple[()]:
+    def fetchmany(self, size: int) -> list[dict[str, Any] | tuple[Any, ...]] | tuple[()]:
         self.driver.fetches.append(size)
         if self.driver.fetch_error is not None:
             raise self.driver.fetch_error
@@ -115,9 +121,10 @@ class FakeDriver:
         self.errors: dict[str, Exception] = {}
         # The databases of information_schema.SCHEMATA
         self.schemata: list[str] = []
-        self.cursors = SimpleNamespace(DictCursor="DictCursor", SSDictCursor="SSDictCursor")
-        # The rows of any other query, whatever LIMIT it has
-        self.rows: list[dict[str, Any]] = [{"n": 1}]
+        self.cursors = SimpleNamespace(Cursor="Cursor", DictCursor="DictCursor", SSCursor="SSCursor")
+        # The rows of any other query, whatever LIMIT it has. A row whose columns share a
+        # name is a list of (name, value) pairs
+        self.rows: list[dict[str, Any] | list[tuple[str, Any]]] = [{"n": 1}]
         # Raised by fetchmany(), as PyMySQL raises a broken connection's error; by an
         # unbuffered cursor's close() when it reads the rest of the result; and by close()
         # of the connection
@@ -452,7 +459,7 @@ async def test_reads_the_cap_and_one_more_row_on_an_unbuffered_cursor(numbers: F
     assert result["results"] == NUMBERS[:1000]
     assert (result["row_count"], result["truncated"], result["row_limit"]) == (1000, True, 1000)
     # The timeout is set on the buffered cursor, before the unbuffered one runs anything
-    assert numbers.cursor_classes == [None, "SSDictCursor"]
+    assert numbers.cursor_classes == [None, "SSCursor"]
     # The server sent 1001 rows, all read: one more fetch reads the end of the result
     assert numbers.fetches == [1001, 1]
     assert numbers.closed_active == [False]
@@ -523,7 +530,7 @@ async def test_no_cap_reads_every_row_on_a_buffered_cursor(numbers: FakeDriver) 
     assert result["executed_sql"] == sql
     assert numbers.statements[-1] == sql
     assert (result["row_count"], result["truncated"], result["row_limit"]) == (2500, False, None)
-    assert "SSDictCursor" not in numbers.cursor_classes
+    assert "SSCursor" not in numbers.cursor_classes
     assert numbers.fetches == ["all"]
 
 
