@@ -45,6 +45,49 @@ def test_side_effecting_functions_are_rejected(sql):
     assert "prohibited function" in error
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        "dblink_connect('dbname=prod')",
+        "pg_log_backend_memory_contexts(pid)",
+        "pg_ls_dir('.')",
+        "pg_stat_file('postgresql.conf')",
+        "pg_rotate_logfile()",
+        "lo_unlink(4242)",
+        "pg_advisory_lock(1)",
+        "pg_try_advisory_xact_lock(1, 2)",
+        "pg_logical_emit_message(false, 'a', 'b')",
+        "pg_switch_wal()",
+        "pg_backup_start('nightly')",
+        "pg_drop_replication_slot('standby')",
+        "pg_replication_origin_advance('a', '0/1')",
+        "pg_stat_reset()",
+        "gin_clean_pending_list('posts_body_idx')",
+    ],
+)
+def test_functions_that_act_outside_the_query_are_rejected(call: str) -> None:
+    assert is_safe_query(f"SELECT {call}") == (False, f"Query calls prohibited function {call.split('(')[0]}()")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "pg_size_pretty(pg_total_relation_size('orders'))",
+        "pg_get_viewdef('monthly_sales')",
+        "txid_current()",
+        "currval('orders_id_seq')",
+        "pg_current_wal_lsn()",
+        "random()",
+        "clock_timestamp()",
+        "lo_get(4242)",
+        # Sent at the COMMIT, and execute_query() ends with a ROLLBACK
+        "pg_notify('orders', 'read')",
+    ],
+)
+def test_functions_that_only_read_or_compute_are_allowed(call: str) -> None:
+    assert is_safe_query(f"SELECT {call}") == (True, "")
+
+
 @pytest.mark.parametrize("dialect", [None, DatabaseType.MYSQL])
 @pytest.mark.parametrize("character", ["\0", "\ud800", "\udca0", "\udfff"], ids=["nul", "first", "raw-byte", "last"])
 def test_text_with_a_character_no_server_reads_as_one_is_rejected(character: str, dialect: object) -> None:
@@ -89,6 +132,10 @@ def test_literals_and_comments_cannot_hide_code(sql, reason):
         "SELECT pg_sleep/**/(5)",
         "SELECT query_to_xml('select pg_read_file(''/etc/passwd'')', true, true, '')",
         "SELECT * FROM ts_stat('select to_tsvector(body) from posts')",
+        "SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')",
+        "SELECT * FROM crosstab('SELECT region, month, total FROM sales') AS t(region text, jan int, feb int)",
+        "SELECT * FROM connectby('staff', 'id', 'boss_id', '1', 3) AS t(id int, boss_id int, level int)",
+        "SELECT * FROM xpath_table('id', 'body', 'posts', '/a', 'true') AS t(id int, a text)",
     ],
 )
 def test_prohibited_functions_are_found_however_they_are_written(sql):
