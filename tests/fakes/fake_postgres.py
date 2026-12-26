@@ -13,6 +13,7 @@ client cursor) and how each query was fetched. Patch it in with
 child process, such as the MCP server of tests/fakes/mcp_tools.py.
 """
 
+import socket
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -110,6 +111,11 @@ def _table_row(schema: str, name: str) -> dict[str, Any]:
 class _Connection:
     def __init__(self, server: FakePostgres) -> None:
         self.server = server
+        # Connected to nothing, for the client's limit to watch
+        self._socket = socket.socket()
+
+    def fileno(self) -> int:
+        return self._socket.fileno()
 
     def cursor(self, name: str | None = None, cursor_factory: object = None) -> "_Cursor":
         self.server.cursor_names.append(name)
@@ -119,7 +125,7 @@ class _Connection:
         return None
 
     def close(self) -> None:
-        return None
+        self._socket.close()
 
 
 class _Cursor:

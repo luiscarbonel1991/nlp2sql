@@ -84,9 +84,9 @@ async def test_a_top_n_query_with_its_own_small_limit_is_read_on_a_client_cursor
     # Its LIMIT, at most the cap, bounds the result: no named cursor, so PostgreSQL can plan it in parallel
     cursors: list[bool] = []
 
-    def record(conn: object, query: str, cap: int | None, *, server_side: bool) -> tuple:
+    def record(*args: object, server_side: bool, **others: object) -> tuple:
         cursors.append(server_side)
-        return read_rows(conn, query, cap, server_side=server_side)
+        return read_rows(*args, server_side=server_side, **others)
 
     monkeypatch.setattr("nlp2sql.adapters.postgres_repository.read_rows", record)
 

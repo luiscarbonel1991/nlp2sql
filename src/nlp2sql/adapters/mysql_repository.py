@@ -12,6 +12,7 @@ another database of the same server.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -26,6 +27,7 @@ from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
 from ..core.statement_timeout import (
     client_timeout_error,
     schema_limit_error,
+    schema_not_answered_error,
     schema_timeout_error,
     statement_timeout_error,
 )
@@ -34,7 +36,7 @@ from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, Tabl
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
 from ._tables_cache import TablesCacheMixin
-from ._timeouts import connect_timeout, schema_timeout
+from ._timeouts import CLIENT_TIMEOUT_MARGIN_SECONDS, connect_timeout, schema_timeout
 
 if TYPE_CHECKING:
     from pymysql.connections import Connection
@@ -48,10 +50,6 @@ DEFAULT_PORT = 3306
 DEFAULT_SCHEMA_NAME = "public"
 DIALECT = "mysql"
 
-# Seconds the client waits beyond the server's own statement timeout before it drops the
-# connection. MySQL's max_execution_time does not interrupt every statement.
-CLIENT_TIMEOUT_MARGIN_SECONDS = 5
-
 # Above this many names, the keys and columns of the whole schema are read and filtered
 # here instead of sending the names in an IN (...) list
 MAX_NAMES_IN_QUERY = 100
@@ -64,8 +62,11 @@ DATABASE_ACCESS_DENIED = 1044  # ER_DBACCESS_DENIED_ERROR
 # The statement timeout stopped the query: max_execution_time on MySQL, max_statement_time
 # on MariaDB
 STATEMENT_TIMEOUT_ERRORS = frozenset({3024, 1969})  # ER_QUERY_TIMEOUT, ER_STATEMENT_TIMEOUT
-# PyMySQL's error when the connection breaks or, with "(timed out)", when read_timeout passed
+# PyMySQL's error when the connection breaks or, with READ_TIMED_OUT, when read_timeout passed
 SERVER_LOST = 2013  # CR_SERVER_LOST
+# Python's words for read_timeout, without and with TLS (#189). A connection that the system
+# gave up says "[Errno 110] Connection timed out" there
+READ_TIMED_OUT = re.compile(r"\((?:The read operation )?timed out\)", re.IGNORECASE)
 # lock_wait_timeout stopped a statement that waited for a metadata lock, such as a schema read
 # behind ALTER TABLE
 LOCK_WAIT_TIMEOUT = 1205  # ER_LOCK_WAIT_TIMEOUT
@@ -188,6 +189,11 @@ def _error_code(error: BaseException) -> int | None:
     """The server's error number of a PyMySQL error, None for any other exception."""
     code = error.args[0] if error.args else None
     return code if isinstance(code, int) else None
+
+
+def _read_timed_out(error: BaseException) -> bool:
+    """Whether PyMySQL gave the connection up at read_timeout, with or without TLS."""
+    return _error_code(error) == SERVER_LOST and READ_TIMED_OUT.search(str(error)) is not None
 
 
 def _columns(cursor: Any) -> list[str]:  # noqa: ANN401 - a PyMySQL cursor
@@ -347,10 +353,12 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                     schema_timeout_error(self._schema_timeout, words, waited_seconds=self._schema_lock_wait_timeout())
                 )
             return SchemaException(schema_timeout_error(self._schema_timeout, words))
-        if code == SERVER_LOST and "(timed out)" in words and self._initialized:
+        if _read_timed_out(error) and self._initialized:
             if self._schema_read_timeout is not None:
                 return SchemaException(
-                    schema_timeout_error(self._schema_timeout, words, waited_seconds=self._schema_read_timeout)
+                    schema_not_answered_error(
+                        self._schema_timeout, "NLP2SQL_SCHEMA_TIMEOUT", self._schema_read_timeout, words
+                    )
                 )
             return SchemaException(schema_limit_error("the read_timeout of the URL", words))
         return None
@@ -820,9 +828,8 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
     @staticmethod
     def _execution_error(error: BaseException, timeout_seconds: int) -> str:
         """The message of a failed query; for a timeout it names the limit."""
-        code = _error_code(error)
-        if code in STATEMENT_TIMEOUT_ERRORS:
+        if _error_code(error) in STATEMENT_TIMEOUT_ERRORS:
             return statement_timeout_error(timeout_seconds, str(error))
-        if code == SERVER_LOST and "(timed out)" in str(error):
+        if _read_timed_out(error):
             return client_timeout_error(timeout_seconds, timeout_seconds + CLIENT_TIMEOUT_MARGIN_SECONDS, str(error))
         return f"Query execution failed: {error!s}"

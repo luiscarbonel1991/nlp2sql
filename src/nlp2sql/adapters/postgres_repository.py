@@ -18,6 +18,7 @@ from psycopg2.extras import RealDictCursor
 from ..core.row_limit import check_max_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_explain, is_safe_query, literal_outer_limit
 from ..core.statement_timeout import (
+    client_timeout_error,
     is_postgres_statement_timeout,
     postgres_schema_read_error,
     statement_timeout_error,
@@ -26,9 +27,16 @@ from ..exceptions import ConfigurationException, SchemaException, SchemaNotFound
 from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
+from ._client_limit import ServerNotAnsweringError, client_limit, schema_read_limit
 from ._psycopg2_rows import read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
-from ._timeouts import add_libpq_connect_timeout, libpq_schema_timeout, libpq_schema_timeout_statement
+from ._timeouts import (
+    add_libpq_connect_timeout,
+    client_timeout,
+    libpq_schema_limit,
+    libpq_schema_timeout,
+    libpq_schema_timeout_statement,
+)
 
 logger = get_logger(__name__)
 
@@ -103,6 +111,8 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         add_libpq_connect_timeout(self._connection_params)
         # The statement_timeout of a schema read, NLP2SQL_SCHEMA_TIMEOUT; 0 when nlp2sql sets none
         self._schema_timeout = libpq_schema_timeout(self._connection_params)
+        # The client stops waiting for a schema read a little after it, or after the user's own
+        self._schema_limit = libpq_schema_limit(self._connection_params)
         self._initialized = False
         # Schemas pg_namespace has: each is looked up once
         self._schemas_found: set[str] = set()
@@ -162,7 +172,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             if schema_read:
-                self._execute_schema_read(cursor, query, params)
+                self._execute_schema_read(conn, cursor, query, params)
             else:
                 cursor.execute(query, params)
             results = cursor.fetchall()
@@ -171,20 +181,28 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         finally:
             conn.close()
 
-    def _execute_schema_read(self, cursor: "psycopg2.extensions.cursor", query: str, params: object = None) -> None:
+    def _execute_schema_read(
+        self,
+        conn: "psycopg2.extensions.connection",
+        cursor: "psycopg2.extensions.cursor",
+        query: str,
+        params: object = None,
+    ) -> None:
         """Execute ``query`` on ``cursor`` with the statement_timeout of a schema read.
 
         ``SET LOCAL statement_timeout = <ms>`` goes in the same execute as the query: no
         extra round trip, and the transaction that set_session(readonly=True) begins ends it.
 
         Raises:
-            SchemaException: A time limit stopped the read; the message names it.
+            SchemaException: A time limit stopped the read, the server's or, when it did not
+                answer, the client's; the message names it.
             Exception: Any other error, as psycopg2 raised it.
         """
         timeout_statement = libpq_schema_timeout_statement(self._schema_timeout)
         started = time.monotonic()
         try:
-            cursor.execute(f"{timeout_statement}; {query}" if timeout_statement else query, params)
+            with schema_read_limit(conn, self._schema_limit):
+                cursor.execute(f"{timeout_statement}; {query}" if timeout_statement else query, params)
         except Exception as e:
             message = postgres_schema_read_error(
                 e, elapsed_seconds=time.monotonic() - started, timeout_seconds=self._schema_timeout
@@ -209,10 +227,13 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
 
             def test_connection():
                 conn = self._get_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT 1")
-                cursor.close()
-                conn.close()
+                try:
+                    with schema_read_limit(conn, self._schema_limit):
+                        cursor = conn.cursor()
+                        cursor.execute("SELECT 1")
+                        cursor.close()
+                finally:
+                    conn.close()
 
             await asyncio.to_thread(test_connection)
 
@@ -262,6 +283,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         try:
             cursor = conn.cursor()
             self._execute_schema_read(
+                conn,
                 cursor,
                 "SELECT current_database(), EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
                 (schema,),
@@ -269,7 +291,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             database, exists = cursor.fetchone()
             if exists:
                 return database, None
-            self._execute_schema_read(cursor, USER_SCHEMAS_QUERY)
+            self._execute_schema_read(conn, cursor, USER_SCHEMAS_QUERY)
             return database, [row[0] for row in cursor.fetchall()]
         finally:
             conn.close()
@@ -959,20 +981,29 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             start_time = time.time()
             conn = self._get_connection()
             try:
-                cursor = conn.cursor()
-                # Set search_path so unqualified table names resolve to our schema
-                cursor.execute(
-                    psycopg2_sql.SQL("SET search_path TO {}, public").format(psycopg2_sql.Identifier(self.schema_name))
-                )
-                cursor.execute(f"SET statement_timeout TO {timeout_seconds * 1000}")
-                # set_session(readonly=True) covers only the transaction it begins; a COMMIT
-                # inside the query would start one that can write, unless this is the default
-                cursor.execute("SET default_transaction_read_only = on")
-                cursor.close()
+                # Each statement has the whole limit: it starts again before the query
+                with client_limit(conn, client_timeout(timeout_seconds)) as restart_limit:
+                    cursor = conn.cursor()
+                    # Set search_path so unqualified table names resolve to our schema
+                    cursor.execute(
+                        psycopg2_sql.SQL("SET search_path TO {}, public").format(
+                            psycopg2_sql.Identifier(self.schema_name)
+                        )
+                    )
+                    restart_limit()
+                    cursor.execute(f"SET statement_timeout TO {timeout_seconds * 1000}")
+                    # set_session(readonly=True) covers only the transaction it begins; a COMMIT
+                    # inside the query would start one that can write, unless this is the default
+                    restart_limit()
+                    cursor.execute("SET default_transaction_read_only = on")
+                    cursor.close()
 
-                # Execute the actual query
-                sent.append(time.monotonic())
-                rows, columns, truncated = read_rows(conn, executed_sql, limit, server_side=server_side)
+                    # Execute the actual query
+                    restart_limit()
+                    sent.append(time.monotonic())
+                    rows, columns, truncated = read_rows(
+                        conn, executed_sql, limit, server_side=server_side, restart_limit=restart_limit
+                    )
 
                 execution_time_ms = round((time.time() - start_time) * 1000, 2)
 
@@ -1008,6 +1039,8 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             elapsed = time.monotonic() - sent[0] if sent else None
             # The error can quote the LIMIT added here: the SQL that ran goes with it
             details = {"executed_sql": executed_sql}
+            if isinstance(e, ServerNotAnsweringError):
+                raise SchemaException(client_timeout_error(timeout_seconds, e.waited_seconds), details) from e
             if is_postgres_statement_timeout(e, elapsed_seconds=elapsed, timeout_seconds=timeout_seconds):
                 raise SchemaException(statement_timeout_error(timeout_seconds, str(e)), details) from e
             raise SchemaException(f"Query execution failed: {e!s}", details)

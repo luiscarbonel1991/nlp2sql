@@ -14,6 +14,7 @@ from psycopg2.extras import RealDictCursor
 from ..core.row_limit import check_max_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
 from ..core.statement_timeout import (
+    client_timeout_error,
     is_postgres_statement_timeout,
     postgres_schema_read_error,
     statement_timeout_error,
@@ -25,9 +26,17 @@ from ..ports.schema_repository import (
     TableInfo,
 )
 from ..utils.logger import get_logger
+from ._client_limit import ServerNotAnsweringError, client_limit, schema_read_limit
 from ._psycopg2_rows import read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
-from ._timeouts import add_libpq_connect_timeout, libpq_schema_timeout, libpq_schema_timeout_statement
+from ._timeouts import (
+    NO_SCHEMA_LIMIT,
+    add_libpq_connect_timeout,
+    client_timeout,
+    libpq_schema_limit,
+    libpq_schema_timeout,
+    libpq_schema_timeout_statement,
+)
 
 logger = get_logger(__name__)
 
@@ -52,6 +61,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         add_libpq_connect_timeout(self._connection_params)
         # The statement_timeout of a schema read, NLP2SQL_SCHEMA_TIMEOUT; 0 when nlp2sql sets none
         self._schema_timeout = libpq_schema_timeout(self._connection_params)
+        # The client stops waiting for a schema read a little after it, or after the user's own
+        self._schema_limit = libpq_schema_limit(self._connection_params)
         self._initialized = False
         self._cache_dir: Optional[Path] = None
         # System view configuration (auto-detected at init)
@@ -115,22 +126,25 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
 
             def test_connection():
                 conn = self._get_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT 1")
-                cursor.close()
-                conn.close()
+                try:
+                    with schema_read_limit(conn, self._schema_limit):
+                        cursor = conn.cursor()
+                        cursor.execute("SELECT 1")
+                        cursor.close()
+                finally:
+                    conn.close()
 
             await asyncio.to_thread(test_connection)
-            await self._detect_system_views()
 
-            self._initialized = True
-            logger.info("Redshift repository initialized", table_view=self._table_view)
-
-        except SchemaException:
-            raise
         except Exception as e:
             logger.error("Failed to initialize Redshift repository", error=str(e))
-            raise SchemaException(f"Database initialization failed: {e!s}")
+            raise SchemaException(f"Database initialization failed: {e!s}") from e
+
+        # Its error says that the initialization failed
+        await self._detect_system_views()
+
+        self._initialized = True
+        logger.info("Redshift repository initialized", table_view=self._table_view)
 
     async def _detect_system_views(self) -> None:
         """Auto-detect which system views are available for this connection.
@@ -210,17 +224,22 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
         The sample rows of a table are not a schema read.
 
         Raises:
-            SchemaException: A time limit stopped the schema read; the message names it.
+            SchemaException: A time limit stopped the schema read, the server's or, when it did
+                not answer, the client's; the message names it.
         """
         conn = self._get_connection()
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             timeout_statement = libpq_schema_timeout_statement(self._schema_timeout) if schema_read else ""
-            if timeout_statement:
-                cursor.execute(timeout_statement)
+            limit = self._schema_limit if schema_read else NO_SCHEMA_LIMIT
             started = time.monotonic()
             try:
-                cursor.execute(query, params)
+                with schema_read_limit(conn, limit) as restart_limit:
+                    if timeout_statement:
+                        cursor.execute(timeout_statement)
+                        restart_limit()
+                        started = time.monotonic()
+                    cursor.execute(query, params)
             except Exception as e:
                 if not schema_read:
                     raise
@@ -651,20 +670,26 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             start_time = time.time()
             conn = self._get_connection()
             try:
-                cursor = conn.cursor()
-                # Set search_path so unqualified table names resolve to our schema
-                cursor.execute(
-                    psycopg2_sql.SQL("SET search_path TO {}, public").format(psycopg2_sql.Identifier(self.schema_name))
-                )
-                cursor.execute(f"SET statement_timeout TO {timeout_seconds * 1000}")
-                cursor.close()
+                # Each statement has the whole limit: it starts again before the query
+                with client_limit(conn, client_timeout(timeout_seconds)) as restart_limit:
+                    cursor = conn.cursor()
+                    # Set search_path so unqualified table names resolve to our schema
+                    cursor.execute(
+                        psycopg2_sql.SQL("SET search_path TO {}, public").format(
+                            psycopg2_sql.Identifier(self.schema_name)
+                        )
+                    )
+                    restart_limit()
+                    cursor.execute(f"SET statement_timeout TO {timeout_seconds * 1000}")
+                    cursor.close()
 
-                # Execute the actual query. A named cursor would read no more than it
-                # fetches, but Redshift materializes a cursor's result on the leader node,
-                # caps its size per node type and fetches at most 1000 rows at a time on a
-                # single node: untested without a cluster, so a client cursor
-                sent.append(time.monotonic())
-                rows, columns, truncated = read_rows(conn, executed_sql, limit, server_side=False)
+                    # Execute the actual query. A named cursor would read no more than it
+                    # fetches, but Redshift materializes a cursor's result on the leader node,
+                    # caps its size per node type and fetches at most 1000 rows at a time on a
+                    # single node: untested without a cluster, so a client cursor
+                    restart_limit()
+                    sent.append(time.monotonic())
+                    rows, columns, truncated = read_rows(conn, executed_sql, limit, server_side=False)
 
                 execution_time_ms = round((time.time() - start_time) * 1000, 2)
 
@@ -699,6 +724,8 @@ class RedshiftRepository(TablesCacheMixin, SchemaRepositoryPort):
             elapsed = time.monotonic() - sent[0] if sent else None
             # The error can quote the LIMIT added here: the SQL that ran goes with it
             details = {"executed_sql": executed_sql}
+            if isinstance(e, ServerNotAnsweringError):
+                raise SchemaException(client_timeout_error(timeout_seconds, e.waited_seconds), details) from e
             if is_postgres_statement_timeout(e, elapsed_seconds=elapsed, timeout_seconds=timeout_seconds):
                 raise SchemaException(statement_timeout_error(timeout_seconds, str(e)), details) from e
             raise SchemaException(f"Query execution failed: {e!s}", details)

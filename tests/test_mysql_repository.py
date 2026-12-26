@@ -544,8 +544,8 @@ async def test_a_broken_connection_while_reading_keeps_its_error(numbers: FakeDr
 
     # #161's error for the client's own timeout, not an error of the cleanup
     assert str(raised.value).startswith(
-        "Query execution failed: stopped waiting after 12 s, because the server did not stop the query at the "
-        "7 s statement timeout: (2013, "
+        "Query execution failed: stopped waiting after 12 s, because the server did not finish its answer or stop "
+        "the query at the 7 s statement timeout: (2013, "
     )
     # The rest of a broken connection's result is not read, now or when it is garbage-collected
     assert numbers.closed_active == [False]
@@ -597,7 +597,8 @@ ADVICE = (
     "or the catalog is slow to read: set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or to 0 for no limit."
 )
 LOCK_WAIT = ServerError(1205, "Lock wait timeout exceeded; try restarting transaction")
-TIMED_OUT = ServerError(2013, "Lost connection to MySQL server during query (timed out)")
+# PyMySQL's words over TLS, which both servers use by default (#189)
+TIMED_OUT = ServerError(2013, "Lost connection to MySQL server during query (The read operation timed out)")
 
 
 @pytest.mark.asyncio
@@ -728,8 +729,10 @@ async def test_a_limit_nlp2sql_did_not_set_is_named_as_the_servers(
     [
         (
             URL,
-            "reading the schema stopped after 65 s, because the server did not stop it at the 60 s of "
-            f"NLP2SQL_SCHEMA_TIMEOUT: {TIMED_OUT!s}. {ADVICE}",
+            "stopped waiting after 65 s, because the server did not finish its answer or stop the statement at the "
+            f"60 s of NLP2SQL_SCHEMA_TIMEOUT: {TIMED_OUT!s}. The server, or a pooler or proxy in front of it, may have "
+            "stopped answering; if the catalog is only slow to read, set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or "
+            "to 0 for no limit.",
         ),
         (
             f"{URL}?read_timeout=20",

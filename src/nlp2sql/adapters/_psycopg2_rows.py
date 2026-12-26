@@ -5,10 +5,12 @@ Shared by the PostgreSQL and Redshift repositories.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ..core.result_columns import unique_column_names
 from ..core.row_limit import cut_rows
+from ._client_limit import no_limit
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection, cursor
@@ -19,13 +21,14 @@ CURSOR_NAME = "nlp2sql_rows"
 POSTGRES_MAX_FETCH = 2_147_483_647
 
 
-def read_rows(
+def read_rows(  # noqa: PLR0913 - max_fetch and restart_limit have defaults
     conn: connection,
     sql: str,
     cap: int | None,
     *,
     server_side: bool,
     max_fetch: int = POSTGRES_MAX_FETCH,
+    restart_limit: Callable[[], None] = no_limit,
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
     """The rows of ``sql`` as dicts, their keys, and whether rows past ``cap`` were left.
 
@@ -51,6 +54,8 @@ def read_rows(
         cap: Most rows to return, or None for every row.
         server_side: Whether to run the query as a named cursor.
         max_fetch: Most rows asked for in one fetch.
+        restart_limit: Starts the client's limit again. The caller starts it for the query, and
+            each FETCH is another statement.
     """
     if cap is None:
         everything = conn.cursor()
@@ -67,6 +72,8 @@ def read_rows(
     rows = []
     while len(rows) < wanted:
         size = min(wanted - len(rows), max_fetch)
+        if server_side:
+            restart_limit()
         batch = reader.fetchmany(size)
         rows.extend(batch)
         if len(batch) < size:

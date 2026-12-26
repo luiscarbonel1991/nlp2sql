@@ -87,7 +87,7 @@ The user name and the password are percent-decoded, as in PostgreSQL and MySQL U
 
 Query parameters go to libpq, as for PostgreSQL, such as `?sslmode=require&connect_timeout=5` or `?sslmode=verify-full&sslrootcert=/path/to/root.pem`. A value cannot hold an `@`: write it `%40`.
 
-Each statement that reads the schema stops after `NLP2SQL_SCHEMA_TIMEOUT` seconds (60 by default), and each connection attempt after `NLP2SQL_CONNECT_TIMEOUT` seconds (10 by default), unless the URL sets `connect_timeout`. A catalog that takes longer to read, such as one with large external schemas, needs a larger `NLP2SQL_SCHEMA_TIMEOUT`, or `0` for no limit. See [Database Time Limits](CONFIGURATION.md#database-time-limits).
+Each statement that reads the schema stops after `NLP2SQL_SCHEMA_TIMEOUT` seconds (60 by default), and each connection attempt after `NLP2SQL_CONNECT_TIMEOUT` seconds (10 by default), unless the URL sets `connect_timeout`. A catalog that takes longer to read, such as one with large external schemas, needs a larger `NLP2SQL_SCHEMA_TIMEOUT`, or `0` for no limit. If the cluster stops answering after the login, nlp2sql stops waiting 5 seconds after the limit of the statement. See [Database Time Limits](CONFIGURATION.md#database-time-limits).
 
 ## Redshift Guidance
 
