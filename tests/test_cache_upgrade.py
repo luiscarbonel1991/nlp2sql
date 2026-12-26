@@ -152,7 +152,7 @@ async def test_a_save_deletes_the_metadata_of_an_older_version_before_it_replace
     await _started(_tables(10))
     _write_as_an_older_version(index_dir)
     with monkeypatch.context() as patch:
-        patch.setattr("nlp2sql.schema.embedding_manager.keep_as_json", lambda metadata, *_files: (metadata, set()))
+        patch.setattr("nlp2sql.schema._index_files.keep_as_json", lambda metadata, *_files: (metadata, set()))
         manager = await _started(_tables(10))
     assert (index_dir / "schema_metadata.pkl").exists()
     replace, there = os.replace, {}
@@ -281,18 +281,23 @@ async def test_the_examples_of_an_older_version_are_kept(
     assert (await _store([])).id_to_example == before.id_to_example
 
 
+@pytest.mark.parametrize("before", [EXAMPLES[:1], EXAMPLES], ids=["other vectors", "the same vectors"])
 @pytest.mark.asyncio
-async def test_the_examples_that_0_2_6_saved_after_a_downgrade_are_used(examples_dir: Path) -> None:
-    await _store(EXAMPLES[:1])
+async def test_the_examples_that_0_2_6_saved_after_a_downgrade_are_used(
+    examples_dir: Path, before: list[dict[str, Any]]
+) -> None:
+    await _store(before)
     newer = (examples_dir / "examples_metadata.json").read_bytes()
-    _write_examples_as_0_2_6(examples_dir, await _store(EXAMPLES))
+    given = [{**example, "metadata": {"given": "to 0.2.6"}} for example in EXAMPLES]
+    _write_examples_as_0_2_6(examples_dir, await _store(EXAMPLES), given)
     (examples_dir / "examples_metadata.json").write_bytes(newer)
 
     embeddings = CountingEmbeddings()
-    store = await _store(EXAMPLES, embeddings)
+    store = await _store([], embeddings)
 
     assert embeddings.calls == []
-    assert len(store.id_to_example) == store.index.ntotal == len(EXAMPLES)
+    assert store.index.ntotal == len(EXAMPLES)
+    assert {entry["example"]["metadata"].get("given") for entry in store.id_to_example.values()} == {"to 0.2.6"}
 
 
 @pytest.mark.asyncio
@@ -302,7 +307,7 @@ async def test_a_save_of_the_examples_deletes_the_metadata_of_an_older_version(
     # The first start could not write, and left the old file: 0.2.6 would take it with the
     # vectors saved now
     _write_examples_as_0_2_6(examples_dir, await _store(EXAMPLES[:2]))
-    monkeypatch.setattr("nlp2sql.schema.example_store.keep_as_json", lambda metadata, *_files: (metadata, set()))
+    monkeypatch.setattr("nlp2sql.schema._index_files.keep_as_json", lambda metadata, *_files: (metadata, set()))
     store = await _store([])
     assert _names(examples_dir) == ["examples_index.faiss", "examples_metadata.pkl"]
 
@@ -495,8 +500,7 @@ async def test_no_cache_file_builds_an_object_wherever_it_is(
     assert tables_refresh_due(URL, "public")
     assert repository._load_tables_from_cache("public") is None
     assert SchemaEmbeddingManager(database_url=URL, embedding_provider=CountingEmbeddings()).index.ntotal == 0
-    with pytest.raises(Exception, match=r"."):
-        await _store([])
+    assert (await _store([])).id_to_example == {}
     assert CliRunner().invoke(cli, ["cache", "info"]).exit_code == 0
     assert BUILT == []
     shutil.rmtree(isolated_caches / "embeddings")

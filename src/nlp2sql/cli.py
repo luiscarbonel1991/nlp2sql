@@ -1522,7 +1522,12 @@ EXAMPLE_INDEX_FILES = (
     "examples_index.faiss",
     "examples_metadata.json",
     "examples_metadata.pkl",
+    "examples_index.faiss.tmp",
     "examples_metadata.json.tmp",
+    # Those that could not be used, kept by the save that took their place
+    "examples_index.faiss.damaged",
+    "examples_metadata.json.damaged",
+    "examples_metadata.pkl.damaged",
 )
 TABLES_CACHE_SUFFIXES = (".json", ".pkl")
 

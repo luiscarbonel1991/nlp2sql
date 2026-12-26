@@ -722,40 +722,59 @@ async def test_metadata_saved_with_other_vectors_is_found_and_the_index_rebuilt(
     _assert_same_index(manager.embedding_manager, await _fresh_build(renamed, tmp_path / "fresh"))
 
 
+@pytest.mark.parametrize("next_start", ["at once", "an hour later"])
+@pytest.mark.parametrize("stopped_before", ["schema_metadata.pkl", "schema_index.faiss"])
 @pytest.mark.asyncio
-async def test_a_crash_in_the_first_save_over_files_of_0_2_5_is_found_and_the_index_rebuilt(
-    index_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture
+async def test_a_save_stopped_between_its_replacements_costs_no_second_embedding(
+    index_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    warnings_logged: pytest.LogCaptureFixture,
+    stopped_before: str,
+    next_start: str,
 ) -> None:
-    # 0.2.5 saved no fingerprint, so only the count of its elements can be checked, and a
-    # renamed table keeps it. A save replaces the metadata first: a crash before the index is
-    # replaced leaves metadata with a fingerprint next to the old vectors
+    # The first save over files of 0.2.5, which have no fingerprint, so only the count of
+    # the elements can be checked, and a renamed table keeps it. The metadata is replaced
+    # first, then the older one is deleted, then the vectors are replaced
     await _started(_tables(10))
     _write_as_an_older_version(index_dir, version="0.2.5")
     renamed = _tables(10)
     renamed[3] = _table("refund_zzz")
     renamed.sort(key=lambda table: table.name)
+    replace, unlink = os.replace, Path.unlink
 
-    replace, replaced = os.replace, []
-
-    def killed_between_the_two(source: Any, target: Any) -> None:  # noqa: ANN401
-        replaced.append(Path(target).name)
-        if replaced[-1] == "schema_index.faiss":
+    def killed(source: Any, target: Any) -> None:  # noqa: ANN401
+        if Path(target).name == stopped_before:
             raise OSError("killed")
         replace(source, target)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", killed_between_the_two)
-        await _started(renamed)
-    # The metadata as it is read, then with the renamed table, and the index
-    assert [name for name in replaced if name in INDEX_FILES] == ["schema_metadata.json"] * 2 + ["schema_index.faiss"]
-    assert not (index_dir / "schema_metadata.pkl").exists()
+    def killed_before_the_older_is_deleted(path: Path, *, missing_ok: bool = False) -> None:
+        if path.name == stopped_before:
+            raise OSError("killed")
+        unlink(path, missing_ok=missing_ok)
 
+    with monkeypatch.context() as patch:
+        patch.setattr("nlp2sql.schema._index_files.keep_as_json", lambda metadata, *_files: (metadata, set()))
+        patch.setattr(os, "replace", killed)
+        patch.setattr(Path, "unlink", killed_before_the_older_is_deleted)
+        await _started(renamed)
+    assert (index_dir / "schema_index.faiss.tmp").exists()
+    assert (index_dir / "schema_metadata.pkl").exists() == (stopped_before == "schema_metadata.pkl")
+    if next_start == "an hour later":
+        an_hour_ago = time.time() - 3600
+        os.utime(index_dir / "schema_index.faiss.tmp", (an_hour_ago, an_hour_ago))
+
+    warnings_logged.clear()
     embeddings = CountingEmbeddings()
     manager = await _started(renamed, embeddings)
 
-    assert any("Schema index files not used" in message for message in _warnings(warnings_logged))
-    assert [len(texts) for texts in embeddings.calls] == [10 * 4]
-    _assert_same_index(manager.embedding_manager, await _fresh_build(renamed, tmp_path / "fresh"))
+    # Before the older metadata is deleted, it still goes with the vectors: only the renamed table is embedded
+    at_once = next_start == "at once"
+    old_pair = at_once and stopped_before == "schema_metadata.pkl"
+    assert [len(texts) for texts in embeddings.calls] == ([4] if old_pair else [])
+    assert _warnings(warnings_logged) == []
+    _assert_same_index(manager.embedding_manager, await _fresh_build(renamed, index_dir.with_name("fresh")))
+    if not at_once:
+        assert sorted(path.name for path in index_dir.iterdir() if "refresh" not in path.name) == sorted(INDEX_FILES)
 
 
 @pytest.mark.parametrize("damage", ["truncated index", "truncated metadata", "more vectors than elements"])
@@ -785,25 +804,34 @@ async def test_damaged_index_files_are_built_again(
 async def test_files_replaced_while_they_are_read_are_read_again(
     index_dir: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture
 ) -> None:
-    # Another process's save can replace the two files between the reads of this one
+    # Another process's save can replace the two files between the reads of this one, and
+    # opening a file on a network disk can then fail once (tests/test_example_index.py has more)
+    await _started(_tables(12))
+    after = {name: (index_dir / name).read_bytes() for name in INDEX_FILES}
     await _started(_tables(10))
-    read_index = faiss.read_index
-    reads: list[str] = []
+    open_file = Path.open
 
-    def replaced_once(*args: Any) -> Any:  # noqa: ANN401
-        reads.append(args[0])
-        if len(reads) == 1:
-            raise RuntimeError("read while it was replaced")
-        return read_index(*args)
+    def replaced() -> None:
+        for name, content in after.items():
+            (index_dir / name).write_bytes(content)
 
-    monkeypatch.setattr(faiss, "read_index", replaced_once)
+    def stale() -> None:
+        raise OSError(70, "Stale file handle")
+
+    before_each_opening = [lambda: None, replaced, stale]  # of the metadata, of the vectors, and again
+
+    def meanwhile(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if path.name in INDEX_FILES and "r" in mode and before_each_opening:
+            before_each_opening.pop(0)()
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", meanwhile)
     embeddings = CountingEmbeddings()
-    manager = await _started(_tables(10), embeddings)
+    manager = await _started(_tables(12), embeddings)
 
-    assert len(reads) == 1 + 1
     assert embeddings.calls == []
-    assert manager.embedding_manager.index.ntotal == 10 * 4
-    assert not any("Schema index files not used" in message for message in _warnings(warnings_logged))
+    assert manager.embedding_manager.index.ntotal == 12 * 4
+    assert _warnings(warnings_logged) == []
 
 
 @pytest.mark.asyncio
@@ -818,11 +846,15 @@ async def test_files_left_by_an_interrupted_save_are_removed(index_dir: Path, em
         path.write_bytes(b"x" * 1024)
         os.utime(path, (an_hour_ago, an_hour_ago))
 
+    # A recent one may be another process's save, which is left alone
     await _started(_tables(10))
+    assert all(path.exists() for path in (*stale, in_progress))
 
-    # A recent one may be another process's save
-    assert not any(path.exists() for path in stale)
-    assert in_progress.exists()
+    os.utime(in_progress, (an_hour_ago, an_hour_ago))
+    await _started(_tables(10))
+    assert not any(path.exists() for path in (*stale, in_progress))
+
+    in_progress.write_bytes(b"x" * 1024)
     result = CliRunner().invoke(cli, ["cache", "clear", "--embeddings", "--database-url", URL])
     assert result.exit_code == 0, result.output
     assert not index_dir.exists()

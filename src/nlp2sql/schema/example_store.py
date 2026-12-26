@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,10 @@ import numpy as np
 from ..exceptions import SchemaException
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.example_repository import ExampleRepositoryPort
-from ..utils.cache_files import as_saved, keep_as_json, read_json, read_old_metadata, to_json
+from ..utils.cache_files import as_saved
 from ..utils.logger import get_logger
 from ..utils.storage import EXAMPLES_LOCATION, get_data_directory, index_directory_name
+from ._index_files import IndexFiles, StoredIndex
 
 logger = get_logger(__name__)
 
@@ -24,6 +26,11 @@ _INDEX_FILE = "examples_index.faiss"
 _METADATA_FILE = "examples_metadata.json"
 # The metadata of 0.2.6 and earlier: read once, and replaced by the file above
 _OLD_METADATA_FILE = "examples_metadata.pkl"
+# Vectors hashed in the fingerprint saved with the metadata: each one, up to this many. The
+# files of two saves may differ in one example, whose SQL would answer another question
+_FINGERPRINT_ROWS = 10_000
+# One save of examples at a time in a process (see IndexFiles)
+_SAVE_LOCK = threading.Lock()
 
 
 def _example_as_saved(example: dict[str, Any], as_text: set[str]) -> dict[str, Any]:
@@ -87,60 +94,74 @@ class ExampleStore(ExampleRepositoryPort):
         # Initialize or load index
         self._initialize_index()
 
+    @property
+    def _files(self) -> IndexFiles:
+        return IndexFiles(
+            directory=self.index_path,
+            index_name=_INDEX_FILE,
+            metadata_name=_METADATA_FILE,
+            old_metadata_name=_OLD_METADATA_FILE,
+            entries_key="id_to_example",
+            entry_name="question and SQL",
+            fingerprint_rows=_FINGERPRINT_ROWS,
+            save_lock=_SAVE_LOCK,
+        )
+
     def _initialize_index(self) -> None:
-        """Initialize or load FAISS index with dimension validation."""
-        index_file = self.index_path / _INDEX_FILE
-        metadata = self._read_metadata() if index_file.exists() else None
+        """Load the FAISS index and its metadata, with dimension validation, or start an empty index.
 
-        if metadata is not None:
-            # Load existing index
-            self.index = faiss.read_index(str(index_file))
-            self.id_to_example = metadata["id_to_example"]
-            self.example_to_id = metadata["example_to_id"]
-            self._next_id = metadata["next_id"]
-
-            # Dimension validation (same pattern as SchemaEmbeddingManager)
-            existing_dim = self.index.d
-            provider_dim = self.embedding_provider.get_embedding_dimension()
-            if existing_dim != provider_dim:
-                stored_provider = metadata.get("provider_type", "unknown")
-                raise SchemaException(
-                    f"Example store embedding dimension mismatch. "
-                    f"Index has {existing_dim} dims but provider produces {provider_dim}. "
-                    f"Previous provider: {stored_provider}, "
-                    f"current provider: {self.embedding_provider.provider_type}. "
-                    f"Clear with: nlp2sql cache clear --embeddings"
-                )
-
-            logger.info(
-                "Loaded existing example index",
-                examples=len(self.id_to_example),
-                dimension=self.embedding_dim,
-            )
-        else:
-            # Create new index
-            self.index = faiss.IndexFlatIP(self.embedding_dim)
-            logger.info(
-                "Created new example index",
-                dimension=self.embedding_dim,
-            )
-
-    def _read_metadata(self) -> dict[str, Any] | None:
-        """The metadata saved with the index, or None when there is none.
-
-        The file of 0.2.6 and earlier, which this version deletes when it saves, is the one
-        saved last when it is there. It is written again as JSON, and nothing is embedded.
+        When the files are damaged, or were not saved together (see IndexFiles.read()), the
+        store starts empty, with a warning: only its owner has the examples to add again, so
+        the first save keeps those files under other names. Files that cannot be opened now
+        are an error, and stay. The temporary files of a save that a crash left are deleted first.
         """
-        metadata_file, old_file = self.index_path / _METADATA_FILE, self.index_path / _OLD_METADATA_FILE
-        try:
-            metadata = read_old_metadata(old_file)
-        except FileNotFoundError:
-            return read_json(metadata_file) if metadata_file.exists() else None
+        self._files.remove_stale_temporary_files()
+        stored, problem = self._files.read()
+        if stored is None:
+            if problem is not None:
+                logger.warning(
+                    "Example index files not used: the store starts empty. connect(examples=[...]) and "
+                    "nlp2sql query --examples-file add the examples they are given, and an ExampleStore of your own "
+                    "stays empty until you add its examples again: embedding them is paid with OpenAI embeddings. "
+                    "The first save keeps these files next to the new ones, adding .damaged to their names",
+                    path=str(self.index_path),
+                    problem=problem,
+                )
+            self.index = faiss.IndexFlatIP(self.embedding_dim)
+            logger.info("Created new example index", dimension=self.embedding_dim)
+            return
 
+        metadata = self._keep_old_metadata(stored) if stored.old else stored.metadata
+        self.index = stored.index
+        self.id_to_example = metadata["id_to_example"]
+        self.example_to_id = metadata["example_to_id"]
+        self._next_id = metadata["next_id"]
+
+        # Dimension validation (same pattern as SchemaEmbeddingManager)
+        existing_dim = self.index.d
+        provider_dim = self.embedding_provider.get_embedding_dimension()
+        if existing_dim != provider_dim:
+            stored_provider = metadata.get("provider_type", "unknown")
+            raise SchemaException(
+                f"Example store embedding dimension mismatch. "
+                f"Index has {existing_dim} dims but provider produces {provider_dim}. "
+                f"Previous provider: {stored_provider}, "
+                f"current provider: {self.embedding_provider.provider_type}. "
+                f"Clear with: nlp2sql cache clear --embeddings"
+            )
+
+        logger.info(
+            "Loaded existing example index",
+            examples=len(self.id_to_example),
+            dimension=self.embedding_dim,
+        )
+
+    def _keep_old_metadata(self, stored: StoredIndex) -> dict[str, Any]:
+        """Write the metadata of 0.2.6 or earlier again as JSON. Nothing is embedded."""
         not_read: set[str] = set()
-        for entry in metadata["id_to_example"].values():
+        for entry in stored.metadata["id_to_example"].values():
             entry["example"] = _example_as_saved(entry["example"], not_read)
-        metadata, _ = keep_as_json(metadata, old_file, metadata_file, self.index_path / _INDEX_FILE)
+        metadata, _ = self._files.keep_old(stored.index, stored.metadata)
         if not_read:
             logger.warning(
                 "Values of the examples, such as dates in their metadata, are not read from the file of an older "
@@ -161,8 +182,7 @@ class ExampleStore(ExampleRepositoryPort):
             examples: List of examples with format:
                 {"question": str, "sql": str, "database_type": str, "metadata": dict}
         """
-        new_examples = []
-        embedding_texts = []
+        new_examples: dict[str, dict[str, Any]] = {}
         as_text: set[str] = set()
         replaced = 0
         given: set[str] = set()
@@ -184,26 +204,34 @@ class ExampleStore(ExampleRepositoryPort):
                     stored["example"] = enriched_example
                     replaced += 1
             else:
-                embedding_texts.append(self._create_example_embedding_text(enriched_example))
-                new_examples.append(enriched_example)
+                new_examples[example_key] = enriched_example
 
-                # Store mapping
-                self.id_to_example[self._next_id] = {
-                    "example": enriched_example,
-                    "key": example_key,
-                    "indexed_at": datetime.now().isoformat(),
-                }
-                self.example_to_id[example_key] = self._next_id
-                self._next_id += 1
-
+        added: list[tuple[int, str, dict[str, Any]]] = []
         if new_examples:
             # Create embeddings for rich example descriptions
-            embeddings = await self.embedding_provider.encode(embedding_texts)
+            texts = [self._create_example_embedding_text(example) for example in new_examples.values()]
+            embeddings = np.asarray(await self.embedding_provider.encode(texts), dtype=np.float32)
+            if len(embeddings) != len(texts):
+                raise ValueError(f"The embedding provider returned {len(embeddings)} vectors for {len(texts)} examples")
 
-            # Add to FAISS index
-            self.index.add(np.array(embeddings, dtype=np.float32))
+            # Registered only now, with their vectors: when the call above fails, a retry adds
+            # them. Another call may have added some of them meanwhile
+            added = [
+                (row, key, example)
+                for row, (key, example) in enumerate(new_examples.items())
+                if key not in self.example_to_id
+            ]
+            self.index.add(embeddings[[row for row, _, _ in added]])
+            for _, key, example in added:
+                self.id_to_example[self._next_id] = {
+                    "example": example,
+                    "key": key,
+                    "indexed_at": datetime.now().isoformat(),
+                }
+                self.example_to_id[key] = self._next_id
+                self._next_id += 1
 
-        if new_examples or replaced:
+        if added or replaced:
             if as_text:
                 logger.warning(
                     "Values of the examples are kept as text, because their types cannot be saved: empty text for one "
@@ -216,7 +244,7 @@ class ExampleStore(ExampleRepositoryPort):
 
             logger.info(
                 "Added examples to index",
-                new_examples=len(new_examples),
+                new_examples=len(added),
                 replaced_examples=replaced,
                 total_examples=len(self.id_to_example),
             )
@@ -317,14 +345,11 @@ class ExampleStore(ExampleRepositoryPort):
         return tables
 
     async def _save_index(self) -> None:
-        """Save FAISS index and metadata with provider tracking."""
-        # An older version would take its metadata with the vectors written here
-        (self.index_path / _OLD_METADATA_FILE).unlink(missing_ok=True)
+        """Save the FAISS index and its metadata, with the provider they come from (see IndexFiles.write()).
 
-        # Save FAISS index
-        faiss.write_index(self.index, str(self.index_path / _INDEX_FILE))
-
-        # Save metadata (includes provider info for dimension validation on reload)
+        A save that fails, or that another process blocks, leaves the files that are there,
+        and this store goes on with its examples.
+        """
         metadata = {
             "id_to_example": self.id_to_example,
             "example_to_id": self.example_to_id,
@@ -333,7 +358,15 @@ class ExampleStore(ExampleRepositoryPort):
             "provider_type": self.embedding_provider.provider_type,
             "embedding_dimension": self.embedding_dim,
         }
-        (self.index_path / _METADATA_FILE).write_bytes(to_json(metadata, set()))
+        try:
+            self._files.write(self.index, metadata, keep_damaged=True)
+        except Exception as e:
+            logger.warning(
+                "Examples not saved: this process uses them, and the next start embeds again those it is given "
+                "that are not on disk",
+                path=str(self.index_path),
+                error=str(e),
+            )
 
     async def clear(self) -> None:
         """Clear the example store."""
@@ -343,8 +376,7 @@ class ExampleStore(ExampleRepositoryPort):
         self._next_id = 0
 
         # Remove saved files
-        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE):
-            (self.index_path / name).unlink(missing_ok=True)
+        self._files.delete()
 
         logger.info("Cleared example store")
 

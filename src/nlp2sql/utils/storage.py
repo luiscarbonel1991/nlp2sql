@@ -22,6 +22,11 @@ from typing import Any, BinaryIO
 from ..schema.filters import schema_filters_key
 from .logger import get_logger
 
+try:
+    import fcntl
+except ImportError:  # on Windows
+    fcntl = None  # type: ignore[assignment]
+
 logger = get_logger(__name__)
 
 # (environment variable, ./default subdirectory, /tmp fallback) for get_data_directory()
@@ -64,7 +69,9 @@ def temporary_file(path: Path) -> Path:
     return path.with_name(f"{path.name}.tmp")
 
 
-def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object] | None]]) -> None:
+def replace_files(
+    files: Sequence[tuple[Path, Callable[[BinaryIO], object] | None]], before: Callable[[], None] | None = None
+) -> None:
     """Write each file to its temporary name, then move them all into place, in order.
 
     Each function writes its file's content to the file object it is given, which is then
@@ -72,7 +79,9 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object] | Non
     path (os.replace), so a reader never finds a file half written. A path with None for
     its function, a file that the others take the place of, is deleted at its place in the
     order. A crash between two replacements leaves the first files new and the others old:
-    a reader that needs them to match checks them.
+    a reader that needs them to match checks them, and finds the others under their
+    temporary names. ``before`` is called just before the first replacement, when no other
+    save of the same files is under way.
 
     The temporary names are fixed (temporary_file()), and each is created only when it is
     not there: of two processes saving the same files at once, the first to create one
@@ -87,41 +96,56 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object] | Non
             if write is None:
                 continue
             temporary = temporary_file(path)
-            descriptor = _create_temporary_file(temporary)
+            descriptor = create_temporary_file(temporary)
             written.append(temporary)
             with os.fdopen(descriptor, "wb") as f:
                 write(f)
                 f.flush()
                 os.fsync(f.fileno())
+        if before is not None:
+            before()
         for path, write in files:
             if write is None:
                 path.unlink(missing_ok=True)
             else:
                 os.replace(temporary_file(path), path)
+                written.clear()  # the others are needed from here on, also when their replacement fails
     except BaseException:
         for temporary in written:
             temporary.unlink(missing_ok=True)
         raise
 
 
-def _create_temporary_file(temporary: Path) -> int:
-    """Create ``temporary`` and open it for writing, unless another save has created it.
-
-    One older than STALE_TEMPORARY_SECONDS, left by a crash, is deleted first.
-    """
+def create_temporary_file(temporary: Path) -> int:
+    """Create ``temporary`` and open it for writing, unless another save has created it."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    for attempt in range(2):
+    for _ in range(2):
         try:
             return os.open(temporary, flags, 0o666)
         except FileExistsError:
-            try:
-                age = time.time() - temporary.stat().st_mtime
-            except FileNotFoundError:
-                continue  # the other save has just moved it into place
-            if attempt or age <= STALE_TEMPORARY_SECONDS:
-                raise SaveInProgressError(f"another save is writing {temporary}") from None
-            temporary.unlink(missing_ok=True)
+            if not delete_stale(temporary):
+                break
     raise SaveInProgressError(f"another save is writing {temporary}")
+
+
+def delete_stale(temporary: Path) -> bool:
+    """Delete a temporary file older than STALE_TEMPORARY_SECONDS. Whether there is none any more.
+
+    Several processes may find the one that a crash left, and a save creates its own once
+    one of them has deleted it. So each locks the file it has found before it looks at the
+    one that is there (not on Windows, where an open file cannot be deleted).
+    """
+    try:
+        with contextlib.nullcontext() if fcntl is None else temporary.open("rb") as found:
+            if found is not None:
+                with contextlib.suppress(OSError):  # a file system without locks
+                    fcntl.flock(found, fcntl.LOCK_EX)
+            if time.time() - temporary.stat().st_mtime <= STALE_TEMPORARY_SECONDS:
+                return False
+            temporary.unlink()
+    except FileNotFoundError:
+        pass  # deleted by another process, or moved into place by its save
+    return True
 
 
 def _tmp_fallback_directory(tmp_fallback: str) -> Path:

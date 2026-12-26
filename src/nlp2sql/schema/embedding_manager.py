@@ -5,7 +5,6 @@ import hashlib
 import shutil
 import tempfile
 import threading
-import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,17 +18,9 @@ from ..core.entities import DatabaseType
 from ..exceptions import SchemaException
 from ..ports.cache import CachePort
 from ..ports.embedding_provider import EmbeddingProviderPort
-from ..utils.cache_files import keep_as_json, read_json, read_old_metadata, to_json
 from ..utils.logger import get_logger
-from ..utils.storage import (
-    EMBEDDINGS_LOCATION,
-    STALE_TEMPORARY_SECONDS,
-    SaveInProgressError,
-    get_data_directory,
-    index_directory_name,
-    replace_files,
-    temporary_file,
-)
+from ..utils.storage import EMBEDDINGS_LOCATION, SaveInProgressError, get_data_directory, index_directory_name
+from ._index_files import IndexFiles
 
 logger = get_logger(__name__)
 
@@ -49,12 +40,11 @@ _METADATA_KEYS = (
 )
 # Written next to the index without filters by SchemaManager: the last refresh of the tables
 _REFRESH_STATE_FILE = "refresh_state.json"
-# Vectors hashed in the fingerprint saved with the metadata (see _vectors_fingerprint())
+# Vectors hashed in the fingerprint saved with the metadata (see IndexFiles)
 _FINGERPRINT_ROWS = 256
 # Vectors added to a new index at a time, so a sync holds about one more copy of them
 _BUILD_CHUNK_ROWS = 4096
-# Saves of one directory write the same temporary files: one save at a time in a process
-# (between processes, the second save of a directory gets a SaveInProgressError)
+# One save of a schema index at a time in a process (see IndexFiles)
 _SAVE_LOCK = threading.Lock()
 
 
@@ -70,37 +60,6 @@ def _table_of(element: dict[str, Any]) -> str | None:
 def _tables_digest(tables: Collection[str]) -> str:
     """A short digest of a set of table names, the same whatever their order."""
     return hashlib.md5("\n".join(sorted(tables)).encode(), usedforsecurity=False).hexdigest()[:12]
-
-
-def _vectors_fingerprint(index: Any) -> str:  # noqa: ANN401 - a faiss index
-    """The number of vectors of ``index`` and a digest of up to 256 of them, evenly spaced.
-
-    Saved with the metadata. At load, a fingerprint that is not the one of the index file
-    next to it says the two files were not saved together: another process saved between
-    the two, or a crash came between their replacements.
-    """
-    total = index.ntotal
-    digest = hashlib.sha256()
-    if total:
-        rows = sorted({int(row) for row in np.linspace(0, total - 1, num=min(total, _FINGERPRINT_ROWS))})
-        for row in rows:
-            digest.update(index.reconstruct(row).tobytes())
-    return f"{total}:{digest.hexdigest()}"
-
-
-def _pair_problem(index: Any, metadata: dict[str, Any]) -> str | None:  # noqa: ANN401 - a faiss index
-    """Why an index file and a metadata file were not saved together, or None when they were.
-
-    Metadata saved before 0.2.6 has no fingerprint: only the number of its elements is checked.
-    """
-    id_to_schema = metadata["id_to_schema"]
-    total = index.ntotal
-    if len(id_to_schema) != total or any(idx not in id_to_schema for idx in range(total)):
-        return f"{total} vectors for {len(id_to_schema)} elements"
-    fingerprint = metadata.get("vectors_fingerprint")
-    if fingerprint is not None and fingerprint != _vectors_fingerprint(index):
-        return "the vectors are not the ones the metadata was saved with"
-    return None
 
 
 def _fit_tfidf(texts: list[str]) -> tuple[Any, Any]:
@@ -223,45 +182,37 @@ class SchemaEmbeddingManager:
 
         self._initialize_index()
 
+    @property
+    def _files(self) -> IndexFiles:
+        return IndexFiles(
+            directory=self.index_path,
+            index_name=_INDEX_FILE,
+            metadata_name=_METADATA_FILE,
+            old_metadata_name=_OLD_METADATA_FILE,
+            entries_key="id_to_schema",
+            entry_name="table and column",
+            fingerprint_rows=_FINGERPRINT_ROWS,
+            save_lock=_SAVE_LOCK,
+        )
+
     def _initialize_index(self) -> None:
         """Load the FAISS index and its metadata, or start an empty index.
 
-        Files that cannot be read, or that were not saved together (see _pair_problem()),
-        are read a second time, in case another process was replacing them. When they still
-        cannot be used, the index starts empty, with a warning, and the next
-        sync_schema_elements() builds it again. The temporary files of a save that a crash
-        left are deleted first.
+        When the files are damaged, or were not saved together (see IndexFiles.read()), the
+        index starts empty, with a warning, and the next sync_schema_elements() builds it
+        again.
 
-        The metadata file of 0.2.6 and earlier is there at the first start after an upgrade,
-        or after a downgrade and an upgrade. It is written again as JSON, and nothing is
-        embedded.
+        The temporary files of a save that a crash left are deleted first. The metadata file
+        of 0.2.6 and earlier is written again as JSON, and nothing is embedded.
         """
-        self._remove_stale_temporary_files()
-        index_file = self.index_path / _INDEX_FILE
-        # The old one first: a process that replaces it deletes it once the new one is there
-        metadata_files = ((_OLD_METADATA_FILE, read_old_metadata), (_METADATA_FILE, read_json))
-
-        problem = None
-        for _ in range(2):
-            problem = None
-            for name, read in metadata_files:
-                metadata_file = self.index_path / name
-                if not (index_file.exists() and metadata_file.exists()):
-                    continue
-                try:
-                    index = faiss.read_index(str(index_file))
-                    metadata = read(metadata_file)
-                    problem = _pair_problem(index, metadata)
-                except Exception as e:
-                    problem = f"cannot be read: {e}"
-                if problem is None:
-                    if name == _OLD_METADATA_FILE:
-                        self._load_old(index, metadata)
-                    else:
-                        self._load(index, metadata)
-                    return
-            if problem is None:
-                break
+        self._files.remove_stale_temporary_files(_REFRESH_STATE_FILE)
+        stored, problem = self._files.read()
+        if stored is not None:
+            if stored.old:
+                self._load_old(stored.index, stored.metadata)
+            else:
+                self._load(stored.index, stored.metadata)
+            return
 
         if problem is not None:
             logger.warning(
@@ -278,10 +229,7 @@ class SchemaEmbeddingManager:
 
     def _load_old(self, index: Any, metadata: dict[str, Any]) -> None:  # noqa: ANN401 - a faiss index
         """Use an index whose metadata 0.2.6 or earlier wrote, and write that metadata as JSON."""
-        kept = {key: metadata[key] for key in _METADATA_KEYS if key in metadata}
-        files = [self.index_path / name for name in (_OLD_METADATA_FILE, _METADATA_FILE, _INDEX_FILE)]
-        with _SAVE_LOCK:
-            kept, as_text = keep_as_json(kept, *files)
+        kept, as_text = self._files.keep_old(index, {key: metadata[key] for key in _METADATA_KEYS if key in metadata})
         # An element that held an object (a repository of your own may give one) has lost it.
         # Without its TF-IDF, the next sync builds the index again from the tables, and
         # embeds nothing
@@ -340,21 +288,6 @@ class SchemaEmbeddingManager:
             dimension=self.embedding_dim,
             provider=self.embedding_provider.provider_type,
         )
-
-    def _remove_stale_temporary_files(self) -> None:
-        """Delete the temporary files that a save interrupted by a crash left (see replace_files()).
-
-        A temporary file written in the last few minutes is left alone: it may be the save
-        of another process sharing the directory.
-        """
-        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE, _REFRESH_STATE_FILE):
-            temporary = temporary_file(self.index_path / name)
-            try:
-                if time.time() - temporary.stat().st_mtime > STALE_TEMPORARY_SECONDS:
-                    temporary.unlink()
-                    logger.info("Removed a file left by an interrupted save of the schema index", path=str(temporary))
-            except OSError:
-                pass  # none there, or removed by another process
 
     async def add_schema_elements(self, elements: List[Dict[str, Any]], database_type: DatabaseType) -> None:
         """Add schema elements to the embedding index."""
@@ -963,40 +896,24 @@ class SchemaEmbeddingManager:
             logger.info("Schema index not saved: another process is saving it", path=str(self.index_path))
 
     def _write_index_files(self, state: _IndexState) -> None:
-        """Write the metadata file, which holds the index's fingerprint, then the index file.
+        """Write the metadata file and the index file (see IndexFiles.write()).
 
-        Neither file is ever half written (see replace_files()). The metadata file is
-        replaced first: a crash before the index file is replaced leaves the new metadata
-        next to the old vectors, which its fingerprint tells apart at load. A process that
-        reads the files between the two replacements reads them again. The metadata file of
-        an older version is deleted before the index file is replaced: that version, or this
-        one, would take it with the vectors of other elements (before 0.2.6 it has no
-        fingerprint, and only the count is compared). The record of the last refresh of the
-        tables is in a file of its own since 0.2.6, so nothing else writes the metadata file.
+        The record of the last refresh of the tables is in a file of its own since 0.2.6, so
+        nothing else writes the metadata file. A repository of your own may give elements
+        that hold objects: they are saved as text, which is how the search and the texts
+        embedded use them.
         """
-        metadata = {
-            "id_to_schema": state.id_to_schema,
-            "schema_to_id": state.schema_to_id,
-            "next_id": state.next_id,
-            "saved_at": datetime.now().isoformat(),
-            "provider_type": self.embedding_provider.provider_type,
-            "embedding_dimension": self.embedding_dim,
-            "vectors_fingerprint": _vectors_fingerprint(state.index),
-        }
-        # A repository of your own may give elements that hold objects: the search and the
-        # texts embedded use them as text
-        content = to_json(metadata, as_text=set())
-        with _SAVE_LOCK:
-            replace_files(
-                [
-                    (self.index_path / _METADATA_FILE, lambda f: f.write(content)),
-                    (self.index_path / _OLD_METADATA_FILE, None),
-                    (
-                        self.index_path / _INDEX_FILE,
-                        lambda f: faiss.write_index(state.index, faiss.PyCallbackIOWriter(f.write)),
-                    ),
-                ]
-            )
+        self._files.write(
+            state.index,
+            {
+                "id_to_schema": state.id_to_schema,
+                "schema_to_id": state.schema_to_id,
+                "next_id": state.next_id,
+                "saved_at": datetime.now().isoformat(),
+                "provider_type": self.embedding_provider.provider_type,
+                "embedding_dimension": self.embedding_dim,
+            },
+        )
 
     def _update_tfidf_index(self, new_texts: List[str]) -> None:
         """Update TF-IDF index with new texts."""
@@ -1022,10 +939,6 @@ class SchemaEmbeddingManager:
         if self.cache:
             await self.cache.clear()
 
-        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE):
-            path = self.index_path / name
-            for file in (path, temporary_file(path)):
-                if file.exists():
-                    file.unlink()
+        self._files.delete()
 
         logger.info("Cleared embedding index")
