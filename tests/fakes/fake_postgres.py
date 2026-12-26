@@ -44,6 +44,8 @@ class FakePostgres:
     # of fetchmany(), or "all" for fetchall()
     cursor_names: list[str | None] = field(default_factory=list)
     fetches: list[int | str] = field(default_factory=list)
+    # The client encoding of every connection, as psycopg2 spells it
+    encoding: str = "UTF8"
 
     def connect(self, **kwargs: Any) -> "_Connection":  # noqa: ANN401 - psycopg2.connect's parameters
         self.connections += 1
@@ -111,6 +113,7 @@ def _table_row(schema: str, name: str) -> dict[str, Any]:
 class _Connection:
     def __init__(self, server: FakePostgres) -> None:
         self.server = server
+        self.encoding = server.encoding
         # Connected to nothing, for the client's limit to watch
         self._socket = socket.socket()
 

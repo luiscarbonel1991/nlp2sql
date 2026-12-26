@@ -14,6 +14,7 @@ import pytest
 import nlp2sql
 from nlp2sql import ProviderConfig
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
+from nlp2sql.core.sql_safety import is_safe_query
 from nlp2sql.exceptions import SecurityException
 
 pytestmark = pytest.mark.integration
@@ -101,3 +102,43 @@ async def test_a_function_can_be_called_with_a_dot(postgres_available: str) -> N
     assert result["results"] == [{"size": 3}]
     with pytest.raises(SecurityException, match=r"prohibited function pg_sleep\(\)"):
         await repository.execute_query("SELECT (0::float8).pg_sleep")
+
+
+IN_THE_URL = "client_encoding=EUC_JP"
+PLAIN_STRINGS_WITH_ESCAPES = "options=-c%20standard_conforming_strings%3Doff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "literal"),
+    [
+        pytest.param(IN_THE_URL, "E'5\u00a5'", id="escape-string"),
+        pytest.param(IN_THE_URL, "E'5'\n'\u00a5'", id="escape-string-in-two-parts"),
+        pytest.param(f"{IN_THE_URL}&{PLAIN_STRINGS_WITH_ESCAPES}", "'5\u00a5'", id="plain-string"),
+    ],
+)
+async def test_the_check_reads_the_text_in_the_encoding_of_the_connection(
+    postgres_available: str, settings: str, literal: str
+) -> None:
+    # EUC_JP sends a yen sign as the byte of a backslash
+    sql = f"SELECT {literal} , ' , 7 AS b -- '"
+    assert is_safe_query(sql) == (True, "")
+
+    with pytest.raises(SecurityException, match="ambiguous"):
+        await PostgreSQLRepository(f"{postgres_available}?{settings}").execute_query(sql)
+
+
+@pytest.mark.asyncio
+async def test_the_encoding_can_come_from_the_environment(
+    postgres_available: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = PostgreSQLRepository(postgres_available)
+    utf8 = await repository.execute_query("SELECT '5\u00a5' AS price")
+
+    monkeypatch.setenv("PGCLIENTENCODING", "EUC_JP")
+
+    assert utf8["results"] == [{"price": "5\u00a5"}]
+    with pytest.raises(SecurityException, match="ambiguous"):
+        await repository.execute_query("SELECT '5\u00a5' AS price")
+    accepted = await repository.execute_query("SELECT '\u5186' AS yen, '\u00a5 5' AS price")
+    assert accepted["results"] == [{"yen": "\u5186", "price": "\\ 5"}]

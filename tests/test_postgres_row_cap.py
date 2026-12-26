@@ -13,7 +13,7 @@ from fakes.fake_postgres import FakePostgres
 from nlp2sql.adapters._psycopg2_rows import CURSOR_NAME, read_rows
 from nlp2sql.adapters.postgres_repository import PostgreSQLRepository
 from nlp2sql.adapters.redshift_adapter import RedshiftRepository
-from nlp2sql.exceptions import SchemaException
+from nlp2sql.exceptions import SchemaException, SecurityException
 
 ROWS = [{"g": g} for g in range(1, 2501)]
 BASE = "SELECT g FROM events ORDER BY g"
@@ -268,3 +268,25 @@ async def test_the_error_of_a_query_carries_the_sql_that_ran(
         await _repository(repository_class, url).execute_query(sql, limit=1000)
 
     assert raised.value.details == {"executed_sql": executed_sql}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("repository_class", "url"), REPOSITORIES)
+async def test_the_text_is_checked_as_the_encoding_of_the_connection_sends_it(
+    database: FakePostgres, repository_class: type, url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # EUC_JP sends a yen sign as another character
+    sql = "SELECT g, '5\u00a5' AS price FROM events"
+    await _repository(repository_class, url).execute_query(sql)
+    sent = list(database.statements)
+
+    database.encoding = "EUCJP"
+    with pytest.raises(SecurityException, match="ambiguous"):
+        await _repository(repository_class, url).execute_query(sql)
+    # Logged like every other refusal
+    assert [record.getMessage().split(" reason=")[0] for record in caplog.records] == [
+        f"Unsafe query rejected sql={sql} LIMIT 1001"
+    ]
+
+    assert sent[-1] == f"{sql} LIMIT 1001"
+    assert database.statements == sent

@@ -28,7 +28,7 @@ from ..ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, Tabl
 from ..utils.logger import get_logger
 from ..utils.redaction import UNREADABLE_URL
 from ._client_limit import ServerNotAnsweringError, client_limit, schema_read_limit
-from ._psycopg2_rows import read_rows
+from ._psycopg2_rows import check_as_sent, read_rows
 from ._tables_cache import SCHEMA_CACHE_TTL_HOURS, TablesCacheMixin  # noqa: F401 (TTL re-exported)
 from ._timeouts import (
     add_libpq_connect_timeout,
@@ -981,6 +981,7 @@ class PostgreSQLRepository(TablesCacheMixin, SchemaRepositoryPort):
             start_time = time.time()
             conn = self._get_connection()
             try:
+                check_as_sent(conn, executed_sql)
                 # Each statement has the whole limit: it starts again before the query
                 with client_limit(conn, client_timeout(timeout_seconds)) as restart_limit:
                     cursor = conn.cursor()
