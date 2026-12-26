@@ -80,6 +80,8 @@ SERVER_LIMITS = {
 # both servers, in seconds
 MAX_EXECUTION_TIME_MS = 4_294_967_295
 MAX_LOCK_WAIT_TIMEOUT = 31_536_000
+# Connection character sets in which a yen sign is the byte of a backslash
+YEN_IS_A_BACKSLASH = frozenset({"sjis", "ujis"})
 # The server's own databases, not offered when a schema name is wrong
 SYSTEM_DATABASES = frozenset({"information_schema", "mysql", "performance_schema", "sys"})
 
@@ -760,7 +762,10 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
         if not self._initialized:
             await self.initialize()
 
-        is_safe, error_message = is_safe_query(sql, dialect=DIALECT)
+        # The check reads the text as the server gets it
+        yen_is_a_backslash = self._connection_params["charset"].lower() in YEN_IS_A_BACKSLASH
+        received = sql.replace("\u00a5", "\\") if yen_is_a_backslash else sql
+        is_safe, error_message = is_safe_query(received, dialect=DIALECT)
         if not is_safe:
             logger.warning("Unsafe query rejected", sql=sql[:100], reason=error_message)
             raise SecurityException(f"Query rejected: {error_message}")

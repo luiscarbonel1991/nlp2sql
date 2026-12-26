@@ -96,7 +96,7 @@ GRANT SELECT ON shop.* TO 'nlp2sql_reader'@'%';
 
 This user cannot write, create tables (temporary ones included), write files with `INTO OUTFILE`, or read the `mysql` system database. Do not grant `FILE`: it lets a query read and write files on the database server.
 
-The safety check rejects a string literal that contains a backslash before a quote (`'it\'s'`), because its end depends on the server's SQL mode. Write a quote inside a string as `''`.
+The safety check rejects a string literal that contains a backslash before a quote (`'it\'s'`), because its end depends on the server's SQL mode. Write a quote inside a string as `''`. It also rejects a `\` or a `[` outside a string or a quoted name, a number with a point and an exponent without digits (`1.0e`), and a `--` right before a character that is not ASCII.
 
 ## Reading at most the row cap
 
@@ -137,7 +137,7 @@ With `repair=True`, a failed query is classified by the server's error number. A
 
 ## Not supported
 
-- A server with `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES` in its SQL mode has not been tested. With `ANSI_QUOTES`, double quotes are names, not strings: the safety check reads them as strings, and validation may not report a misspelt column in them.
+- A server with `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES` in its SQL mode: only the safety check is tested in both modes. With `ANSI_QUOTES`, double quotes are names, not strings, and validation may not report a misspelt column in them.
 - MySQL 5.7 and MariaDB before 10.11 have not been tested.
 - The pgvector example repository is PostgreSQL only.
 

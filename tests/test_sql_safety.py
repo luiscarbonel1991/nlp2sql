@@ -39,6 +39,15 @@ def test_side_effecting_functions_are_rejected(sql):
     assert "prohibited function" in error
 
 
+@pytest.mark.parametrize("dialect", [None, DatabaseType.MYSQL])
+@pytest.mark.parametrize("character", ["\0", "\ud800", "\udca0", "\udfff"], ids=["nul", "first", "raw-byte", "last"])
+def test_text_with_a_character_no_server_reads_as_one_is_rejected(character: str, dialect: object) -> None:
+    is_safe, error = is_safe_query(f"SELECT 'a{character}b' AS a", dialect=dialect)
+
+    assert is_safe is False
+    assert "NUL or half a surrogate pair" in error
+
+
 def test_statement_hidden_after_a_literal_is_still_rejected():
     is_safe, _ = is_safe_query("SELECT 1 FROM t WHERE x = ''; DELETE FROM t; --'")
     assert is_safe is False

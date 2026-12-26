@@ -123,7 +123,17 @@ _SET_OPERATIONS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 # PostgreSQL's whitespace. Other Unicode spaces are identifier characters to it.
 _WHITESPACE = " \t\n\r\f\v"
 _LINE_END = re.compile(r"[\r\n]")
+# A NUL ends the text for some drivers and servers and not for others, and half a surrogate
+# pair is not a character: no server reads them the way Python does
+_NOT_TEXT = re.compile("[\0\ud800-\udfff]")
 _NUMBER = re.compile(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+# A number with a point and an exponent without digits: 1.e, 1.0e+ or .5E
+_EMPTY_EXPONENT = re.compile(r"(?:[0-9]+\.[0-9]*|\.[0-9]+)[eE](?![+-]?[0-9])")
+# The same after a number with a signed exponent: MySQL reads t.5e-1.e as t.5e - 1.e, and
+# t.5e-1e5.1e as t.5e - 1e5 .1e
+_EMPTY_EXPONENT_AFTER_A_SIGN = re.compile(
+    r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)[eE][+-][0-9]+(?:\.|\.?[eE][0-9]+\.[0-9]+)[eE](?![+-]?[0-9])"
+)
 _DIGITS = re.compile(r"[0-9]+")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
@@ -135,6 +145,9 @@ class _Dialect:
 
     patterns: tuple[str, ...]
     functions: frozenset[str]
+    whitespace: str = _WHITESPACE
+    # What ends a -- or # comment
+    line_end: re.Pattern[str] = _LINE_END
     # $tag$...$tag$ is a string literal. Where it is not, its content is code.
     dollar_quotes: bool = True
     # "..." can be a string with backslash escapes (MySQL) or a name (ANSI_QUOTES)
@@ -143,6 +156,11 @@ class _Dialect:
     hash_comments: bool = False
     # MySQL: -- starts a comment only before whitespace, so 5--1 is 5 - (-1)
     dash_comment_needs_space: bool = False
+    # Characters with no meaning outside literals and names, or one that depends on the
+    # server: MariaDB reads \N as NULL and, with sql_mode MSSQL, [a b] as a name
+    refused_symbols: str = ""
+    # Whether an exponent without digits is refused: MariaDB finds an error there, MySQL reads on
+    exponent_needs_digits: bool = False
     # /*! ... */ and /*M! ... */ are run as code, /*+ ... */ can change session settings
     comments_that_run: tuple[str, ...] = ()
     # CHARACTER SET names an encoding (CAST(x AS CHAR CHARACTER SET utf8mb4)); it sets nothing
@@ -155,11 +173,17 @@ _POSTGRES = _Dialect(patterns=tuple(DANGEROUS_SQL_PATTERNS), functions=frozenset
 _MYSQL = _Dialect(
     patterns=(*DANGEROUS_SQL_PATTERNS, *MYSQL_DANGEROUS_SQL_PATTERNS),
     functions=frozenset(DANGEROUS_SQL_FUNCTIONS) | frozenset(MYSQL_DANGEROUS_SQL_FUNCTIONS),
+    # A no-break space is a space on a latin1 connection. On a utf8mb4 one it is part of a
+    # name, which nobody means outside quotes
+    whitespace=_WHITESPACE + "\u00a0",
+    line_end=re.compile("\n"),
     dollar_quotes=False,
     double_quoted_strings=True,
     backtick_names=True,
     hash_comments=True,
     dash_comment_needs_space=True,
+    refused_symbols="\\[",
+    exponent_needs_digits=True,
     comments_that_run=("/*!", "/*M!", "/*+"),
     character_set_clause=True,
     insert_function=True,
@@ -239,18 +263,27 @@ def _literal_end(sql: str, start: int, dialect: _Dialect) -> int | None:
 
 
 def _starts_line_comment(sql: str, start: int, dialect: _Dialect) -> bool:
+    """Whether a # or -- comment starts at ``start``.
+
+    MySQL wants whitespace, a control character or the end of the text after --. Which
+    characters outside ASCII are one depends on the connection's character set.
+    """
     if dialect.hash_comments and sql[start] == "#":
         return True
     if not sql.startswith("--", start):
         return False
     after = sql[start + 2 : start + 3]
-    return not dialect.dash_comment_needs_space or after == "" or after in _WHITESPACE or ord(after) < 32  # noqa: PLR2004
+    if not dialect.dash_comment_needs_space or after == "":
+        return True
+    if not after.isascii():
+        raise _UnreadableQueryError("-- must be followed by a space to start a comment")
+    return after in _WHITESPACE or not after.isprintable()
 
 
 def _comment_end(sql: str, start: int, dialect: _Dialect) -> int | None:
     """End of the line or /* */ comment at ``start``, or None if none starts there."""
     if _starts_line_comment(sql, start, dialect):
-        line_end = _LINE_END.search(sql, start)
+        line_end = dialect.line_end.search(sql, start)
         return line_end.start() if line_end else len(sql)
     if not sql.startswith("/*", start):
         return None
@@ -286,9 +319,31 @@ def _name_token(sql: str, start: int, dialect: _Dialect) -> _Token | None:
     return _Token("identifier", sql[start + 1 : end - 1].replace(quote * 2, quote), start, end)
 
 
-def _word_end(sql: str, start: int) -> int:
+def _follows_a_name(tokens: list[_Token], start: int) -> bool:
+    """Whether an unquoted name ends right before ``start``: MySQL reads t.1er as the column 1er of t.
+
+    Not after `t`, where it reads .1er as a number, nor after 0xFF or 0b1.
+    """
+    if not tokens or tokens[-1].kind != "word" or tokens[-1].end != start:
+        return False
+    if len(tokens) == 1 or tokens[-2].kind != "number" or tokens[-2].end != tokens[-1].start:
+        return True
+    # A number and a word that touch are a name, such as 2024_sales
+    return re.search(r"(?:^|[+-])0$", tokens[-2].text) is None or tokens[-1].text[0] not in "xXbB"
+
+
+def _number_end(sql: str, start: int, dialect: _Dialect, *, after_a_name: bool) -> int:
+    if dialect.exponent_needs_digits and (
+        _EMPTY_EXPONENT_AFTER_A_SIGN.match(sql, start) or (not after_a_name and _EMPTY_EXPONENT.match(sql, start))
+    ):
+        raise _UnreadableQueryError("A number has an exponent without digits")
+    # A number ends where a word starts: in "1INTO", INTO is a keyword
+    return _NUMBER.match(sql, start).end()
+
+
+def _word_end(sql: str, start: int, dialect: _Dialect) -> int:
     end = start + 1
-    while end < len(sql) and _is_word_char(sql[end]):
+    while end < len(sql) and _is_word_char(sql[end]) and sql[end] not in dialect.whitespace:
         end += 1
     # U&"d\0061ta" spells a name with escapes the check would have to decode
     if sql[start:end].upper() == "U" and sql.startswith('&"', end):
@@ -300,14 +355,16 @@ def _tokenize(sql: str, dialect: _Dialect = _POSTGRES) -> list[_Token]:
     """Split a query the way the server's lexer does, as far as the safety check needs.
 
     Raises:
-        _UnreadableQueryError: A literal, quoted name or comment is unterminated or could
-            be read differently by another server.
+        _UnreadableQueryError: A literal, quoted name or comment is unterminated, or the
+            text could be read differently by another server.
     """
+    if _NOT_TEXT.search(sql):
+        raise _UnreadableQueryError("Query has a NUL or half a surrogate pair")
     tokens: list[_Token] = []
     i = 0
     while i < len(sql):
         ch = sql[i]
-        if ch in _WHITESPACE:
+        if ch in dialect.whitespace:
             i += 1
             continue
         if (end := _comment_end(sql, i, dialect)) is not None:
@@ -317,12 +374,13 @@ def _tokenize(sql: str, dialect: _Dialect = _POSTGRES) -> list[_Token]:
         elif (name := _name_token(sql, i, dialect)) is not None:
             token = name
         elif _is_digit(ch) or (ch == "." and _is_digit(sql[i + 1 : i + 2])):
-            # A number ends where a word starts: in "1INTO", INTO is a keyword
-            end = _NUMBER.match(sql, i).end()
+            end = _number_end(sql, i, dialect, after_a_name=_follows_a_name(tokens, i))
             token = _Token("number", sql[i:end], i, end)
         elif _is_word_start(ch):
-            end = _word_end(sql, i)
+            end = _word_end(sql, i, dialect)
             token = _Token("word", sql[i:end], i, end)
+        elif ch in dialect.refused_symbols:
+            raise _UnreadableQueryError(f"{ch} is not allowed outside a string or a quoted name")
         else:
             token = _Token("symbol", ch, i, i + 1)
         tokens.append(token)
@@ -623,35 +681,14 @@ def _body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
     )
 
 
-def _code_in_a_mysql_line_comment(sql: str, tokens: list[_Token]) -> bool:
-    """Whether code follows a # or -- comment on its line as MySQL reads lines.
-
-    The tokenizer ends a line comment at a carriage return or a line feed, as PostgreSQL
-    does. MySQL and MariaDB end it at a line feed only, so the code after a lone carriage
-    return is part of the comment there, and so is a LIMIT appended after that code.
-    """
-    # Where MySQL ends the last line comment
-    comment_end = -1
-    for token in tokens:
-        if token.kind != "comment":
-            if token.start < comment_end:
-                return True
-        elif not token.text.startswith("/*"):
-            line_feed = sql.find("\n", token.end)
-            comment_end = len(sql) if line_feed == -1 else line_feed
-    return False
-
-
 def _outer_code(sql: str, rules: _Dialect) -> tuple[list[_Token], list[int]] | None:
     """The code of ``sql`` and how many parentheses each token is inside.
 
-    None for EXPLAIN and when in doubt: text the check cannot read, parentheses that do not
-    match and, under MySQL rules, code after a lone carriage return that ends a comment.
+    None for EXPLAIN and when in doubt: text the check cannot read and parentheses that do
+    not match.
     """
     code = _code_of(sql, rules)
     if not code or _is_word(code[0], "EXPLAIN"):
-        return None
-    if rules is _MYSQL and _code_in_a_mysql_line_comment(sql, _tokenize(sql, rules)):
         return None
     depths = _depths(code)
     if depths is None:
@@ -686,9 +723,7 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
     False when the outer query (outside every parenthesis) has a LIMIT, FETCH or OFFSET,
     a row lock, MariaDB's FOR SYSTEM_TIME, Redshift's SELECT TOP or, under MySQL rules,
     PROCEDURE; for EXPLAIN; when the body is one query in parentheses, alone or before an
-    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; under MySQL rules, when code
-    follows a lone carriage return that ends a # or -- comment (MySQL reads that code as
-    part of the comment); and when the check
+    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; and when the check
     cannot read the query or its parentheses do not match. A LIMIT inside a CTE or a
     subquery, a literal, a quoted name or a comment does not count, and neither does a
     word after a dot (``t.offset``).
