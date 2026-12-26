@@ -25,6 +25,10 @@ Versions up to `0.2.0rc23` were release candidates of `0.2.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Two columns of a result with the same name both keep their value (behavior change).** On PostgreSQL and Redshift a row kept only the last value of the columns that share a name, with no error or warning, while `columns` named them all: `SELECT COUNT(*), COUNT(DISTINCT user_id) FROM orders` returned `{"count": 7}` instead of 12 and 7, and `SELECT *` over a join lost the `id` of the first table. On MySQL and MariaDB the second value had a key that `columns` did not name, such as `o.id` or `.total`, and with three equal names, such as three aliases `total`, a value could be lost. Now each column has its own key, and `columns` lists the keys in order: the first column keeps the name and the next ones get a number that no other column of the result has, as in `count` and `count_2`. This applies to `QueryResult.rows` and `columns`, `execute_query()` of the built-in repositories, and the MCP tools `run_sql` and `ask_database`. A result with no repeated name is as before, except for a `SELECT` with no columns on PostgreSQL: each row is now `{}`, where it had a class of psycopg2 as its key. For a repeated name, the plain key on PostgreSQL and Redshift now holds the first value instead of the last, and on MySQL and MariaDB the keys such as `o.id` are gone: use `id_2`, or give the column an alias in the SQL. ([#187](https://github.com/luiscarbonel1991/nlp2sql/issues/187))
+
 ## [0.2.6] - 2026-12-24
 
 ### Changed
