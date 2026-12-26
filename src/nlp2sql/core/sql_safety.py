@@ -841,3 +841,22 @@ def apply_row_limit(sql: str, limit: int, *, dialect: object = None) -> str:
     if end is None:
         return sql
     return f"{sql[:end]} LIMIT {int(limit)}"
+
+
+# What code_tokens gives: kind is word, number, symbol, string or identifier (a quoted name,
+# whose text is without the quotes), and start and end are its place in the SQL
+CodeToken = _Token
+
+
+def code_tokens(sql: str, *, dialect: object = None) -> list[CodeToken] | None:
+    """The tokens of ``sql`` without its comments; None for text the check cannot read.
+
+    Args:
+        sql: The SQL query.
+        dialect: The DatabaseType of the server, or its name, as in is_safe_query.
+    """
+    try:
+        tokens = _tokenize(sql, _dialect_of(dialect))
+    except _UnreadableQueryError:
+        return None
+    return [token for token in tokens if token.kind != "comment"]

@@ -137,7 +137,7 @@ With `repair=True`, a failed query is classified by the server's error number. A
 
 ## Not supported
 
-- A server with `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES` in its SQL mode has not been tested. With `ANSI_QUOTES`, double quotes are names, not strings, and the safety check reads them as strings.
+- A server with `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES` in its SQL mode has not been tested. With `ANSI_QUOTES`, double quotes are names, not strings: the safety check reads them as strings, and validation may not report a misspelt column in them.
 - MySQL 5.7 and MariaDB before 10.11 have not been tested.
 - The pgvector example repository is PostgreSQL only.
 

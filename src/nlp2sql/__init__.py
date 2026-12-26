@@ -406,6 +406,7 @@ def create_query_service(
         ValueError: If a ready provider is combined with api_key, model or provider_config.
     """
     # Create repository using factory
+    database_type = database_type or RepositoryFactory.detect_database_type(database_url)
     repository = RepositoryFactory.create(database_url, schema_name, database_type)
     return _build_query_service(
         repository,
@@ -422,6 +423,7 @@ def create_query_service(
         repair_policy,
         semantic_resolver,
         semantic_validator,
+        database_type=database_type,
         provider_config=provider_config,
         llm_validation=llm_validation,
     )
@@ -443,6 +445,7 @@ def _build_query_service(  # noqa: PLR0913, PLR0917 — the arguments of create_
     semantic_resolver: SemanticResolverPort | None,
     semantic_validator: SemanticValidatorPort | None,
     *,
+    database_type: DatabaseType,
     provider_config: ProviderConfig | None,
     llm_validation: bool | None,
     resolved: tuple[AIProviderPort, ProviderConfig | None, EmbeddingProviderPort | None] | None = None,
@@ -460,10 +463,10 @@ def _build_query_service(  # noqa: PLR0913, PLR0917 — the arguments of create_
     else:
         provider, provider_config, embedding_provider = resolved
 
-    # Create query validator (default: regex-based column validation)
+    # Create query validator (default: the check of the column names)
     from .adapters.regex_query_validator import RegexQueryValidator
 
-    query_validator = RegexQueryValidator()
+    query_validator = RegexQueryValidator(database_type)
 
     # Create service
     if execution_port is None:
@@ -587,6 +590,7 @@ async def create_and_initialize_service(
         repair_policy,
         semantic_resolver,
         semantic_validator,
+        database_type=database_type,
         provider_config=provider_config,
         llm_validation=llm_validation,
         resolved=(provider, resolved_config, embedding_provider),
