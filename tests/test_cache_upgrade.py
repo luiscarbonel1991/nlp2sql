@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from click.testing import CliRunner
 from test_cache_files import BUILT, OBJECTS
@@ -241,10 +242,22 @@ async def _store(examples: list[dict[str, Any]], embeddings: CountingEmbeddings 
     return store
 
 
-def _write_examples_as_0_2_6(directory: Path, store: ExampleStore) -> None:
-    metadata = {"id_to_example": store.id_to_example, "example_to_id": store.example_to_id, "next_id": store._next_id}
+def _write_examples_as_0_2_6(
+    directory: Path, store: ExampleStore, examples: list[dict[str, Any]] | None = None
+) -> None:
+    """Put the metadata that 0.2.6 wrote for the examples of ``store``, or for ``examples``, in place of its file."""
+    entries = store.id_to_example
+    if examples is not None:
+        given = enumerate(examples)
+        entries = {idx: {**entries[idx], "example": store._enrich_example(example)} for idx, example in given}
+    metadata = {"id_to_example": entries, "example_to_id": store.example_to_id, "next_id": store._next_id}
     provider = {"saved_at": "2026-12-24T10:00:00", "provider_type": "counting", "embedding_dimension": 32}
-    (directory / "examples_metadata.pkl").write_bytes(pickle.dumps({**metadata, **provider}))
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(10_000)  # for metadata that is nested deeply, on Python 3.11
+    try:
+        (directory / "examples_metadata.pkl").write_bytes(pickle.dumps({**metadata, **provider}))
+    finally:
+        sys.setrecursionlimit(limit)
     (directory / "examples_metadata.json").unlink()
 
 
@@ -299,33 +312,166 @@ async def test_a_save_of_the_examples_deletes_the_metadata_of_an_older_version(
     assert (await _store([])).id_to_example == store.id_to_example
 
 
-@pytest.mark.asyncio
-async def test_a_date_in_the_metadata_of_an_older_example_is_lost_with_a_warning(
-    examples_dir: Path, warnings_logged: pytest.LogCaptureFixture
-) -> None:
-    dated = [{**EXAMPLES[0], "metadata": {"reviewed": date(2026, 1, 1), "metrics": ("sales",)}}]
-    store = await _store(dated)
-    # This version keeps it
-    assert (await _store([])).id_to_example == store.id_to_example
-    _write_examples_as_0_2_6(examples_dir, store)
-
-    metadata = (await _store(dated)).id_to_example[0]["example"]["metadata"]
-
-    assert metadata["reviewed"] == ""
-    assert metadata["metrics"] == ("sales",)
-    assert any("not read from the file of an older version" in message for message in _warnings(warnings_logged))
+def _written(directory: Path) -> dict[str, tuple[bytes, int]]:
+    """The files of the examples and when each was written."""
+    return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in directory.iterdir()}
 
 
 @pytest.mark.asyncio
-async def test_metadata_of_an_example_that_json_cannot_keep_is_saved_as_text(
+async def test_values_not_read_from_an_older_file_come_back_when_the_examples_are_given_again(
     examples_dir: Path, warnings_logged: pytest.LogCaptureFixture
 ) -> None:
-    source = Path("reports") / "sales.sql"
-    store = await _store([{**EXAMPLES[0], "metadata": {"source": source}}])
+    examples = [
+        {**EXAMPLES[0], "metadata": {"reviewed": date(2026, 1, 1), "metrics": ("sales",), "type": int}},
+        {**EXAMPLES[1], "sql": np.str_(EXAMPLES[1]["sql"]), "database_type": np.str_("postgres")},
+        EXAMPLES[2],
+    ]
+    store = await _store(EXAMPLES)
+    _write_examples_as_0_2_6(examples_dir, store, examples)
 
-    assert store.id_to_example[0]["example"]["metadata"]["source"] == source
-    assert any("saved as text" in message for message in _warnings(warnings_logged))
-    assert (await _store([])).id_to_example[0]["example"]["metadata"]["source"] == str(source)
+    # Dates, classes and texts of other types are objects in the old file
+    upgraded = (await _store([])).id_to_example
+    assert upgraded[0]["example"]["metadata"] == {
+        "reviewed": "",
+        "metrics": ("sales",),
+        "type": "",
+        "tables": ["sales"],
+    }
+    assert (upgraded[1]["example"]["sql"], upgraded[1]["example"]["database_type"]) == ("", "")
+    [warning] = _warnings(warnings_logged)
+    assert "come back when the examples are given again" in warning
+    assert str(examples_dir) in warning
+
+    embeddings = CountingEmbeddings()
+    given = await _store(examples, embeddings)
+
+    assert embeddings.calls == []
+    # Also for a start that is not given them
+    for stored in (given.id_to_example, (await _store([])).id_to_example):
+        assert stored[0]["example"]["metadata"]["reviewed"] == date(2026, 1, 1)
+        assert {key: stored[1]["example"][key] for key in EXAMPLES[1]} == EXAMPLES[1]
+    files = _written(examples_dir)
+    await _store(examples, embeddings)
+    assert embeddings.calls == []
+    assert _written(examples_dir) == files
+
+
+@pytest.mark.asyncio
+async def test_an_example_given_with_other_metadata_replaces_its_stored_copy(examples_dir: Path) -> None:
+    await _store(EXAMPLES)
+    changed = [EXAMPLES[0], {**EXAMPLES[1], "metadata": {"intent": "refunds"}}]
+
+    embeddings = CountingEmbeddings()
+    store = await _store([*changed, EXAMPLES[1]], embeddings)  # of one given twice, the first counts
+
+    assert embeddings.calls == []
+    assert store.index.ntotal == len(store.id_to_example) == len(EXAMPLES)
+    for opened in (store, await _store([])):
+        found = {example["example"]["sql"]: example["example"]["metadata"] for example in opened.id_to_example.values()}
+        assert found[EXAMPLES[1]["sql"]] == {"intent": "refunds", "tables": ["refunds"]}
+        assert found[EXAMPLES[0]["sql"]] == {"tables": ["sales"]}
+
+
+@pytest.mark.parametrize("stores", ["one", "one per change"])
+@pytest.mark.usefixtures("isolated_caches")
+@pytest.mark.asyncio
+async def test_an_example_that_is_changed_back_is_saved_as_it_was(stores: str) -> None:
+    embeddings = CountingEmbeddings()
+    store = await _store([], embeddings)
+
+    for database_type in ("postgres", "mysql", "postgres"):
+        if stores == "one per change":
+            store = await _store([], embeddings)
+        await store.add_examples([{**EXAMPLES[0], "database_type": database_type}])
+        for opened in (store, await _store([])):
+            assert [entry["example"]["database_type"] for entry in opened.id_to_example.values()] == [database_type]
+
+    assert [len(texts) for texts in embeddings.calls] == [1]
+
+
+@pytest.mark.usefixtures("isolated_caches")
+@pytest.mark.asyncio
+async def test_a_database_type_may_be_the_enum() -> None:
+    store = await _store([{**EXAMPLES[0], "database_type": PG}])
+
+    for opened in (store, await _store([])):
+        assert opened.id_to_example[0]["example"]["database_type"] == "postgres"
+        for database_type, found in ((PG, 1), ("postgres", 1), (DatabaseType.MYSQL, 0), ("mysql", 0)):
+            results = await opened.search_similar(EXAMPLES[0]["question"], database_type=database_type, min_score=0.0)
+            assert len(results) == found
+
+
+def _metadata_that_json_lacks() -> dict[str, dict[str, Any]]:
+    itself: dict[str, Any] = {"team": "sales"}
+    itself["parent"] = itself
+    deep: list[Any] = []
+    for _ in range(1500):
+        deep = [deep]
+    return {
+        "another type": {"source": Path("reports") / "sales.sql", Path("key"): 1},
+        "contains itself": {"context": itself},
+        "nested too deeply": {"context": deep},
+        "types of its own in the file": {"score": float("nan"), "tags": {"a", "b"}, "size": np.int64(3), 4: (5,)},
+    }
+
+
+@pytest.mark.parametrize("kind", _metadata_that_json_lacks())
+@pytest.mark.asyncio
+async def test_an_example_with_metadata_that_json_lacks_is_embedded_and_saved_once(
+    examples_dir: Path, warnings_logged: pytest.LogCaptureFixture, kind: str
+) -> None:
+    metadata = _metadata_that_json_lacks()[kind]
+    examples = [{**EXAMPLES[0], "metadata": {**metadata, "intent": "total"}}, EXAMPLES[1]]
+
+    store = await _store(examples)
+
+    stored = store.id_to_example[0]["example"]["metadata"]
+    if kind == "another type":
+        assert (stored["source"], stored["key"]) == (str(Path("reports") / "sales.sql"), 1)
+    elif kind != "types of its own in the file":
+        assert stored["context"] == ""
+    assert stored["intent"] == "total"
+    saved_as_text = ["kept as text" in warning for warning in _warnings(warnings_logged)]
+    assert saved_as_text == ([] if kind == "types of its own in the file" else [True])
+
+    files, embeddings = _written(examples_dir), CountingEmbeddings()
+    again = await _store(examples, embeddings)
+    assert embeddings.calls == []
+    assert again.id_to_example == store.id_to_example
+    assert _written(examples_dir) == files
+
+
+@pytest.mark.asyncio
+async def test_an_older_example_without_metadata_is_kept(examples_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As the release candidates of 0.2.0 saved it
+    store = await _store(EXAMPLES[:2])
+    monkeypatch.setattr(store, "_enrich_example", lambda example: example)
+    _write_examples_as_0_2_6(examples_dir, store, [EXAMPLES[0], {**EXAMPLES[1], "metadata": None}])
+
+    stored = (await _store([])).id_to_example
+
+    assert [entry["example"] for entry in stored.values()] == [{**example, "metadata": {}} for example in EXAMPLES[:2]]
+
+
+@pytest.mark.parametrize("kind", ["contains itself", "nested too deeply"])
+@pytest.mark.asyncio
+async def test_an_older_example_with_metadata_that_json_lacks_is_kept(
+    examples_dir: Path, warnings_logged: pytest.LogCaptureFixture, kind: str
+) -> None:
+    metadata = {**_metadata_that_json_lacks()[kind], "intent": "total"}
+    examples = [{**EXAMPLES[0], "metadata": metadata}, EXAMPLES[1]]
+    _write_examples_as_0_2_6(examples_dir, await _store(EXAMPLES[:2]), examples)
+
+    embeddings = CountingEmbeddings()
+    store = await _store([], embeddings)
+
+    assert store.id_to_example[0]["example"]["metadata"] == {"context": "", "intent": "total", "tables": ["sales"]}
+    assert len(_warnings(warnings_logged)) == 1
+    assert _names(examples_dir) == ["examples_index.faiss", "examples_metadata.json"]
+    files = _written(examples_dir)
+    await _store(examples, embeddings)
+    assert embeddings.calls == []
+    assert _written(examples_dir) == files
 
 
 # ── Objects named in the files ────────────────────────────────────────────

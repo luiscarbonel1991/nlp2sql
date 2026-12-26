@@ -90,7 +90,30 @@ def read_json(path: Path) -> Any:  # noqa: ANN401 - what was written
     return from_json(path.read_bytes())
 
 
-class UnreadObject:
+def as_saved(values: dict[Any, Any], as_text: set[str]) -> dict[Any, Any]:
+    """``values`` as they are read back once saved, so that a later start finds them equal.
+
+    A value of a type that cannot be kept is its text, as in to_json(), and one that contains
+    itself, or is nested too deeply for JSON, is empty text: both are named in ``as_text``.
+    """
+    saved: dict[Any, Any] = {}
+    for key, value in values.items():
+        try:
+            saved.update(from_json(to_json({key: value}, as_text)))
+        except RecursionError:
+            as_text.add(f"{type(value).__name__} that contains itself or is nested too deeply")
+            saved[key] = ""
+    return saved
+
+
+class _EmptyText(type):
+    """The class of UnreadObject: a file may hold a class or a function itself, not only an object of it."""
+
+    def __str__(cls) -> str:
+        return ""
+
+
+class UnreadObject(metaclass=_EmptyText):
     """What read_old_metadata() gives in place of an object: its text is empty.
 
     It takes what a pickle file does to an object it builds, and does nothing with it.

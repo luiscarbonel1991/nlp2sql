@@ -14,7 +14,7 @@ import numpy as np
 from ..exceptions import SchemaException
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.example_repository import ExampleRepositoryPort
-from ..utils.cache_files import keep_as_json, read_json, read_old_metadata, to_json
+from ..utils.cache_files import as_saved, keep_as_json, read_json, read_old_metadata, to_json
 from ..utils.logger import get_logger
 from ..utils.storage import EXAMPLES_LOCATION, get_data_directory, index_directory_name
 
@@ -24,6 +24,12 @@ _INDEX_FILE = "examples_index.faiss"
 _METADATA_FILE = "examples_metadata.json"
 # The metadata of 0.2.6 and earlier: read once, and replaced by the file above
 _OLD_METADATA_FILE = "examples_metadata.pkl"
+
+
+def _example_as_saved(example: dict[str, Any], as_text: set[str]) -> dict[str, Any]:
+    """``example`` as the next start reads it (see as_saved()), with each value of its metadata apart."""
+    # A release candidate of 0.2.0 may have saved an example without metadata
+    return as_saved({**example, "metadata": as_saved(example.get("metadata") or {}, as_text)}, as_text)
 
 
 class ExampleStore(ExampleRepositoryPort):
@@ -131,12 +137,15 @@ class ExampleStore(ExampleRepositoryPort):
         except FileNotFoundError:
             return read_json(metadata_file) if metadata_file.exists() else None
 
-        metadata, not_read = keep_as_json(metadata, old_file, metadata_file, self.index_path / _INDEX_FILE)
+        not_read: set[str] = set()
+        for entry in metadata["id_to_example"].values():
+            entry["example"] = _example_as_saved(entry["example"], not_read)
+        metadata, _ = keep_as_json(metadata, old_file, metadata_file, self.index_path / _INDEX_FILE)
         if not_read:
             logger.warning(
-                "Values in the metadata of the examples, such as dates, are not read from the file of an older "
-                "version: they are now empty. To have them back, run nlp2sql cache clear --embeddings and add "
-                "the examples again",
+                "Values of the examples, such as dates in their metadata, are not read from the file of an older "
+                "version: they are now empty, and come back when the examples are given again, with "
+                "connect(examples=[...]), nlp2sql query --examples-file or add_examples(). Nothing is embedded for it",
                 path=str(self.index_path),
             )
         return metadata
@@ -145,19 +154,36 @@ class ExampleStore(ExampleRepositoryPort):
         """
         Add examples to the store.
 
+        An example whose question and SQL are stored is not embedded again: when the rest of
+        it differs, it replaces the stored copy, which keeps its vector.
+
         Args:
             examples: List of examples with format:
                 {"question": str, "sql": str, "database_type": str, "metadata": dict}
         """
         new_examples = []
         embedding_texts = []
+        as_text: set[str] = set()
+        replaced = 0
+        given: set[str] = set()
 
         for example in examples:
             # Create unique key based on question and SQL
             example_key = self._create_example_key(example)
+            if example_key in given:
+                continue
+            given.add(example_key)
+            enriched_example = _example_as_saved(self._enrich_example(example), as_text)
 
-            if example_key not in self.example_to_id:
-                enriched_example = self._enrich_example(example)
+            if example_key in self.example_to_id:
+                # Saved also when it is a copy that was replaced before: a change that is taken back
+                # must reach the files. So two processes that give different copies each write
+                # them once per start, with nothing embedded
+                stored = self.id_to_example[self.example_to_id[example_key]]
+                if stored["example"] != enriched_example:
+                    stored["example"] = enriched_example
+                    replaced += 1
+            else:
                 embedding_texts.append(self._create_example_embedding_text(enriched_example))
                 new_examples.append(enriched_example)
 
@@ -177,12 +203,21 @@ class ExampleStore(ExampleRepositoryPort):
             # Add to FAISS index
             self.index.add(np.array(embeddings, dtype=np.float32))
 
+        if new_examples or replaced:
+            if as_text:
+                logger.warning(
+                    "Values of the examples are kept as text, because their types cannot be saved: empty text for one "
+                    "that contains itself or is nested too deeply",
+                    types=sorted(as_text),
+                )
+
             # Save index
             await self._save_index()
 
             logger.info(
                 "Added examples to index",
                 new_examples=len(new_examples),
+                replaced_examples=replaced,
                 total_examples=len(self.id_to_example),
             )
 
@@ -298,13 +333,7 @@ class ExampleStore(ExampleRepositoryPort):
             "provider_type": self.embedding_provider.provider_type,
             "embedding_dimension": self.embedding_dim,
         }
-        as_text: set[str] = set()
-        (self.index_path / _METADATA_FILE).write_bytes(to_json(metadata, as_text))
-        if as_text:
-            logger.warning(
-                "Values in the metadata of the examples are saved as text: their types cannot be kept on disk",
-                types=sorted(as_text),
-            )
+        (self.index_path / _METADATA_FILE).write_bytes(to_json(metadata, set()))
 
     async def clear(self) -> None:
         """Clear the example store."""

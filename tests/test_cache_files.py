@@ -18,7 +18,15 @@ import numpy as np
 import pytest
 
 import nlp2sql
-from nlp2sql.utils.cache_files import UnreadObject, from_json, keep_as_json, read_json, read_old_metadata, to_json
+from nlp2sql.utils.cache_files import (
+    UnreadObject,
+    as_saved,
+    from_json,
+    keep_as_json,
+    read_json,
+    read_old_metadata,
+    to_json,
+)
 from nlp2sql.utils.storage import replace_files
 
 # What the objects below did when they were built
@@ -124,6 +132,26 @@ def test_a_type_that_cannot_be_kept_is_an_error_or_its_text() -> None:
     assert as_text == {"complex", type(Path("a/b")).__name__}
 
 
+def test_values_as_saved_are_the_ones_read_back() -> None:
+    itself: dict[str, Any] = {"team": "sales"}
+    itself["parent"] = itself
+    deep: list[Any] = []
+    for _ in range(1500):
+        deep = [deep]
+    values = {"kept": date(2026, 1, 1), Path("a"): Path("b"), "itself": itself, "deep": deep, "last": (1, {2})}
+
+    as_text: set[str] = set()
+    saved = as_saved(values, as_text)
+
+    assert saved == {"kept": date(2026, 1, 1), "a": "b", "itself": "", "deep": "", "last": (1, {2})}
+    assert from_json(to_json(saved)) == saved
+    assert as_text == {
+        type(Path("a")).__name__,
+        "dict that contains itself or is nested too deeply",
+        "list that contains itself or is nested too deeply",
+    }
+
+
 # ── Pickle files of older versions ────────────────────────────────────────
 
 
@@ -185,6 +213,15 @@ def test_an_object_named_in_an_old_file_is_not_built(opcode: str, tmp_path: Path
     assert BUILT == []
     assert type(read) is UnreadObject
     assert str(read) == ""
+
+
+def test_a_class_or_a_function_in_an_old_file_is_empty_text_too(tmp_path: Path) -> None:
+    path = tmp_path / "old.pkl"
+    path.write_bytes(pickle.dumps({"type": Built, "function": build, Channel: "key"}))
+
+    read = read_old_metadata(path)
+
+    assert from_json(to_json(read, set())) == {"type": "", "function": "", "": "key"}
 
 
 NAME = __name__.encode() + b"\nBuilt\n"
