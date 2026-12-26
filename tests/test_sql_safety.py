@@ -296,6 +296,8 @@ def test_statements_that_write_have_a_write_keyword(sql: str) -> None:
         ("SELECT id INTO copy FROM orders", None),
         # Unterminated: what is code and what is a literal cannot be told
         ("DELETE FROM orders WHERE note = 'open", None),
+        ("There is no column for the last update, so I can't answer", None),
+        ("--\u00faltimo update\nSELECT id FROM [orders]", DatabaseType.MYSQL),
         ("", None),
     ],
     ids=[
@@ -308,11 +310,47 @@ def test_statements_that_write_have_a_write_keyword(sql: str) -> None:
         "hash-comment-mysql",
         "select-into",
         "unreadable",
+        "words",
+        "comment-without-a-space-mysql",
         "empty",
     ],
 )
 def test_reads_and_unreadable_text_have_no_write_keyword(sql: str, dialect: object) -> None:
     assert has_write_keyword(sql, dialect=dialect) is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("DELETE FROM orders WHERE note = 'a\0b'", None),
+        ("DELETE FROM orders WHERE note = '\ud83d'", None),
+        ("UPDATE [orders] SET status = 'done'", DatabaseType.MYSQL),
+        ("WITH old AS (SELECT [id] FROM [orders]) DELETE FROM orders", DatabaseType.MYSQL),
+        ("SELECT id FROM [orders]; DELETE FROM [orders]", DatabaseType.MYSQL),
+        (r"DELETE FROM order\_items WHERE id = 1", DatabaseType.MYSQL),
+        (r"\ DELETE FROM orders", DatabaseType.MYSQL),
+        ("SELECT 1.e; UPDATE orders SET discount = 1.e", DatabaseType.MYSQL),
+        ("--\u00e9limine\nDELETE FROM orders WHERE id < 10", DatabaseType.MYSQL),
+        ("DELETE FROM orders --\u00a0all of them", DatabaseType.MYSQL),
+        ("SELECT 5--1; DELETE FROM orders", DatabaseType.MYSQL),
+    ],
+    ids=[
+        "nul",
+        "half-a-surrogate-pair",
+        "bracket-mysql",
+        "after-a-cte-with-brackets-mysql",
+        "second-statement-mysql",
+        "backslash-mysql",
+        "after-a-backslash-mysql",
+        "empty-exponent-mysql",
+        "after-dashes-without-a-space-mysql",
+        "no-break-space-mysql",
+        "two-minus-signs-mysql",
+    ],
+)
+def test_a_write_in_a_text_that_servers_read_differently_has_a_write_keyword(sql: str, dialect: object) -> None:
+    assert is_safe_query(sql, dialect=dialect)[0] is False
+    assert has_write_keyword(sql, dialect=dialect) is True
 
 
 @pytest.mark.parametrize(

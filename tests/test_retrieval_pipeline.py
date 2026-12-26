@@ -11,7 +11,9 @@ from nlp2sql.core.entities import (
     DatabaseType,
     DimensionDefinition,
     DomainRule,
+    ExecutionErrorInfo,
     MetricDefinition,
+    RepairContext,
     SemanticContext,
     SemanticEntityMapping,
 )
@@ -544,3 +546,32 @@ class TestRepairLoop:
         assert any("DISTINCT ON" in issue for issue in issues)
         assert any("LISTAGG" in issue for issue in issues)
         assert any("DATEADD" in issue for issue in issues)
+
+
+@pytest.mark.asyncio
+async def test_the_model_is_asked_again_about_sql_with_half_a_surrogate_pair() -> None:
+    provider = MagicMock(generate_query=AsyncMock())
+    error = ExecutionErrorInfo(category="execution_error", message="Query rejected", retryable=True)
+
+    await QueryRepairService(provider).repair(
+        question="Who bought a \U0001f600?",
+        database_type=DatabaseType.POSTGRES,
+        schema_context="",
+        examples=[],
+        repair_context=RepairContext(
+            original_question="Who bought a \U0001f600?",
+            database_type=DatabaseType.POSTGRES,
+            previous_sql="SELECT '\ud83d'",
+            error=error,
+            attempt=0,
+            schema_context="",
+        ),
+        max_tokens=100,
+        temperature=0.0,
+        metadata={},
+    )
+
+    question = provider.generate_query.call_args.args[0].question
+    # A provider's SDK encodes it, which raised an error
+    assert "SELECT '?'" in question.encode().decode()
+    assert "\U0001f600" in question

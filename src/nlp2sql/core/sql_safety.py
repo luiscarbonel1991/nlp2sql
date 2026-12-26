@@ -6,7 +6,7 @@ import numbers
 import re
 import string
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -250,6 +250,7 @@ _EMPTY_EXPONENT_AFTER_A_SIGN = re.compile(
     r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)[eE][+-][0-9]+(?:\.|\.?[eE][0-9]+\.[0-9]+)[eE](?![+-]?[0-9])"
 )
 _DIGITS = re.compile(r"[0-9]+")
+_DASHES_BEFORE_NON_ASCII = re.compile(r"--(?=[^\x00-\x7f])")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
@@ -666,17 +667,21 @@ def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
     ``drop.col``), or a word the query defines with AS, used again where no statement can
     start (``ORDER BY drop``). A statement can start first, after ``;`` or ``)``, at the
     start of a CTE (``AS (DELETE``) and after EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE, so
-    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text the check
-    cannot read does not count. A write with none of these keywords, such as
-    ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
+    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text with a
+    literal, quoted name or comment whose end is not sure does not count. A write with none
+    of these keywords, such as ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
 
     Args:
         sql: The SQL query.
         dialect: The DatabaseType of the server, or its name, as in is_safe_query.
     """
     rules = _dialect_of(dialect)
+    # A query that is_safe_query refuses for one of these still shows its keywords. A -- right
+    # before a character that is not ASCII is refused too: here it starts a comment
+    readable = replace(rules, refused_symbols="", exponent_needs_digits=False)
+    text = _DASHES_BEFORE_NON_ASCII.sub("-- ", _NOT_TEXT.sub(" ", sql))
     try:
-        tokens = _tokenize(sql, rules)
+        tokens = _tokenize(text, readable)
     except _UnreadableQueryError:
         return False
     code = [token for token in tokens if token.kind != "comment"]

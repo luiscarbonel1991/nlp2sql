@@ -39,7 +39,7 @@ class QueryRepairService:
     def _build_retry_question(self, question: str, repair_context: RepairContext) -> str:
         hints = "\n".join(f"- {hint}" for hint in repair_context.error.hints)
         hint_block = f"\nExecution Hints:\n{hints}\n" if hints else ""
-        return (
+        prompt = (
             f"{question}\n\n"
             f"PREVIOUS SQL:\n{repair_context.previous_sql}\n\n"
             f"EXECUTION ERROR CATEGORY: {repair_context.error.category}\n"
@@ -48,6 +48,8 @@ class QueryRepairService:
             "Regenerate the SQL so it answers the original question, keeps read-only semantics, "
             "uses only the available schema, and avoids the previous execution error."
         )
+        # Half a surrogate pair, which the SQL can hold, cannot be sent to the model
+        return prompt.encode("utf-8", "replace").decode()
 
     def _serialize_repair_context(self, repair_context: RepairContext) -> dict[str, object]:
         return {
