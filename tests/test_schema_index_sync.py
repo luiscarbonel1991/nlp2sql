@@ -800,6 +800,38 @@ async def test_damaged_index_files_are_built_again(
     assert await manager.embedding_manager.search_similar("refund amount", top_k=5, min_score=0.0)
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a file the tests cannot read")
+@pytest.mark.parametrize("name", INDEX_FILES)
+@pytest.mark.asyncio
+async def test_index_files_that_cannot_be_opened_stay_and_nothing_is_embedded(
+    index_dir: Path, warnings_logged: pytest.LogCaptureFixture, name: str
+) -> None:
+    # Embedding the whole schema again would be paid, for files that a mode or a limit of
+    # the system hides for a while
+    await _started(_tables(20))
+    files = _files(index_dir)
+    (index_dir / name).chmod(0)
+    try:
+        embeddings = CountingEmbeddings()
+        manager = await _started(_tables(22), embeddings)
+        await manager.refresh_schema()
+
+        # The tables are matched by their text
+        relevant = await manager.find_relevant_tables("total refunds", PG)
+        assert [name for name, _ in relevant] == ["refund_aai", "refund_aas"]
+        assert await _calls_per_question(manager, embeddings) == [[], [], []]
+        assert embeddings.calls == []
+    finally:
+        (index_dir / name).chmod(0o644)
+    [warning] = _warnings(warnings_logged)
+    assert "Schema index files cannot be opened" in warning
+    assert str(index_dir / name) in warning
+    assert _files(index_dir) == files
+
+    await _started(_tables(22), embeddings)
+    assert [len(texts) for texts in embeddings.calls] == [2 * 4]
+
+
 @pytest.mark.asyncio
 async def test_files_replaced_while_they_are_read_are_read_again(
     index_dir: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture

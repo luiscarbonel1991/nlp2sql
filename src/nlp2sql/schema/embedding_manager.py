@@ -200,13 +200,23 @@ class SchemaEmbeddingManager:
 
         When the files are damaged, or were not saved together (see IndexFiles.read()), the
         index starts empty, with a warning, and the next sync_schema_elements() builds it
-        again.
+        again. When they cannot be opened now, there is no index, as without an embedding
+        provider: they may be whole, and building them again may be paid.
 
         The temporary files of a save that a crash left are deleted first. The metadata file
         of 0.2.6 and earlier is written again as JSON, and nothing is embedded.
         """
         self._files.remove_stale_temporary_files(_REFRESH_STATE_FILE)
-        stored, problem = self._files.read()
+        try:
+            stored, problem = self._files.read()
+        except OSError as e:
+            logger.warning(
+                "Schema index files cannot be opened: they are left as they are, nothing is embedded, and the tables "
+                "are matched by their text until a start that can open them",
+                path=str(self.index_path),
+                error=str(e),
+            )
+            return
         if stored is not None:
             if stored.old:
                 self._load_old(stored.index, stored.metadata)
