@@ -58,6 +58,8 @@ DANGEROUS_SQL_FUNCTIONS = [
     "setval",
     "nextval",
     "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
     "query_to_xml",
     "query_to_xml_and_xmlschema",
     "query_to_xmlschema",
@@ -161,6 +163,8 @@ class _Dialect:
     refused_symbols: str = ""
     # Whether an exponent without digits is refused: MariaDB finds an error there, MySQL reads on
     exponent_needs_digits: bool = False
+    # A name after a dot can be a function
+    calls_after_a_dot: bool = False
     # /*! ... */ and /*M! ... */ are run as code, /*+ ... */ can change session settings
     comments_that_run: tuple[str, ...] = ()
     # CHARACTER SET names an encoding (CAST(x AS CHAR CHARACTER SET utf8mb4)); it sets nothing
@@ -169,7 +173,11 @@ class _Dialect:
     insert_function: bool = False
 
 
-_POSTGRES = _Dialect(patterns=tuple(DANGEROUS_SQL_PATTERNS), functions=frozenset(DANGEROUS_SQL_FUNCTIONS))
+_POSTGRES = _Dialect(
+    patterns=tuple(DANGEROUS_SQL_PATTERNS),
+    functions=frozenset(DANGEROUS_SQL_FUNCTIONS),
+    calls_after_a_dot=True,
+)
 _MYSQL = _Dialect(
     patterns=(*DANGEROUS_SQL_PATTERNS, *MYSQL_DANGEROUS_SQL_PATTERNS),
     functions=frozenset(DANGEROUS_SQL_FUNCTIONS) | frozenset(MYSQL_DANGEROUS_SQL_FUNCTIONS),
@@ -603,9 +611,9 @@ def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:
         if re.search(pattern, code_text, re.IGNORECASE):
             return False, "Query contains prohibited operation"
 
-    for current, following in pairwise(code):
-        is_call = current.kind in ("word", "identifier") and following.kind == "symbol" and following.text == "("
-        if is_call and current.text.lower() in rules.functions:
+    for previous, current, following in zip([None, *code], code, [*code[1:], None], strict=False):
+        is_call = _is_symbol(following, "(") or (rules.calls_after_a_dot and _is_symbol(previous, "."))
+        if is_call and current.kind in ("word", "identifier") and current.text.lower() in rules.functions:
             return False, f"Query calls prohibited function {current.text.lower()}()"
 
     # Check for multiple statements (SQL injection protection); a trailing ; is fine

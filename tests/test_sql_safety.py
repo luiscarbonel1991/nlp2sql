@@ -31,6 +31,12 @@ def test_keywords_inside_literals_are_allowed(sql):
         "SELECT set_config('statement_timeout', '0', false)",
         "SELECT nextval('orders_id_seq')",
         "SELECT pg_sleep(600)",
+        "SELECT pg_sleep_for('10 minutes')",
+        "SELECT pg_sleep_until('tomorrow')",
+        # PostgreSQL's attribute notation: (value).name is name(value)
+        "SELECT (600::float8).pg_sleep",
+        'SELECT (600::float8) . /* s */ "pg_sleep"',
+        "SELECT s.pg_sleep FROM CAST(600 AS float8) AS s",
     ],
 )
 def test_side_effecting_functions_are_rejected(sql):

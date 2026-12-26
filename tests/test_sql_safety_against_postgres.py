@@ -89,3 +89,15 @@ async def test_row_limit_applies_to_a_query_that_ends_with_a_comment(postgres_av
     result = await repository.execute_query("SELECT id FROM users -- every user", limit=2)
 
     assert result["row_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_function_can_be_called_with_a_dot(postgres_available: str) -> None:
+    # PostgreSQL's attribute notation: (value).name is name(value)
+    repository = PostgreSQLRepository(postgres_available)
+
+    result = await repository.execute_query("SELECT ('abc'::text).length AS size")
+
+    assert result["results"] == [{"size": 3}]
+    with pytest.raises(SecurityException, match=r"prohibited function pg_sleep\(\)"):
+        await repository.execute_query("SELECT (0::float8).pg_sleep")
