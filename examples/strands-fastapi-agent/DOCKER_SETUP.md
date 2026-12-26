@@ -486,7 +486,7 @@ INFO:     Waiting for application startup.
 2026-01-21 16:18:10 [info] Fetching tables with bulk query... schema=public
 2026-01-21 16:18:10 [info] Bulk query completed           elapsed_ms=233.45 rows=238
 2026-01-21 16:18:10 [info] Tables processed from bulk query count=25
-2026-01-21 16:18:10 [info] Tables saved to disk cache     cache_path=embeddings/2a8318930a65/tables_cache_public.pkl count=25
+2026-01-21 16:18:10 [info] Tables saved to disk cache     cache_path=embeddings/2a8318930a65/tables_cache_public.json count=25
 2026-01-21 16:18:10 [info] Schema filtering applied       filtered_count=25 filters={} original_count=25
 ```
 

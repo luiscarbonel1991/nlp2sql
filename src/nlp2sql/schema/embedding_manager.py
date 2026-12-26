@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import pickle
 import shutil
 import tempfile
 import threading
@@ -20,6 +19,7 @@ from ..core.entities import DatabaseType
 from ..exceptions import SchemaException
 from ..ports.cache import CachePort
 from ..ports.embedding_provider import EmbeddingProviderPort
+from ..utils.cache_files import keep_as_json, read_json, read_old_metadata, to_json
 from ..utils.logger import get_logger
 from ..utils.storage import (
     EMBEDDINGS_LOCATION,
@@ -34,7 +34,19 @@ from ..utils.storage import (
 logger = get_logger(__name__)
 
 _INDEX_FILE = "schema_index.faiss"
-_METADATA_FILE = "schema_metadata.pkl"
+_METADATA_FILE = "schema_metadata.json"
+# The metadata of 0.2.6 and earlier: read once, and replaced by the file above
+_OLD_METADATA_FILE = "schema_metadata.pkl"
+# What is kept of it. Its TF-IDF is fitted again, as at every load
+_METADATA_KEYS = (
+    "id_to_schema",
+    "schema_to_id",
+    "next_id",
+    "saved_at",
+    "provider_type",
+    "embedding_dimension",
+    "vectors_fingerprint",
+)
 # Written next to the index without filters by SchemaManager: the last refresh of the tables
 _REFRESH_STATE_FILE = "refresh_state.json"
 # Vectors hashed in the fingerprint saved with the metadata (see _vectors_fingerprint())
@@ -107,7 +119,7 @@ def _fit_tfidf(texts: list[str]) -> tuple[Any, Any]:
 
 @dataclass
 class _IndexState:
-    """An index and what goes with it: what the metadata file holds, the fingerprint aside."""
+    """An index and what goes with it: what the metadata file holds, and the TF-IDF of its texts."""
 
     index: Any
     id_to_schema: dict[int, dict[str, Any]]
@@ -220,26 +232,37 @@ class SchemaEmbeddingManager:
         cannot be used, the index starts empty, with a warning, and the next
         sync_schema_elements() builds it again. The temporary files of a save that a crash
         left are deleted first.
+
+        The metadata file of 0.2.6 and earlier is there at the first start after an upgrade,
+        or after a downgrade and an upgrade. It is written again as JSON, and nothing is
+        embedded.
         """
         self._remove_stale_temporary_files()
         index_file = self.index_path / _INDEX_FILE
-        metadata_file = self.index_path / _METADATA_FILE
+        # The old one first: a process that replaces it deletes it once the new one is there
+        metadata_files = ((_OLD_METADATA_FILE, read_old_metadata), (_METADATA_FILE, read_json))
 
         problem = None
         for _ in range(2):
-            if not (index_file.exists() and metadata_file.exists()):
-                problem = None
-                break
-            try:
-                index = faiss.read_index(str(index_file))
-                with open(metadata_file, "rb") as f:
-                    metadata = pickle.load(f)
-                problem = _pair_problem(index, metadata)
-            except Exception as e:
-                problem = f"cannot be read: {e}"
+            problem = None
+            for name, read in metadata_files:
+                metadata_file = self.index_path / name
+                if not (index_file.exists() and metadata_file.exists()):
+                    continue
+                try:
+                    index = faiss.read_index(str(index_file))
+                    metadata = read(metadata_file)
+                    problem = _pair_problem(index, metadata)
+                except Exception as e:
+                    problem = f"cannot be read: {e}"
+                if problem is None:
+                    if name == _OLD_METADATA_FILE:
+                        self._load_old(index, metadata)
+                    else:
+                        self._load(index, metadata)
+                    return
             if problem is None:
-                self._load(index, metadata)
-                return
+                break
 
         if problem is not None:
             logger.warning(
@@ -254,18 +277,30 @@ class SchemaEmbeddingManager:
             provider=self.embedding_provider.provider_type,
         )
 
-    def _load(self, index: Any, metadata: dict[str, Any]) -> None:  # noqa: ANN401 - a faiss index
+    def _load_old(self, index: Any, metadata: dict[str, Any]) -> None:  # noqa: ANN401 - a faiss index
+        """Use an index whose metadata 0.2.6 or earlier wrote, and write that metadata as JSON."""
+        kept = {key: metadata[key] for key in _METADATA_KEYS if key in metadata}
+        files = [self.index_path / name for name in (_OLD_METADATA_FILE, _METADATA_FILE, _INDEX_FILE)]
+        with _SAVE_LOCK:
+            kept, as_text = keep_as_json(kept, *files)
+        # An element that held an object (a repository of your own may give one) has lost it.
+        # Without its TF-IDF, the next sync builds the index again from the tables, and
+        # embeds nothing
+        self._load(index, kept, fit_tfidf=not as_text)
+
+    def _load(self, index: Any, metadata: dict[str, Any], *, fit_tfidf: bool = True) -> None:  # noqa: ANN401 - a faiss index
         """Use an index and its metadata read from disk, with dimension validation."""
         self.index = index
         self.id_to_schema = metadata["id_to_schema"]
         self.schema_to_id = metadata["schema_to_id"]
         self._next_id = metadata["next_id"]
 
-        # Load TF-IDF data if available
-        if "tfidf_vectorizer" in metadata:
-            self.tfidf_vectorizer = metadata["tfidf_vectorizer"]
-            self.tfidf_matrix = metadata["tfidf_matrix"]
-            self.tfidf_texts = metadata.get("tfidf_texts", [])
+        if fit_tfidf:
+            try:
+                self.tfidf_texts = [self.id_to_schema[idx]["description"] for idx in range(index.ntotal)]
+                self.tfidf_vectorizer, self.tfidf_matrix = _fit_tfidf(self.tfidf_texts)
+            except Exception as e:
+                logger.warning("TF-IDF of the schema index not built: the next sync builds it", error=str(e))
 
         # Check dimension mismatch
         existing_dim = self.index.d
@@ -313,7 +348,7 @@ class SchemaEmbeddingManager:
         A temporary file written in the last few minutes is left alone: it may be the save
         of another process sharing the directory.
         """
-        for name in (_INDEX_FILE, _METADATA_FILE, _REFRESH_STATE_FILE):
+        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE, _REFRESH_STATE_FILE):
             temporary = temporary_file(self.index_path / name)
             try:
                 if time.time() - temporary.stat().st_mtime > STALE_TEMPORARY_SECONDS:
@@ -933,12 +968,12 @@ class SchemaEmbeddingManager:
 
         Neither file is ever half written (see replace_files()). The metadata file is
         replaced first: a crash before the index file is replaced leaves the new metadata
-        next to the old vectors, which its fingerprint tells apart at load, whatever version
-        wrote them. (The other way round, metadata written before 0.2.6, which has no
-        fingerprint, would be taken with vectors of other elements when their count is the
-        same.) A process that reads the files between the two replacements reads them again.
-        The record of the last refresh of the tables is in a file of its own since 0.2.6, so
-        nothing else writes the metadata file.
+        next to the old vectors, which its fingerprint tells apart at load. A process that
+        reads the files between the two replacements reads them again. The metadata file of
+        an older version is deleted before the index file is replaced: that version, or this
+        one, would take it with the vectors of other elements (before 0.2.6 it has no
+        fingerprint, and only the count is compared). The record of the last refresh of the
+        tables is in a file of its own since 0.2.6, so nothing else writes the metadata file.
         """
         metadata = {
             "id_to_schema": state.id_to_schema,
@@ -947,15 +982,16 @@ class SchemaEmbeddingManager:
             "saved_at": datetime.now().isoformat(),
             "provider_type": self.embedding_provider.provider_type,
             "embedding_dimension": self.embedding_dim,
-            "tfidf_vectorizer": state.tfidf_vectorizer,
-            "tfidf_matrix": state.tfidf_matrix,
-            "tfidf_texts": state.tfidf_texts,
             "vectors_fingerprint": _vectors_fingerprint(state.index),
         }
+        # A repository of your own may give elements that hold objects: the search and the
+        # texts embedded use them as text
+        content = to_json(metadata, as_text=set())
         with _SAVE_LOCK:
             replace_files(
                 [
-                    (self.index_path / _METADATA_FILE, lambda f: pickle.dump(metadata, f)),
+                    (self.index_path / _METADATA_FILE, lambda f: f.write(content)),
+                    (self.index_path / _OLD_METADATA_FILE, None),
                     (
                         self.index_path / _INDEX_FILE,
                         lambda f: faiss.write_index(state.index, faiss.PyCallbackIOWriter(f.write)),
@@ -987,7 +1023,7 @@ class SchemaEmbeddingManager:
         if self.cache:
             await self.cache.clear()
 
-        for name in (_INDEX_FILE, _METADATA_FILE):
+        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE):
             path = self.index_path / name
             for file in (path, temporary_file(path)):
                 if file.exists():

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import pickle
 import re
 from datetime import datetime
 from pathlib import Path
@@ -15,10 +14,16 @@ import numpy as np
 from ..exceptions import SchemaException
 from ..ports.embedding_provider import EmbeddingProviderPort
 from ..ports.example_repository import ExampleRepositoryPort
+from ..utils.cache_files import keep_as_json, read_json, read_old_metadata, to_json
 from ..utils.logger import get_logger
 from ..utils.storage import EXAMPLES_LOCATION, get_data_directory, index_directory_name
 
 logger = get_logger(__name__)
+
+_INDEX_FILE = "examples_index.faiss"
+_METADATA_FILE = "examples_metadata.json"
+# The metadata of 0.2.6 and earlier: read once, and replaced by the file above
+_OLD_METADATA_FILE = "examples_metadata.pkl"
 
 
 class ExampleStore(ExampleRepositoryPort):
@@ -83,17 +88,15 @@ class ExampleStore(ExampleRepositoryPort):
 
     def _initialize_index(self) -> None:
         """Initialize or load FAISS index with dimension validation."""
-        index_file = self.index_path / "examples_index.faiss"
-        metadata_file = self.index_path / "examples_metadata.pkl"
+        index_file = self.index_path / _INDEX_FILE
+        metadata = self._read_metadata() if index_file.exists() else None
 
-        if index_file.exists() and metadata_file.exists():
+        if metadata is not None:
             # Load existing index
             self.index = faiss.read_index(str(index_file))
-            with open(metadata_file, "rb") as f:
-                metadata = pickle.load(f)
-                self.id_to_example = metadata["id_to_example"]
-                self.example_to_id = metadata["example_to_id"]
-                self._next_id = metadata["next_id"]
+            self.id_to_example = metadata["id_to_example"]
+            self.example_to_id = metadata["example_to_id"]
+            self._next_id = metadata["next_id"]
 
             # Dimension validation (same pattern as SchemaEmbeddingManager)
             existing_dim = self.index.d
@@ -120,6 +123,28 @@ class ExampleStore(ExampleRepositoryPort):
                 "Created new example index",
                 dimension=self.embedding_dim,
             )
+
+    def _read_metadata(self) -> dict[str, Any] | None:
+        """The metadata saved with the index, or None when there is none.
+
+        The file of 0.2.6 and earlier, which this version deletes when it saves, is the one
+        saved last when it is there. It is written again as JSON, and nothing is embedded.
+        """
+        metadata_file, old_file = self.index_path / _METADATA_FILE, self.index_path / _OLD_METADATA_FILE
+        try:
+            metadata = read_old_metadata(old_file)
+        except FileNotFoundError:
+            return read_json(metadata_file) if metadata_file.exists() else None
+
+        metadata, not_read = keep_as_json(metadata, old_file, metadata_file, self.index_path / _INDEX_FILE)
+        if not_read:
+            logger.warning(
+                "Values in the metadata of the examples, such as dates, are not read from the file of an older "
+                "version: they are now empty. To have them back, run nlp2sql cache clear --embeddings and add "
+                "the examples again",
+                path=str(self.index_path),
+            )
+        return metadata
 
     async def add_examples(self, examples: list[dict[str, Any]]) -> None:
         """
@@ -179,12 +204,13 @@ class ExampleStore(ExampleRepositoryPort):
         Args:
             question: User's question
             top_k: Number of examples to return
-            database_type: Optional filter by database type
+            database_type: Optional filter by database type, as text or as a DatabaseType
             min_score: Minimum similarity score
 
         Returns:
             List of examples sorted by relevance
         """
+        database_type = getattr(database_type, "value", database_type)
         if self.index.ntotal == 0:
             return []
 
@@ -262,11 +288,11 @@ class ExampleStore(ExampleRepositoryPort):
 
     async def _save_index(self) -> None:
         """Save FAISS index and metadata with provider tracking."""
-        index_file = self.index_path / "examples_index.faiss"
-        metadata_file = self.index_path / "examples_metadata.pkl"
+        # An older version would take its metadata with the vectors written here
+        (self.index_path / _OLD_METADATA_FILE).unlink(missing_ok=True)
 
         # Save FAISS index
-        faiss.write_index(self.index, str(index_file))
+        faiss.write_index(self.index, str(self.index_path / _INDEX_FILE))
 
         # Save metadata (includes provider info for dimension validation on reload)
         metadata = {
@@ -277,8 +303,13 @@ class ExampleStore(ExampleRepositoryPort):
             "provider_type": self.embedding_provider.provider_type,
             "embedding_dimension": self.embedding_dim,
         }
-        with open(metadata_file, "wb") as f:
-            pickle.dump(metadata, f)
+        as_text: set[str] = set()
+        (self.index_path / _METADATA_FILE).write_bytes(to_json(metadata, as_text))
+        if as_text:
+            logger.warning(
+                "Values in the metadata of the examples are saved as text: their types cannot be kept on disk",
+                types=sorted(as_text),
+            )
 
     async def clear(self) -> None:
         """Clear the example store."""
@@ -288,13 +319,8 @@ class ExampleStore(ExampleRepositoryPort):
         self._next_id = 0
 
         # Remove saved files
-        index_file = self.index_path / "examples_index.faiss"
-        metadata_file = self.index_path / "examples_metadata.pkl"
-
-        if index_file.exists():
-            index_file.unlink()
-        if metadata_file.exists():
-            metadata_file.unlink()
+        for name in (_INDEX_FILE, _METADATA_FILE, _OLD_METADATA_FILE):
+            (self.index_path / name).unlink(missing_ok=True)
 
         logger.info("Cleared example store")
 

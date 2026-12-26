@@ -4,7 +4,7 @@
 PostgreSQL in `test_cli_against_postgres.py`; the cases are in `test_cli_generation_parameters.py`.
 
 `cache info` and `cache clear` with `--database-url` missed the table list: the repository
-names it after the database of the URL, and they looked for `tables_cache_public.pkl`.
+names it after the database of the URL, and they looked for a list named `public`.
 """
 
 from collections.abc import Iterator
@@ -72,7 +72,7 @@ async def test_cache_commands_find_and_clear_what_connect_wrote(
     clear = CliRunner().invoke(cli, ["cache", "clear", "--all", *one_database])
 
     assert info.exit_code == 0, info.output
-    for name in ("schema_index.faiss", "schema_metadata.pkl", f"tables_cache_{database}.pkl", "examples_index.faiss"):
+    for name in ("schema_index.faiss", "schema_metadata.json", f"tables_cache_{database}.json", "examples_index.faiss"):
         assert name in info.stdout, name
     assert clear.exit_code == 0, clear.output
     assert f"Cleared {len(written)} cache file(s)" in clear.stdout

@@ -53,7 +53,7 @@ def index_directory_name(database_url: str, schema_name: str, schema_filters: Ma
 
 
 def tables_cache_directory_name(database_url: str) -> str:
-    """Directory of one database's table caches (``tables_cache_<schema>.pkl``)."""
+    """Directory of one database's table caches (``tables_cache_<schema>.json``)."""
     return hashlib.md5(database_url.encode(), usedforsecurity=False).hexdigest()[:12]
 
 
@@ -62,14 +62,15 @@ def temporary_file(path: Path) -> Path:
     return path.with_name(f"{path.name}.tmp")
 
 
-def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) -> None:
+def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object] | None]]) -> None:
     """Write each file to its temporary name, then move them all into place, in order.
 
     Each function writes its file's content to the file object it is given, which is then
     flushed and synced to disk. Only once every file is written does each replace its
-    path (os.replace), so a reader never finds a file half written. A crash between two
-    replacements leaves the first files new and the others old: a reader that needs them
-    to match checks them.
+    path (os.replace), so a reader never finds a file half written. A path with None for
+    its function, a file that the others take the place of, is deleted at its place in the
+    order. A crash between two replacements leaves the first files new and the others old:
+    a reader that needs them to match checks them.
 
     The temporary names are fixed (temporary_file()), and each is created only when it is
     not there: of two processes saving the same files at once, the first to create one
@@ -81,6 +82,8 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) ->
     written: list[Path] = []
     try:
         for path, write in files:
+            if write is None:
+                continue
             temporary = temporary_file(path)
             descriptor = _create_temporary_file(temporary)
             written.append(temporary)
@@ -88,8 +91,11 @@ def replace_files(files: Sequence[tuple[Path, Callable[[BinaryIO], object]]]) ->
                 write(f)
                 f.flush()
                 os.fsync(f.fileno())
-        for temporary, (path, _) in zip(written, files, strict=True):
-            os.replace(temporary, path)
+        for path, write in files:
+            if write is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(temporary_file(path), path)
     except BaseException:
         for temporary in written:
             temporary.unlink(missing_ok=True)

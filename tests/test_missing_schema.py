@@ -18,7 +18,6 @@ run the same cases against the servers.
 """
 
 import json
-import pickle
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Iterator
@@ -59,7 +58,8 @@ from nlp2sql.exceptions import (
 )
 from nlp2sql.factories import RepositoryFactory
 from nlp2sql.ports.schema_repository import SchemaMetadata, SchemaRepositoryPort, TableInfo
-from nlp2sql.utils.storage import index_directory_name
+from nlp2sql.schema.manager import record_tables_refresh
+from nlp2sql.utils.cache_files import to_json
 
 POSTGRES_URL = "postgresql://reader:s3cret@db.example.com:5432/shop"
 MYSQL_URL = "mysql://reader:s3cret@db.example.com:3306/shop"
@@ -1320,7 +1320,7 @@ def test_inspect_fails_in_every_format(shop: FakePostgres, caches: Path, output_
 
 
 def _cache_an_empty_list_as_0_2_3_did(schema: str) -> Path:
-    """What 0.2.3 left on disk after `--schema nope`: an empty table list, in the current format."""
+    """What 0.2.3 left on disk after `--schema nope`, an empty table list, in the format of this version."""
     path = PostgreSQLRepository(POSTGRES_URL, schema)._get_tables_cache_path(schema)
     cache = {
         "tables": [],
@@ -1329,7 +1329,7 @@ def _cache_an_empty_list_as_0_2_3_did(schema: str) -> Path:
         "table_count": 0,
         "version": SCHEMA_CACHE_VERSION,
     }
-    path.write_bytes(pickle.dumps(cache))
+    path.write_bytes(to_json(cache))
     return path
 
 
@@ -1349,23 +1349,15 @@ def test_an_empty_list_cached_by_0_2_3_does_not_hide_a_missing_schema(shop: Fake
     assert _files(caches) == []
 
 
-def _record_a_refresh_as_0_2_3_did(caches: Path, schema: str) -> None:
-    """The refresh time 0.2.3's SchemaManager wrote next to the schema index of ``schema``."""
-    index = caches / "embeddings" / index_directory_name(POSTGRES_URL, schema)
-    index.mkdir(parents=True, exist_ok=True)
-    metadata = {"last_refresh": datetime.now().isoformat(), "refresh_interval_hours": 24}
-    (index / "schema_metadata.pkl").write_bytes(pickle.dumps(metadata))
-
-
 @pytest.mark.asyncio
 async def test_an_empty_list_cached_by_0_2_3_is_read_again_when_no_refresh_is_due(
     shop: FakePostgres, caches: Path
 ) -> None:
-    # Within NLP2SQL_SCHEMA_REFRESH_HOURS of a 0.2.3 run nothing refreshes the tables: the
+    # Within NLP2SQL_SCHEMA_REFRESH_HOURS of the last refresh nothing refreshes the tables: the
     # empty list it cached must not be taken for the schema's tables
     for schema in ("nope", "empty"):
         _cache_an_empty_list_as_0_2_3_did(schema)
-        _record_a_refresh_as_0_2_3_did(caches, schema)
+        record_tables_refresh(POSTGRES_URL, schema)
     # Tables created in the empty schema since then
     shop.tables["empty"] = ["items"]
 

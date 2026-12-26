@@ -11,7 +11,6 @@ run the same rules against the servers; tests/test_mysql_repository.py has MySQL
 
 import asyncio
 import itertools
-import pickle
 import re
 import socket
 import time
@@ -34,6 +33,7 @@ from nlp2sql.config.settings import Settings, settings
 from nlp2sql.core.statement_timeout import names_the_limit
 from nlp2sql.exceptions import QueryGenerationException, SchemaException, SchemaNotFoundException
 from nlp2sql.ports.schema_repository import TableInfo
+from nlp2sql.utils.cache_files import read_json, to_json
 
 POSTGRES_URL = "postgresql://reader:s3cret@db.example.com:5432/shop"
 REDSHIFT_URL = "redshift://reader:s3cret@cluster.example.com:5439/dev"
@@ -444,16 +444,16 @@ async def test_a_schema_timeout_above_postgres_limit_is_its_largest(
 
 @pytest.mark.asyncio
 async def test_the_tables_that_0_2_5_cached_are_read_again(shop: FakePostgres) -> None:
-    # 0.2.5 cached sizes on disk as version 2.1: they are not mixed with the estimates
+    # 0.2.5 cached sizes on disk as version 2.1: a list of that version is not mixed with the estimates
     repository = PostgreSQLRepository(POSTGRES_URL, schema_name="sales")
     cache = repository._get_tables_cache_path("sales")
     cached = TableInfo(
         name="orders", schema="sales", columns=[], primary_keys=[], foreign_keys=[], indexes=[], size_bytes=8241152
     )
     cache.write_bytes(
-        pickle.dumps(
+        to_json(
             {
-                "tables": [cached],
+                "tables": [vars(cached)],
                 "created_at": datetime.now(),
                 "schema_name": "sales",
                 "table_count": 1,
@@ -466,7 +466,7 @@ async def test_the_tables_that_0_2_5_cached_are_read_again(shop: FakePostgres) -
 
     assert [table.size_bytes for table in tables] == [8192]
     assert [statement for statement in shop.statements if "WITH table_info AS" in statement]
-    assert pickle.loads(cache.read_bytes())["version"] == "2.2"  # noqa: S301 - the file the repository wrote
+    assert read_json(cache)["version"] == "2.2"
 
 
 @pytest.mark.asyncio

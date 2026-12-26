@@ -43,6 +43,7 @@ from nlp2sql.ports.schema_repository import SchemaMetadata, SchemaRepositoryPort
 from nlp2sql.schema import embedding_manager
 from nlp2sql.schema.embedding_manager import SchemaEmbeddingManager
 from nlp2sql.schema.manager import SchemaManager, record_tables_refresh, tables_refresh_due
+from nlp2sql.utils.cache_files import read_json
 from nlp2sql.utils.storage import index_directory_name
 
 PG = DatabaseType.POSTGRES
@@ -53,7 +54,7 @@ QUESTIONS = (
     "Total refund amount by campaign",
     "How many loyalty members joined this month?",
 )
-INDEX_FILES = ("schema_index.faiss", "schema_metadata.pkl")
+INDEX_FILES = ("schema_index.faiss", "schema_metadata.json")
 
 
 # ── Doubles ───────────────────────────────────────────────────────────────
@@ -239,6 +240,19 @@ def _files(directory: Path) -> dict[str, tuple[bytes, int]]:
         for path in sorted(directory.iterdir())
         if path.name in INDEX_FILES
     }
+
+
+def _write_as_an_older_version(directory: Path, version: str = "0.2.6", **more: Any) -> None:  # noqa: ANN401
+    """Put the metadata that ``version`` wrote, a pickle file, in the place of the one of this version."""
+    metadata = read_json(directory / "schema_metadata.json")
+    texts = [metadata["id_to_schema"][idx]["description"] for idx in range(len(metadata["id_to_schema"]))]
+    if version != "before TF-IDF":
+        vectorizer, matrix = embedding_manager._fit_tfidf(texts)
+        metadata.update(tfidf_vectorizer=vectorizer, tfidf_matrix=matrix, tfidf_texts=texts)
+    if version != "0.2.6":
+        del metadata["vectors_fingerprint"]
+    (directory / "schema_metadata.pkl").write_bytes(pickle.dumps({**metadata, **more}))
+    (directory / "schema_metadata.json").unlink()
 
 
 async def _calls_per_question(manager: SchemaManager, embeddings: CountingEmbeddings) -> list[list[list[str]]]:
@@ -610,7 +624,7 @@ async def test_relevance_found_during_a_refresh_is_not_served_after_it() -> None
 
 @pytest.mark.asyncio
 async def test_the_refresh_record_never_rewrites_the_index_metadata(index_dir: Path) -> None:
-    # Before, the record of a refresh was a read and a rewrite of schema_metadata.pkl: a
+    # Before, the record of a refresh was a read and a rewrite of the index's metadata: a
     # process recording one while another saved the index put the old metadata back
     await _started(_tables(10))
     await _started(_tables(12))
@@ -639,42 +653,43 @@ def test_a_refresh_recorded_while_another_process_records_one_is_left_to_it(
 
 
 @pytest.mark.asyncio
-async def test_the_refresh_recorded_by_0_2_5_survives_the_first_sync(index_dir: Path) -> None:
-    # 0.2.5 kept the time of the last refresh in the index's metadata, which a sync writes
-    # again without it
+async def test_the_first_connect_after_0_2_5_reads_the_tables_once_and_embeds_nothing(index_dir: Path) -> None:
+    # 0.2.5 kept the time of the last refresh in the index's metadata, where it is no longer
+    # read: a refresh is due, which drops a table cache that this version does not read anyway
     await _started(_tables(10))
     (index_dir / "refresh_state.json").unlink()
     an_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
-    metadata = pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
-    del metadata["vectors_fingerprint"]
-    (index_dir / "schema_metadata.pkl").write_bytes(pickle.dumps({**metadata, "last_refresh": an_hour_ago}))
-    assert not tables_refresh_due(URL, "public")
+    _write_as_an_older_version(index_dir, version="0.2.5", last_refresh=an_hour_ago)
+    assert tables_refresh_due(URL, "public")
 
     embeddings = CountingEmbeddings()
-    manager = await _started(_tables(11), embeddings)
+    manager = await _started(_tables(10), embeddings)
 
-    assert len(embeddings.calls) == 1
-    assert manager.repository.refreshes == 0
-    assert "last_refresh" not in pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
-    assert json.loads((index_dir / "refresh_state.json").read_text())["last_refresh"] == an_hour_ago
+    assert embeddings.calls == []
+    assert manager.repository.refreshes == 1
+    assert "last_refresh" not in read_json(index_dir / "schema_metadata.json")
     assert not tables_refresh_due(URL, "public")
+    assert (await _started(_tables(10))).repository.refreshes == 0
 
 
-@pytest.mark.parametrize("failing", [(faiss, "write_index"), (pickle, "dump")], ids=["index", "metadata"])
+@pytest.mark.parametrize("failing", ["index", "metadata"])
 @pytest.mark.asyncio
 async def test_a_save_that_fails_leaves_the_old_files_and_the_new_index_in_use(
-    index_dir: Path, warnings_logged: pytest.LogCaptureFixture, failing: tuple[Any, str]
+    index_dir: Path, warnings_logged: pytest.LogCaptureFixture, failing: str
 ) -> None:
     await _started(_tables(10))
     files = _files(index_dir)
+    fsync, synced = os.fsync, []
 
-    def disk_full(content: Any, target: Any) -> None:  # noqa: ANN401
-        if hasattr(target, "write"):
-            target.write(b"partial")
-        raise OSError(28, "No space left on device")
+    def disk_full(descriptor: int) -> None:
+        # The metadata is written and synced first, then the index
+        synced.append(descriptor)
+        if len(synced) == ["metadata", "index"].index(failing) + 1:
+            raise OSError(28, "No space left on device")
+        fsync(descriptor)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(*failing, disk_full)
+        patch.setattr(os, "fsync", disk_full)
         manager = await _started(_tables(12))
 
     # This process uses the new index; the files are the old ones, whole
@@ -695,9 +710,9 @@ async def test_metadata_saved_with_other_vectors_is_found_and_the_index_rebuilt(
     renamed[3] = _table("refund_zzz")
     renamed.sort(key=lambda table: table.name)
     await _started(_tables(10))
-    old_metadata = (index_dir / "schema_metadata.pkl").read_bytes()
+    old_metadata = (index_dir / "schema_metadata.json").read_bytes()
     await _started(renamed)
-    (index_dir / "schema_metadata.pkl").write_bytes(old_metadata)
+    (index_dir / "schema_metadata.json").write_bytes(old_metadata)
 
     embeddings = CountingEmbeddings()
     manager = await _started(renamed, embeddings)
@@ -712,12 +727,10 @@ async def test_a_crash_in_the_first_save_over_files_of_0_2_5_is_found_and_the_in
     index_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings_logged: pytest.LogCaptureFixture
 ) -> None:
     # 0.2.5 saved no fingerprint, so only the count of its elements can be checked, and a
-    # renamed table keeps it. The first save of 0.2.6 replaces the metadata first: a crash
-    # before the index is replaced leaves metadata with a fingerprint next to the old vectors
+    # renamed table keeps it. A save replaces the metadata first: a crash before the index is
+    # replaced leaves metadata with a fingerprint next to the old vectors
     await _started(_tables(10))
-    metadata = pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
-    del metadata["vectors_fingerprint"]
-    (index_dir / "schema_metadata.pkl").write_bytes(pickle.dumps(metadata))
+    _write_as_an_older_version(index_dir, version="0.2.5")
     renamed = _tables(10)
     renamed[3] = _table("refund_zzz")
     renamed.sort(key=lambda table: table.name)
@@ -725,16 +738,17 @@ async def test_a_crash_in_the_first_save_over_files_of_0_2_5_is_found_and_the_in
     replace, replaced = os.replace, []
 
     def killed_between_the_two(source: Any, target: Any) -> None:  # noqa: ANN401
-        if Path(target).name in INDEX_FILES:
-            replaced.append(Path(target).name)
-            if len(replaced) == len(INDEX_FILES):
-                raise OSError("killed")
+        replaced.append(Path(target).name)
+        if replaced[-1] == "schema_index.faiss":
+            raise OSError("killed")
         replace(source, target)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", killed_between_the_two)
         await _started(renamed)
-    assert len(replaced) == len(INDEX_FILES)
+    # The metadata as it is read, then with the renamed table, and the index
+    assert [name for name in replaced if name in INDEX_FILES] == ["schema_metadata.json"] * 2 + ["schema_index.faiss"]
+    assert not (index_dir / "schema_metadata.pkl").exists()
 
     embeddings = CountingEmbeddings()
     manager = await _started(renamed, embeddings)
@@ -751,11 +765,11 @@ async def test_damaged_index_files_are_built_again(
 ) -> None:
     await _started(_tables(10))
     if damage == "more vectors than elements":
-        old_metadata = (index_dir / "schema_metadata.pkl").read_bytes()
+        old_metadata = (index_dir / "schema_metadata.json").read_bytes()
         await _started(_tables(20))
-        (index_dir / "schema_metadata.pkl").write_bytes(old_metadata)
+        (index_dir / "schema_metadata.json").write_bytes(old_metadata)
     else:
-        path = index_dir / ("schema_index.faiss" if damage == "truncated index" else "schema_metadata.pkl")
+        path = index_dir / ("schema_index.faiss" if damage == "truncated index" else "schema_metadata.json")
         path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
 
     embeddings = CountingEmbeddings()
@@ -795,8 +809,9 @@ async def test_files_replaced_while_they_are_read_are_read_again(
 @pytest.mark.asyncio
 async def test_files_left_by_an_interrupted_save_are_removed(index_dir: Path, embeddings_dir: Path) -> None:
     await _started(_tables(10))
-    stale = [index_dir / "schema_index.faiss.tmp", index_dir / "refresh_state.json.tmp"]
-    in_progress = index_dir / "schema_metadata.pkl.tmp"
+    names = ("schema_index.faiss.tmp", "refresh_state.json.tmp", "schema_metadata.pkl.tmp")
+    stale = [index_dir / name for name in names]
+    in_progress = index_dir / "schema_metadata.json.tmp"
     in_progress.write_bytes(b"x" * 1024)
     an_hour_ago = time.time() - 3600
     for path in stale:
@@ -826,14 +841,14 @@ async def test_two_processes_saving_one_index_at_once_leave_a_pair_that_is_used(
     other.index_path = index_dir
     # The lock of one process does not hold between two processes
     monkeypatch.setattr(embedding_manager, "_SAVE_LOCK", threading.RLock())
-    dump = pickle.dump
+    fsync = os.fsync
 
-    def other_process_saves_meanwhile(content: Any, file: Any) -> None:  # noqa: ANN401
-        monkeypatch.setattr(pickle, "dump", dump)
+    def other_process_saves_meanwhile(descriptor: int) -> None:
+        monkeypatch.setattr(os, "fsync", fsync)
         asyncio.run(other._save_index())
-        dump(content, file)
+        fsync(descriptor)
 
-    monkeypatch.setattr(pickle, "dump", other_process_saves_meanwhile)
+    monkeypatch.setattr(os, "fsync", other_process_saves_meanwhile)
     await _started(_tables(12))
 
     assert any("another process is saving it" in record.getMessage() for record in caplog.records)
@@ -852,7 +867,7 @@ async def test_a_save_waits_for_no_other_save_but_replaces_files_a_crash_left(
     caplog.set_level(logging.INFO, logger="nlp2sql")
     manager = await _started(_tables(10))
     # Another process is saving the index: this one goes on with its new index unsaved
-    temporary = index_dir / "schema_metadata.pkl.tmp"
+    temporary = index_dir / "schema_metadata.json.tmp"
     temporary.write_bytes(b"another save")
     manager.repository.tables = _tables(11)
     await manager.refresh_schema()
@@ -961,10 +976,7 @@ async def test_an_empty_table_list_leaves_the_index_as_it_is(
 @pytest.mark.asyncio
 async def test_an_index_without_tf_idf_gets_it_without_embedding_anything(index_dir: Path) -> None:
     await _started(_tables(10))
-    metadata = pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
-    for key in ("tfidf_vectorizer", "tfidf_matrix", "tfidf_texts"):
-        del metadata[key]
-    (index_dir / "schema_metadata.pkl").write_bytes(pickle.dumps(metadata))
+    _write_as_an_older_version(index_dir, version="before TF-IDF")
 
     embeddings = CountingEmbeddings()
     manager = await _started(_tables(10), embeddings)
@@ -972,7 +984,6 @@ async def test_an_index_without_tf_idf_gets_it_without_embedding_anything(index_
     assert embeddings.calls == []
     index = manager.embedding_manager
     assert index.tfidf_matrix.shape[0] == index.index.ntotal == 10 * 4
-    assert "tfidf_vectorizer" in pickle.loads((index_dir / "schema_metadata.pkl").read_bytes())  # noqa: S301
 
 
 @pytest.mark.asyncio
@@ -981,9 +992,12 @@ async def test_a_tf_idf_that_cannot_be_fitted_leaves_the_old_index(
 ) -> None:
     before = (await _started(_tables(10))).embedding_manager
     files = _files(index_dir)
+    fit_transform = TfidfVectorizer.fit_transform
 
     def failing(self: TfidfVectorizer, texts: list[str]) -> Any:  # noqa: ANN401
-        raise MemoryError("TF-IDF")
+        if len(texts) == 12 * 4:
+            raise MemoryError("TF-IDF")
+        return fit_transform(self, texts)
 
     monkeypatch.setattr(TfidfVectorizer, "fit_transform", failing)
     index = (await _started(_tables(12))).embedding_manager

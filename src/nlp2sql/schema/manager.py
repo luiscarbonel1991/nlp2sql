@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import pickle
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -45,8 +44,6 @@ _SCORE_FLOOR = 0.1
 
 # Next to the schema index: the last refresh of the repository's tables is recorded in it
 _REFRESH_STATE_FILE = "refresh_state.json"
-# The schema index's metadata, where 0.2.5 and earlier recorded the last refresh
-_METADATA_FILE = "schema_metadata.pkl"
 
 
 def _digest(text: str) -> str:
@@ -154,21 +151,16 @@ def _refresh_interval() -> timedelta:
 
 
 def _read_last_refresh(directory: Path) -> datetime | None:
-    """Last refresh time recorded in a schema index directory.
+    """Last refresh time recorded in a schema index directory, in refresh_state.json.
 
-    It is in refresh_state.json; in a directory where 0.2.5 or earlier recorded it, and
-    0.2.6 has not yet, in the schema index's metadata.
+    0.2.5 and earlier recorded it in the schema index's metadata, which is not read for it:
+    a refresh is due at the first connect after such a version, which reads the tables from
+    the database in any case (no version before 0.2.7 wrote the table cache read now).
     """
     state_file = directory / _REFRESH_STATE_FILE
-    metadata_file = directory / _METADATA_FILE
     try:
         if state_file.exists():
             return datetime.fromisoformat(json.loads(state_file.read_text())["last_refresh"])
-        if metadata_file.exists():
-            with open(metadata_file, "rb") as f:
-                last_refresh_str = pickle.load(f).get("last_refresh")
-            if last_refresh_str:
-                return datetime.fromisoformat(last_refresh_str)
     except Exception as e:
         logger.warning("Failed to load refresh state", error=str(e))
     return None
@@ -295,7 +287,6 @@ class SchemaManager:
         try:
             index_existed = self._index_has_elements()
             await self._refresh_schema_if_needed()
-            self._keep_refresh_state()
 
             try:
                 tables = await self._get_cached_tables()
@@ -858,14 +849,6 @@ class SchemaManager:
         if self._last_refresh is None:
             return
         _write_last_refresh(self._refresh_state_dir, self._last_refresh, self.refresh_interval)
-
-    def _keep_refresh_state(self) -> None:
-        """Record in refresh_state.json a refresh time read from the schema index's metadata.
-
-        Where 0.2.5 or earlier recorded it: a sync of the index writes that file again, without it.
-        """
-        if self._last_refresh is not None and not (self._refresh_state_dir / _REFRESH_STATE_FILE).exists():
-            self._save_refresh_state()
 
     def _record_refresh(self) -> None:
         """Record a refresh of the repository's tables done just now."""
