@@ -197,8 +197,7 @@ class SchemaEmbeddingManager:
         db_hash = index_directory_name(database_url, schema_name, schema_filters)
 
         # Get embeddings directory with fallback chain for containerized environments
-        embeddings_dir = get_data_directory(*EMBEDDINGS_LOCATION)
-        self.index_path = (index_path or embeddings_dir) / db_hash
+        self.index_path = (index_path or get_data_directory(*EMBEDDINGS_LOCATION)) / db_hash
 
         try:
             self.index_path.mkdir(parents=True, exist_ok=True)

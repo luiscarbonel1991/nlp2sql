@@ -1,6 +1,6 @@
 """Writable directory resolution for persistent data (FAISS indexes, metadata).
 
-Provides a three-level fallback strategy so that embedding indexes can be
+Provides a fallback strategy so that embedding indexes can be
 persisted in both development and containerized environments (e.g., Claude
 Desktop MCP where the working directory may be read-only).
 
@@ -10,8 +10,10 @@ replace_files() writes the schema index and the record of the last refresh of th
 tables without leaving a file half written.
 """
 
+import contextlib
 import hashlib
 import os
+import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -22,7 +24,7 @@ from .logger import get_logger
 
 logger = get_logger(__name__)
 
-# (environment variable, ./default subdirectory, /tmp fallback) for get_data_directory
+# (environment variable, ./default subdirectory, /tmp fallback) for get_data_directory()
 EMBEDDINGS_LOCATION = ("NLP2SQL_EMBEDDINGS_DIR", "embeddings", "nlp2sql_embeddings")
 EXAMPLES_LOCATION = ("NLP2SQL_EXAMPLES_DIR", "examples_index", "nlp2sql_examples")
 # A temporary file of replace_files() older than this was left by a crash; a younger one
@@ -123,7 +125,29 @@ def _create_temporary_file(temporary: Path) -> int:
 
 
 def _tmp_fallback_directory(tmp_fallback: str) -> Path:
-    return Path(f"/tmp/{tmp_fallback}")  # noqa: S108 — fallback when the working directory is read-only
+    return Path(f"/tmp/{tmp_fallback}")  # noqa: S108 — used only when it is this user's own (see _belongs_to_user())
+
+
+def _home_fallback_directory(default_subdir: str) -> Path:
+    return Path(os.path.expanduser("~/.cache/nlp2sql")) / default_subdir
+
+
+def _belongs_to_user(path: Path, *, alone: bool) -> bool:
+    """Whether ``path`` is a directory, not a link, of the current user.
+
+    With ``alone``, no other user may write to it either. Windows gives a directory no such
+    owner and mode: there, any directory counts.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if not hasattr(os, "getuid"):
+        return True
+    writable_by_others = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    return info.st_uid == os.getuid() and not (alone and writable_by_others)
 
 
 def get_data_directory(
@@ -131,13 +155,17 @@ def get_data_directory(
     default_subdir: str,
     tmp_fallback: str,
 ) -> Path:
-    """Resolve a writable directory with a three-level fallback chain.
+    """Resolve a writable directory with a fallback chain.
 
     Resolution order:
         1. Value of *env_var* environment variable (explicit user config).
         2. ``./{default_subdir}`` under the current working directory
            (development default), verified writable via a probe file.
-        3. ``/tmp/{tmp_fallback}`` (containerized / sandboxed fallback).
+        3. ``/tmp/{tmp_fallback}`` (containerized / sandboxed fallback), created for the
+           current user alone. One that is there already is used only when it belongs to
+           the current user and no other user can write to it.
+        4. ``~/.cache/nlp2sql/{default_subdir}``. When it cannot be created, an OSError
+           names the variable to set.
 
     Args:
         env_var: Environment variable name to check first.
@@ -165,23 +193,54 @@ def get_data_directory(
 
     # 3. Containerized fallback
     tmp_dir = _tmp_fallback_directory(tmp_fallback)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "Using /tmp fallback for data directory (current directory not writable)",
-        path=str(tmp_dir),
-        env_var=env_var,
-    )
-    return tmp_dir
+    with contextlib.suppress(OSError):  # a file or a broken link has its name
+        tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _belongs_to_user(tmp_dir, alone=True):
+        logger.info(
+            "Using /tmp fallback for data directory (current directory not writable)",
+            path=str(tmp_dir),
+            env_var=env_var,
+        )
+        return tmp_dir
+
+    # 4. The /tmp directory is another user's, or others can write to it
+    home_dir = _home_fallback_directory(default_subdir)
+    if not home_dir.is_dir():
+        try:
+            home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as e:
+            raise OSError(
+                e.errno,
+                f"{e.strerror}: no directory to keep the caches in. The working directory is read-only, {tmp_dir} "
+                f"is not a directory of this user alone, and {home_dir} cannot be created: "
+                f"set {env_var} to a directory that this process can write to",
+            ) from e
+        logger.warning(
+            "The /tmp fallback for the data directory is not used, because it does not belong to this user alone: "
+            "a directory in the user's home is used instead",
+            not_used=str(tmp_dir),
+            path=str(home_dir),
+            env_var=env_var,
+        )
+    return home_dir
 
 
 def existing_data_directories(env_var: str, default_subdir: str, tmp_fallback: str) -> list[Path]:
     """Where get_data_directory() may have written, without creating anything.
 
-    With *env_var* set, only that directory; otherwise ``./{default_subdir}`` and the
-    ``/tmp/{tmp_fallback}`` fallback. Only directories that exist are returned.
+    With *env_var* set, only that directory; otherwise ``./{default_subdir}``, the
+    ``/tmp/{tmp_fallback}`` fallback when it is the current user's (0.2.6 also wrote to one
+    that others can write to), and the fallback in the user's home. Only directories that
+    exist are returned.
     """
     explicit_dir = os.getenv(env_var)
-    candidates = (
-        [Path(explicit_dir)] if explicit_dir else [Path(f"./{default_subdir}"), _tmp_fallback_directory(tmp_fallback)]
-    )
+    if explicit_dir:
+        candidates = [Path(explicit_dir)]
+    else:
+        tmp_dir = _tmp_fallback_directory(tmp_fallback)
+        candidates = [
+            Path(f"./{default_subdir}"),
+            *([tmp_dir] if _belongs_to_user(tmp_dir, alone=False) else []),
+            _home_fallback_directory(default_subdir),
+        ]
     return [path for path in candidates if path.is_dir()]

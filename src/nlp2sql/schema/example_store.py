@@ -60,16 +60,11 @@ class ExampleStore(ExampleRepositoryPort):
         self.embedding_dim = self.embedding_provider.get_embedding_dimension()
 
         # Resolve writable base directory with fallback chain
-        base_dir = get_data_directory(*EXAMPLES_LOCATION)
-
-        if index_path is not None:
-            self.index_path = index_path
-        elif database_url:
-            # Per-database isolation (same pattern as SchemaEmbeddingManager)
-            self.index_path = base_dir / index_directory_name(database_url, schema_name)
-        else:
-            # Backward compatible: global directory
-            self.index_path = base_dir
+        self.index_path = index_path or get_data_directory(*EXAMPLES_LOCATION)
+        if index_path is None and database_url:
+            # Per-database isolation (same pattern as SchemaEmbeddingManager); without a
+            # database, the global directory (backward compatible)
+            self.index_path /= index_directory_name(database_url, schema_name)
 
         try:
             self.index_path.mkdir(parents=True, exist_ok=True)
