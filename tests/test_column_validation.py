@@ -1,12 +1,14 @@
 """Tests for column validation in QueryGenerationService."""
 
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import nlp2sql
 from nlp2sql import ProviderConfig
+from nlp2sql.adapters import mysql_repository
 from nlp2sql.adapters.regex_query_validator import RegexQueryValidator
 from nlp2sql.core.entities import DatabaseType
 from nlp2sql.services.query_service import QueryGenerationService
@@ -430,7 +432,11 @@ async def test_double_quotes_are_names_on_other_databases(database_type: Databas
         ("postgresql://user:pass@localhost:5432/shop", 1),
     ],
 )
-async def test_a_service_checks_the_columns_by_the_rules_of_its_database(url: str, missing: int) -> None:
+async def test_a_service_checks_the_columns_by_the_rules_of_its_database(
+    url: str, missing: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # PyMySQL is an optional dependency, and nothing here connects
+    monkeypatch.setattr(mysql_repository, "_load_driver", SimpleNamespace)
     service = nlp2sql.create_query_service(url, provider_config=ProviderConfig(provider="openai", api_key="sk-test"))
     sql = 'SELECT order_id FROM orders WHERE status = "status unknown"'
 
