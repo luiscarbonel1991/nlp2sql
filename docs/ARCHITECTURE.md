@@ -99,7 +99,7 @@ Adapters implement those ports:
 | Examples | `ExampleStore` and any custom repository implementation |
 | Semantic resolution | no-op, dictionary-backed, file-backed |
 | Semantic validation | no-op and custom validator implementations |
-| Query validation | regex-based validator today, swappable later |
+| Query validation | built-in check of the column names today, swappable later |
 
 #### Adding a Database
 
