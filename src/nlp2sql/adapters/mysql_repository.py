@@ -20,6 +20,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from ..core.result_columns import unique_column_names
 from ..core.row_limit import check_max_rows, cut_rows
 from ..core.sql_safety import DEFAULT_QUERY_ROWS, apply_row_limit, is_safe_query
 from ..core.statement_timeout import (
@@ -190,7 +191,7 @@ def _error_code(error: BaseException) -> int | None:
 
 
 def _columns(cursor: Any) -> list[str]:  # noqa: ANN401 - a PyMySQL cursor
-    return [column[0] for column in cursor.description] if cursor.description else []
+    return unique_column_names([column[0] for column in cursor.description or ()])
 
 
 def _close_without_draining(reader: Any, conn: Connection, *, drain: bool) -> None:  # noqa: ANN401 - a PyMySQL cursor
@@ -773,14 +774,16 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                         cursor.execute(f"SET SESSION max_statement_time = {timeout_seconds}")
                     else:
                         cursor.execute(f"SET SESSION max_execution_time = {timeout_seconds * 1000}")
+                # Rows as tuples: with two columns of one name, PyMySQL's DictCursor gives
+                # the second one another key (o.id, .total), and a third takes that key too
                 if limit is None:
-                    with conn.cursor() as cursor:
+                    with conn.cursor(self._driver.cursors.Cursor) as cursor:
                         # No arguments: a % in the query is SQL, not a placeholder
                         cursor.execute(executed_sql)
                         rows, truncated = list(cursor.fetchall()), False
                         columns = _columns(cursor)
                 else:
-                    reader = conn.cursor(self._driver.cursors.SSDictCursor)
+                    reader = conn.cursor(self._driver.cursors.SSCursor)
                     reader.execute(executed_sql)
                     # fetchmany() gives () when there are no rows
                     rows, truncated = cut_rows(list(reader.fetchmany(limit + 1)), limit)
@@ -788,7 +791,7 @@ class MySQLRepository(TablesCacheMixin, SchemaRepositoryPort):
                     drain = executed_sql != sql
 
                 return {
-                    "results": [dict(row) for row in rows],
+                    "results": [dict(zip(columns, row, strict=True)) for row in rows],
                     "columns": columns,
                     "row_count": len(rows),
                     "execution_time_ms": round((time.time() - start_time) * 1000, 2),

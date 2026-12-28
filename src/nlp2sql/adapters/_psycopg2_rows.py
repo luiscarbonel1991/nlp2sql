@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from psycopg2.extras import RealDictCursor
-
+from ..core.result_columns import unique_column_names
 from ..core.row_limit import cut_rows
 
 if TYPE_CHECKING:
@@ -28,7 +27,11 @@ def read_rows(
     server_side: bool,
     max_fetch: int = POSTGRES_MAX_FETCH,
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
-    """The rows of ``sql`` as dicts, its column names, and whether rows past ``cap`` were left.
+    """The rows of ``sql`` as dicts, their keys, and whether rows past ``cap`` were left.
+
+    The keys are the names of the columns, in order, with a number added to a name that
+    repeats (unique_column_names()). The rows are read as tuples, because psycopg2's
+    RealDictCursor keeps only the last value of the columns that share a name.
 
     With ``cap`` None every row is read on a client cursor, as before #160. Otherwise at
     most ``cap + 1`` rows are fetched and ``cap`` are returned. Without ``server_side``
@@ -50,16 +53,15 @@ def read_rows(
         max_fetch: Most rows asked for in one fetch.
     """
     if cap is None:
-        everything = conn.cursor(cursor_factory=RealDictCursor)
+        everything = conn.cursor()
         everything.execute(sql)
         rows = everything.fetchall()
-        return [dict(row) for row in rows], _columns(everything), False
+        columns = _columns(everything)
+        return [dict(zip(columns, row, strict=True)) for row in rows], columns, False
 
-    if server_side:
-        # Not closed: CLOSE would be one more statement, and the caller closes the connection
-        reader = conn.cursor(name=CURSOR_NAME, cursor_factory=RealDictCursor)
-    else:
-        reader = conn.cursor(cursor_factory=RealDictCursor)
+    # A named cursor is not closed: CLOSE would be one more statement, and the caller closes
+    # the connection
+    reader = conn.cursor(name=CURSOR_NAME) if server_side else conn.cursor()
     reader.execute(sql)
     wanted = cap + 1
     rows = []
@@ -71,8 +73,9 @@ def read_rows(
             break
     kept, truncated = cut_rows(rows, cap)
     # A named cursor has its description only after the first fetch
-    return [dict(row) for row in kept], _columns(reader), truncated
+    columns = _columns(reader)
+    return [dict(zip(columns, row, strict=True)) for row in kept], columns, truncated
 
 
 def _columns(reader: cursor) -> list[str]:
-    return [column[0] for column in reader.description] if reader.description else []
+    return unique_column_names([column[0] for column in reader.description or ()])

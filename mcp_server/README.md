@@ -312,6 +312,8 @@ run_sql("SELECT name, email FROM customers", database="prod")
 }
 ```
 
+`columns` lists the keys of each row of `results`, in the order of the SQL. Each column has its own key: when two have the same name, the next one gets a number, so on PostgreSQL `SELECT COUNT(*), COUNT(DISTINCT user_id) FROM orders` returns `{"count": 12, "count_2": 7}`. The rows of `ask_database` have the same keys. An alias in the SQL gives a clearer name.
+
 `executed_sql` is present only when the server added a LIMIT to the SQL, also in an error, since the database's message can quote it. `truncated` and `row_limit` are always there, and `row_limit_note` when `limit` was lowered to the server's maximum.
 
 **Security:**

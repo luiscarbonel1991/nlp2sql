@@ -517,7 +517,8 @@ async def run_sql(
             row_limit_note says so.
 
     Returns:
-        JSON with query results, columns, and execution time. truncated is true when the
+        JSON with query results, columns, and execution time. When two columns have the
+        same name, the next one gets a number (count, count_2). truncated is true when the
         query had more rows than row_limit, which were not read; executed_sql is the SQL
         that ran, when nlp2sql added a LIMIT to it (also on an error).
 

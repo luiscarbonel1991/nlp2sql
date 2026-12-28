@@ -14,11 +14,11 @@ class QueryResult:
     ``validation`` holds the checks behind ``is_valid`` (``errors``, ``warnings``,
     ``column_errors``, ...). ``rows`` and ``columns`` are set when the query was
     executed (``validate=True``) and succeeded: at most ``row_limit`` rows (1000 by
-    default), with the values returned by the database driver. They are ``None`` when
-    nothing was executed. ``truncated`` is True when the query returned more rows than
-    ``row_limit``: the rest were not read. ``row_limit`` is None when the query ran with
-    no cap (``max_rows=None``) or did not run. ``sql`` is the SQL the model wrote; the SQL
-    that ran, which can end in a LIMIT nlp2sql added, is
+    default), with the values returned by the database driver, and the keys of every row,
+    in order. They are ``None`` when nothing was executed. ``truncated`` is True when the
+    query returned more rows than ``row_limit``: the rest were not read. ``row_limit`` is
+    None when the query ran with no cap (``max_rows=None``) or did not run. ``sql`` is the
+    SQL the model wrote; the SQL that ran, which can end in a LIMIT nlp2sql added, is
     ``metadata["execution_validation"]["result"]["executed_sql"]``.
     """
 
