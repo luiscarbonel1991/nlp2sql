@@ -576,9 +576,19 @@ in a language other than English, do not say that the limit stopped the query, a
 another user says the same, so the PostgreSQL and Redshift repositories take a cancel that came
 at or after the limit for the timeout; one before the limit keeps its error. The Redshift
 wording comes from AWS's documentation of `statement_timeout` and has not been checked against
-a cluster. `ask()`,
-`generate_sql()` and the repositories' `execute_query()` take `timeout_seconds`; `nlp2sql query`
-and the MCP tools `run_sql` and `ask_database` always use 30 s. With `repair=True`, the
+a cluster.
+
+When the server neither answers nor stops the query, as when it or a pooler goes silent after
+the login, the client stops waiting 5 s after the limit and closes the connection: `Query
+execution failed: stopped waiting after 35 s, because the server did not finish its answer or
+stop the query at the 30 s statement timeout. The server, or a pooler or proxy in front of it,
+may have stopped answering. ...`. `repair=True` does not send it to the model, and sets
+`execution_validation["error_category"]` to `server_not_answering`. `timeout_seconds=0`
+sets no limit on PostgreSQL and Redshift, on the server or the client
+([Database Time Limits](CONFIGURATION.md#database-time-limits)).
+
+`ask()`, `generate_sql()` and the repositories' `execute_query()` take `timeout_seconds`;
+`nlp2sql query` and the MCP tools `run_sql` and `ask_database` always use 30 s. With `repair=True`, the
 timeouts of a question are repaired once: a query that times out after an earlier timeout was
 repaired is not sent back to the model (`execution_validation["decision"]` is
 `timeout_repair_limit_reached`), while other errors keep the `NLP2SQL_RETRY_ATTEMPTS` repairs.

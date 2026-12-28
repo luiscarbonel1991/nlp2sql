@@ -262,7 +262,7 @@ After generation, the system can validate the SQL against business rules. This c
 If execution is enabled:
 
 - the query may be executed in readonly mode
-- execution failures can trigger repair; a timeout only once per question, and SQL that timed out is not run again
+- execution failures can trigger repair; a timeout only once per question, SQL that timed out is not run again, and a server that stopped answering is not repaired
 - semantic failures can also trigger repair
 
 This is how the library supports `generate_only`, `generate_and_validate`, and `generate_validate_repair`.

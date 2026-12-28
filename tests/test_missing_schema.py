@@ -19,6 +19,7 @@ run the same cases against the servers.
 
 import json
 import pickle
+import socket
 import sys
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime
@@ -874,6 +875,11 @@ class FakeRedshiftConnection:
 
     def __init__(self) -> None:
         self.statements: list[str] = []
+        # Connected to nothing, for the client's limit to watch
+        self._socket = socket.socket()
+
+    def fileno(self) -> int:
+        return self._socket.fileno()
 
     def cursor(self, **kwargs: Any) -> "FakeRedshiftConnection":  # noqa: ANN401 - psycopg2's cursor_factory
         return self

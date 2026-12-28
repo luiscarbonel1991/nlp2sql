@@ -7,6 +7,7 @@ LLM here: tests/test_repair_after_timeout_against_postgres.py and
 tests/test_repair_after_timeout_against_mysql.py run real timeouts.
 """
 
+import socket
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -424,6 +425,11 @@ class FakePostgresConnection:
     def __init__(self, error: Exception, seconds: float = 0.0) -> None:
         self.error = error
         self.seconds = seconds
+        # Connected to nothing, for the client's limit to watch
+        self._socket = socket.socket()
+
+    def fileno(self) -> int:
+        return self._socket.fileno()
 
     def cursor(self, cursor_factory: object = None) -> "FakePostgresConnection":
         return self
@@ -434,7 +440,7 @@ class FakePostgresConnection:
             raise self.error
 
     def close(self) -> None:
-        return None
+        self._socket.close()
 
 
 @pytest.mark.parametrize(
@@ -578,26 +584,32 @@ class TestMySQLTimeouts:
         assert DefaultErrorClassifier().classify(str(raised.value), DatabaseType.MYSQL, "").category == "timeout"
 
     @pytest.mark.asyncio
-    async def test_the_clients_own_timeout_names_both_waits(self, failing_driver: FakeDriver) -> None:
-        failing_driver.error = FakeMySQLError(2013, "Lost connection to MySQL server during query (timed out)")
+    @pytest.mark.parametrize("words", ["timed out", "The read operation timed out"], ids=["plain", "tls"])
+    async def test_the_clients_own_timeout_names_both_waits(self, failing_driver: FakeDriver, words: str) -> None:
+        failing_driver.error = FakeMySQLError(2013, f"Lost connection to MySQL server during query ({words})")
 
         with pytest.raises(SchemaException) as raised:
             await MySQLRepository(MYSQL_URL).execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=7)
 
         assert str(raised.value).startswith(
-            "Query execution failed: stopped waiting after 12 s, because the server did not stop the query at the "
-            "7 s statement timeout: (2013, "
+            "Query execution failed: stopped waiting after 12 s, because the server did not finish its answer or stop "
+            "the query at the 7 s statement timeout: (2013, "
         )
-        assert DefaultErrorClassifier().classify(str(raised.value), DatabaseType.MYSQL, "").category == "timeout"
+        # Not a timeout of the SQL, which would be repaired (#189)
+        info = DefaultErrorClassifier().classify(str(raised.value), DatabaseType.MYSQL, "")
+        assert (info.category, info.retryable) == ("server_not_answering", False)
 
     @pytest.mark.asyncio
-    async def test_a_lost_connection_is_not_called_a_timeout(self, failing_driver: FakeDriver) -> None:
-        failing_driver.error = FakeMySQLError(2013, "Lost connection to MySQL server during query")
+    @pytest.mark.parametrize("words", ["", " ([Errno 110] Connection timed out)"], ids=["closed", "by-the-system"])
+    async def test_a_lost_connection_is_not_called_a_timeout(self, failing_driver: FakeDriver, words: str) -> None:
+        failing_driver.error = FakeMySQLError(2013, f"Lost connection to MySQL server during query{words}")
 
         with pytest.raises(SchemaException) as raised:
             await MySQLRepository(MYSQL_URL).execute_query("SELECT COUNT(*) FROM orders", timeout_seconds=7)
 
-        assert str(raised.value) == "Query execution failed: (2013, 'Lost connection to MySQL server during query')"
+        assert str(raised.value) == (
+            f"Query execution failed: (2013, 'Lost connection to MySQL server during query{words}')"
+        )
 
 
 # ── Timeouts are classified as timeouts ──────────────────────────────
@@ -607,16 +619,12 @@ TIMEOUT_TEXTS = {
     "postgres": "Query execution failed: canceling statement due to statement timeout",
     "mysql": "Query execution was interrupted, maximum statement execution time exceeded",
     "mariadb": "Query execution was interrupted (max_statement_time exceeded)",
-    "pymysql-read-timeout": "(2013, 'Lost connection to MySQL server during query (timed out)')",
     "repository-postgres": PG_TIMEOUT,
     "repository-mysql": statement_timeout_error(
         30, "(3024, 'Query execution was interrupted, maximum statement execution time exceeded')"
     ),
     "repository-mariadb": statement_timeout_error(
         30, "(1969, 'Query execution was interrupted (max_statement_time exceeded)')"
-    ),
-    "repository-client": client_timeout_error(
-        30, 35, "(2013, 'Lost connection to MySQL server during query (timed out)')"
     ),
 }
 

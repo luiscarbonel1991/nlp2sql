@@ -284,6 +284,9 @@ class _OneConnection:
     def cursor(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - psycopg2's cursor
         return self.conn.cursor(*args, **kwargs)
 
+    def fileno(self) -> int:
+        return self.conn.fileno()
+
     def close(self) -> None:
         getattr(self.conn, self.ending)()
 

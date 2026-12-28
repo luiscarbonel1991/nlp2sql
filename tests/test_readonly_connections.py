@@ -4,6 +4,8 @@ Redshift cannot run in CI, so this checks the connection both repositories reque
 PostgreSQL side is also tested against the docker database (test_readonly_execution_against_postgres.py).
 """
 
+import socket
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 
 import psycopg2
@@ -19,13 +21,16 @@ REPOSITORIES = [
 
 
 @pytest.fixture
-def connection(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+def connection(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
     conn = MagicMock()
     conn.cursor.return_value.fetchall.return_value = [(1,)]
     conn.cursor.return_value.fetchmany.return_value = [(1,)]
     conn.cursor.return_value.description = [("id",)]
     monkeypatch.setattr(psycopg2, "connect", MagicMock(return_value=conn))
-    return conn
+    # Connected to nothing, for the client's limit to watch
+    with socket.socket() as unconnected:
+        conn.fileno.return_value = unconnected.fileno()
+        yield conn
 
 
 @pytest.mark.parametrize("repository_class, url", REPOSITORIES)

@@ -7,13 +7,35 @@ that nlp2sql sets no limit, and passes none to the driver.
 from __future__ import annotations
 
 import os
-from typing import Any
+import re
+from typing import Any, NamedTuple
 
 from ..config.settings import settings
 from ..core.statement_timeout import check_timeout_seconds
 
 # PostgreSQL's statement_timeout is a 32-bit number of milliseconds, about 24.8 days
 _POSTGRES_MAX_MILLISECONDS = 2_147_483_647
+
+# Seconds the client waits beyond the server's own limit before it gives the connection up:
+# the error of a server that is alive, which says more, has time to arrive. A server may also
+# be alive and not stop: MySQL's max_execution_time does not interrupt every statement
+CLIENT_TIMEOUT_MARGIN_SECONDS = 5
+
+# A statement_timeout in libpq's options, as in "-c statement_timeout=5s", its value as
+# PostgreSQL reads it, and the seconds of each unit. Without one it is milliseconds
+_STATEMENT_TIMEOUT_OPTION = re.compile(r"statement[_-]timeout=(\S*)", re.IGNORECASE)
+_STATEMENT_TIMEOUT_VALUE = re.compile(r"(\d+(?:\.\d+)?)(us|ms|s|min|h|d)?")
+_UNIT_SECONDS = {"us": 1e-6, "ms": 1e-3, "s": 1, "min": 60, "h": 3600, "d": 86400}
+
+
+class SchemaLimit(NamedTuple):
+    """After how many ``seconds`` the server should stop a schema read, 0 for never, and whose limit it is."""
+
+    seconds: float
+    name: str
+
+
+NO_SCHEMA_LIMIT = SchemaLimit(0, "")
 
 
 def connect_timeout() -> int:
@@ -57,6 +79,31 @@ def libpq_schema_timeout(params: dict[str, Any]) -> int:
     seconds = schema_timeout()
     options = f"{params.get('options', '')} {os.environ.get('PGOPTIONS', '')}".lower().replace("-", "_")
     return 0 if "statement_timeout" in options else seconds
+
+
+def libpq_schema_limit(params: dict[str, Any]) -> SchemaLimit:
+    """The limit after which the client of a PostgreSQL or Redshift schema read expects an answer.
+
+    NLP2SQL_SCHEMA_TIMEOUT, or, when nlp2sql leaves the read the statement_timeout of the URL's
+    ``options`` or PGOPTIONS, that one. A value that cannot be read here counts as no limit, so
+    that the client never gives up a read the server would have let go on.
+    """
+    seconds = libpq_schema_timeout(params)
+    if seconds or not schema_timeout():
+        return SchemaLimit(seconds, "NLP2SQL_SCHEMA_TIMEOUT")
+    # libpq reads PGOPTIONS only without options in the URL. The server keeps the last value
+    values = _STATEMENT_TIMEOUT_OPTION.findall(params.get("options") or os.environ.get("PGOPTIONS", ""))
+    value = _STATEMENT_TIMEOUT_VALUE.fullmatch(values[-1]) if values else None
+    theirs = float(value[1]) * _UNIT_SECONDS[value[2] or "ms"] if value else 0.0
+    return SchemaLimit(int(theirs) if theirs.is_integer() else theirs, "the statement_timeout in the URL or PGOPTIONS")
+
+
+def client_timeout(server_seconds: float) -> float | None:
+    """How long the client waits for a statement that the server stops after ``server_seconds``.
+
+    None, no limit, when the server has none.
+    """
+    return server_seconds + CLIENT_TIMEOUT_MARGIN_SECONDS if server_seconds > 0 else None
 
 
 def libpq_schema_timeout_statement(timeout_seconds: int) -> str:

@@ -41,10 +41,17 @@ HOW_TO_CHANGE_THE_LIMIT = (
 # stopped, so what follows, the server's words, cannot make them another error: PostgreSQL
 # adds a CONTEXT line when the limit stops a query inside a function, such as
 # `SQL function "_pg_truetypmod" statement 1`, and the line can quote a statement
-_NAMES_THE_LIMIT = re.compile(
-    r"Query execution failed: (?:cancelled after \S+ s \(statement timeout\)"
-    r"|stopped waiting after \S+ s, because the server did not stop the query at the \S+ s statement timeout): "
+_NAMES_THE_LIMIT = re.compile(r"Query execution failed: cancelled after \S+ s \(statement timeout\): ")
+
+# How the errors of a server that did not answer by the client's limit, a few seconds after
+# its own, start when execute_query() raises them: it can initialize the repository too. The
+# words hold for a server that said nothing, for one whose rows were still arriving, and for a
+# statement that MySQL's max_execution_time does not stop
+_SAYS_NOT_ANSWERED = re.compile(
+    r"(?:Query execution|Database initialization) failed: stopped waiting after \S+ s, "
+    r"because the server did not finish its answer or stop the "
 )
+_MAY_BE_SILENT = "The server, or a pooler or proxy in front of it, may have stopped answering"
 
 
 def is_postgres_statement_timeout(
@@ -87,21 +94,28 @@ def statement_timeout_error(timeout_seconds: float, server_error: str) -> str:
 def names_the_limit(message: str) -> bool:
     """Whether ``message`` is a repository's error for a query the statement timeout stopped.
 
-    True for the errors of statement_timeout_error() and client_timeout_error(), whatever the
-    server's words in them hold.
+    True for the errors of statement_timeout_error(), whatever the server's words in them hold.
     """
     return _NAMES_THE_LIMIT.match(message) is not None
 
 
-def client_timeout_error(timeout_seconds: float, waited_seconds: float, client_error: str) -> str:
-    """The error of a query the server did not stop at the statement timeout, so the client stopped waiting.
+def says_not_answered(message: str) -> bool:
+    """Whether ``message`` is a repository's error for a query whose answer the client stopped waiting for."""
+    return _SAYS_NOT_ANSWERED.match(message) is not None
 
-    MySQL's max_execution_time does not interrupt every statement, so the MySQL repository
-    waits a few seconds more than the limit and then drops the connection.
+
+def client_timeout_error(timeout_seconds: float, waited_seconds: float, client_error: str = "") -> str:
+    """The error of a query the server neither answered nor stopped, so the client stopped waiting.
+
+    The repositories wait a few seconds more than the statement timeout and then drop the
+    connection (#189). ``client_error`` is the driver's words, when they say what happened:
+    psycopg2's say that the server closed the connection.
     """
+    words = f": {client_error.strip()}" if client_error else ""
     return (
-        f"Query execution failed: stopped waiting after {waited_seconds} s, because the server did not stop "
-        f"the query at the {timeout_seconds} s statement timeout: {client_error.strip()}. {HOW_TO_CHANGE_THE_LIMIT}"
+        f"Query execution failed: stopped waiting after {waited_seconds} s, because the server did not finish its "
+        f"answer or stop the query at the {timeout_seconds} s statement timeout{words}. {_MAY_BE_SILENT}. "
+        f"{HOW_TO_CHANGE_THE_LIMIT}"
     )
 
 
@@ -136,8 +150,8 @@ def schema_timeout_error(timeout_seconds: int, server_error: str, *, waited_seco
     """The error of a schema read that NLP2SQL_SCHEMA_TIMEOUT, set by nlp2sql, stopped.
 
     ``reading the schema stopped after 60 s (NLP2SQL_SCHEMA_TIMEOUT): canceling statement due
-    to statement timeout. Another session may hold a lock ...``. With ``waited_seconds`` the
-    client stopped waiting, that long, for a server that did not stop the read at the limit.
+    to statement timeout. Another session may hold a lock ...``. With ``waited_seconds`` a
+    later limit of the server stopped the read, that long after it started.
     It does not start like the errors of execute_query()'s timeout: names_the_limit() is
     False for it, so a schema read is never repaired as a query.
     """
@@ -149,6 +163,24 @@ def schema_timeout_error(timeout_seconds: int, server_error: str, *, waited_seco
             f"at the {timeout_seconds} s of NLP2SQL_SCHEMA_TIMEOUT"
         )
     return f"{stopped}: {server_error.strip()}. {_SCHEMA_TIMEOUT_ADVICE}"
+
+
+def schema_not_answered_error(limit_seconds: float, limit: str, waited_seconds: float, client_error: str = "") -> str:
+    """The error of a schema read the server neither answered nor stopped, so the client stopped waiting (#189).
+
+    ``limit`` names the server's limit, ``limit_seconds``, which is NLP2SQL_SCHEMA_TIMEOUT or a
+    statement_timeout of the user's.
+    """
+    words = f": {client_error.strip()}" if client_error else ""
+    advice = (
+        "; if the catalog is only slow to read, set NLP2SQL_SCHEMA_TIMEOUT to more seconds, or to 0 for no limit"
+        if limit == "NLP2SQL_SCHEMA_TIMEOUT"
+        else ""
+    )
+    return (
+        f"stopped waiting after {waited_seconds} s, because the server did not finish its answer or stop the "
+        f"statement at the {limit_seconds} s of {limit}{words}. {_MAY_BE_SILENT}{advice}."
+    )
 
 
 def schema_limit_error(limit: str, server_error: str) -> str:

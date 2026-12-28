@@ -6,7 +6,7 @@ import re
 
 from ..core.entities import DatabaseType, ExecutionErrorInfo
 from ..core.sql_safety import has_write_keyword
-from ..core.statement_timeout import names_the_limit
+from ..core.statement_timeout import names_the_limit, says_not_answered
 from ..ports.error_classifier import ErrorClassifierPort
 
 # PyMySQL writes an error as "(1054, \"Unknown column ...\")". The number says what failed;
@@ -28,14 +28,16 @@ _TIMEOUT_HINTS = [
 ]
 
 # How a timeout reads without a MySQL error number or a repository's words for it:
-# PostgreSQL's "canceling statement due to statement timeout", the texts of MySQL and
-# MariaDB, and PyMySQL's when its read_timeout passes
+# PostgreSQL's "canceling statement due to statement timeout", and the texts of MySQL and
+# MariaDB
 _TIMEOUT_TEXTS = (
     "timeout",
     "maximum statement execution time exceeded",
     "max_statement_time exceeded",
-    "during query (timed out)",
 )
+
+# What PyMySQL says when its read_timeout passes, without and with TLS
+_NOT_ANSWERED_TEXTS = ("during query (timed out)", "during query (the read operation timed out)")
 
 # code -> (category, retryable, hints)
 _MYSQL_ERRORS: dict[int, tuple[str, bool, list[str]]] = {
@@ -129,6 +131,8 @@ class DefaultErrorClassifier(ErrorClassifierPort):
                     "Choose accessible tables and columns only when the schema/context indicates they are available."
                 ],
             )
+        if any(text in lowered for text in _NOT_ANSWERED_TEXTS):
+            return self._not_answered(error_message)
         # Checked last: an error that quotes the query, such as `column "timeout" does not
         # exist`, can hold these words. The server's text of a timeout, without a repository's
         # words before it, holds none of the words above unless it has a CONTEXT line
@@ -148,9 +152,11 @@ class DefaultErrorClassifier(ErrorClassifierPort):
         """An error that the words below must not decide, or None.
 
         A write that nlp2sql refused, a MySQL error by its number, and a query that the limit
-        stopped, by a repository's own words for it: the server's words that follow them can
-        hold "function", "column" or a quoted statement.
+        stopped or that got no answer, by a repository's own words for it: the server's words
+        that follow them can hold "function", "column" or a quoted statement.
         """
+        if says_not_answered(error_message):
+            return cls._not_answered(error_message)
         known = cls._refused_write(error_message, database_type, sql)
         if known is None and database_type == DatabaseType.MYSQL:
             known = cls._classify_mysql(error_message)
@@ -165,6 +171,16 @@ class DefaultErrorClassifier(ErrorClassifierPort):
             message=error_message,
             retryable=True,
             hints=list(_TIMEOUT_HINTS),
+        )
+
+    @staticmethod
+    def _not_answered(error_message: str) -> ExecutionErrorInfo:
+        """The server went silent. The SQL is not the cause, so another one would wait as long."""
+        return ExecutionErrorInfo(
+            category="server_not_answering",
+            message=error_message,
+            retryable=False,
+            hints=["The database did not answer: check the server and the network, then ask again."],
         )
 
     @staticmethod
