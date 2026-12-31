@@ -10,7 +10,6 @@ name 0.2.4 gave it, so nobody pays a rebuild.
 """
 
 import hashlib
-import pickle
 import re
 import shutil
 from pathlib import Path
@@ -31,6 +30,7 @@ from nlp2sql.schema.example_store import ExampleStore
 from nlp2sql.schema.filters import schema_filters_key
 from nlp2sql.schema.manager import SchemaManager, tables_refresh_due
 from nlp2sql.services.query_service import QueryGenerationService
+from nlp2sql.utils.cache_files import read_json
 from nlp2sql.utils.storage import index_directory_name
 
 URL = "postgresql://analyst:s3cret@db.example.com:5432/shop"
@@ -476,7 +476,7 @@ async def test_the_refresh_is_recorded_where_tables_refresh_due_looks(embeddings
     filtered_index = filtered.embedding_manager.index_path
     assert filtered_index != embeddings_dir / _legacy_name()
     assert not (filtered_index / "refresh_state.json").exists()
-    assert "last_refresh" not in pickle.loads((filtered_index / "schema_metadata.pkl").read_bytes())  # noqa: S301
+    assert "last_refresh" not in read_json(filtered_index / "schema_metadata.json")
 
 
 # ── nlp2sql cache finds the indexes of every set of filters ────────────────
@@ -488,7 +488,7 @@ def test_cache_commands_find_the_indexes_built_with_filters(embeddings_dir: Path
     for directory in (embeddings_dir / _legacy_name(), filtered_index, other_database):
         directory.mkdir(parents=True)
         (directory / "schema_index.faiss").write_bytes(b"x")
-        (directory / "schema_metadata.pkl").write_bytes(b"x")
+        (directory / "schema_metadata.json").write_bytes(b"x")
 
     found = find_cache_files(URL)
     assert sorted(path.name for path in found.schema_indexes) == sorted([_legacy_name(), filtered_index.name])

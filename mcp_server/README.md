@@ -71,7 +71,7 @@ Add to your configuration file:
 }
 ```
 
-**Note:** set `NLP2SQL_EMBEDDINGS_DIR` to a writable directory, so the schema indexes are kept between restarts. Without it the server writes to `./embeddings`, and to `/tmp/nlp2sql_embeddings` when the directory a client starts it in is read-only, as with Claude Desktop.
+**Note:** set `NLP2SQL_EMBEDDINGS_DIR` to a writable directory, so the schema indexes are kept between restarts. Without it the server writes to `./embeddings`, and to `/tmp/nlp2sql_embeddings` when the directory a client starts it in is read-only, as with Claude Desktop (or to `~/.cache/nlp2sql/embeddings` when the one in `/tmp` is not this user's alone).
 
 `NLP2SQL_MAX_ROWS` in `env` sets the largest `limit` the tools accept: 1000 by default, `all` for no maximum ([Row Limits](#row-limits)).
 

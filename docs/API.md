@@ -809,8 +809,9 @@ provider, SDK not installed), and the command exits 1.
 
 Inspect or clear the caches nlp2sql keeps on disk: schema indexes and table caches under
 `NLP2SQL_EMBEDDINGS_DIR` (default `./embeddings`), example indexes under
-`NLP2SQL_EXAMPLES_DIR` (default `./examples_index`), with a `/tmp` fallback when the
-working directory is read-only.
+`NLP2SQL_EXAMPLES_DIR` (default `./examples_index`), with a fallback when the working
+directory is read-only (see [Practical Notes](CONFIGURATION.md#practical-notes)). The files
+of older versions are included.
 
 ```bash
 nlp2sql cache info

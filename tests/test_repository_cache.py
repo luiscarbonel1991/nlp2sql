@@ -4,7 +4,6 @@ Tests the hybrid bulk query + disk cache approach implemented in
 PostgreSQLRepository and RedshiftRepository.
 """
 
-import pickle
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,6 +16,7 @@ from nlp2sql.adapters.postgres_repository import (
     PostgreSQLRepository,
 )
 from nlp2sql.ports.schema_repository import TableInfo
+from nlp2sql.utils.cache_files import to_json
 
 
 class TestPostgreSQLCacheDirectory:
@@ -52,7 +52,7 @@ class TestPostgreSQLCacheDirectory:
             repo = PostgreSQLRepository("postgresql://user:pass@localhost/db")
             cache_path = repo._get_tables_cache_path("public")
 
-            assert cache_path.name == "tables_cache_public.pkl"
+            assert cache_path.name == "tables_cache_public.json"
 
 
 class TestCacheValidation:
@@ -78,8 +78,7 @@ class TestCacheValidation:
                 "schema_name": "public",
                 "tables": [],
             }
-            with open(cache_path, "wb") as f:
-                pickle.dump(cache_data, f)
+            cache_path.write_bytes(to_json(cache_data))
 
             assert repo._is_cache_valid("public") is False
 
@@ -98,8 +97,7 @@ class TestCacheValidation:
                 "schema_name": "public",
                 "tables": [],
             }
-            with open(cache_path, "wb") as f:
-                pickle.dump(cache_data, f)
+            cache_path.write_bytes(to_json(cache_data))
 
             assert repo._is_cache_valid("public") is False
 
@@ -117,8 +115,7 @@ class TestCacheValidation:
                 "schema_name": "other_schema",  # Wrong schema
                 "tables": [],
             }
-            with open(cache_path, "wb") as f:
-                pickle.dump(cache_data, f)
+            cache_path.write_bytes(to_json(cache_data))
 
             assert repo._is_cache_valid("public") is False
 
@@ -135,11 +132,11 @@ class TestCacheValidation:
                 "created_at": datetime.now(),
                 "schema_name": "public",
                 "tables": [
-                    TableInfo(name="users", schema="public", columns=[], primary_keys=[], foreign_keys=[], indexes=[])
+                    {"name": "users", "schema": "public", "columns": []}
+                    | {"primary_keys": [], "foreign_keys": [], "indexes": []}
                 ],
             }
-            with open(cache_path, "wb") as f:
-                pickle.dump(cache_data, f)
+            cache_path.write_bytes(to_json(cache_data))
 
             assert repo._is_cache_valid("public") is True
 
@@ -182,7 +179,7 @@ class TestCacheOperations:
             # Load from cache
             loaded_tables = repo._load_tables_from_cache("public")
 
-            assert loaded_tables is not None
+            assert loaded_tables == tables
             assert len(loaded_tables) == 2
             assert loaded_tables[0].name == "users"
             assert loaded_tables[1].name == "orders"
@@ -209,16 +206,18 @@ class TestClearCache:
 
             # Create some cache files
             cache_dir = repo._get_cache_dir()
-            (cache_dir / "tables_cache_public.pkl").touch()
-            (cache_dir / "tables_cache_analytics.pkl").touch()
+            (cache_dir / "tables_cache_public.json").touch()
+            (cache_dir / "tables_cache_analytics.json").touch()
+            (cache_dir / "tables_cache_public.pkl").touch()  # written by 0.2.6 or earlier
             (cache_dir / "other_file.txt").touch()
 
             # Clear cache
             repo.clear_cache()
 
             # Cache files should be gone, other files remain
+            assert not (cache_dir / "tables_cache_public.json").exists()
+            assert not (cache_dir / "tables_cache_analytics.json").exists()
             assert not (cache_dir / "tables_cache_public.pkl").exists()
-            assert not (cache_dir / "tables_cache_analytics.pkl").exists()
             assert (cache_dir / "other_file.txt").exists()
 
     def test_clear_cache_handles_empty_dir(self, tmp_path: Path):

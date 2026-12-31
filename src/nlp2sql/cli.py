@@ -41,6 +41,7 @@ from .utils.artifact_loader import (
     load_examples_payload,
     load_semantic_context,
 )
+from .utils.cache_files import read_json
 from .utils.redaction import mask_database_url
 from .utils.storage import (
     EMBEDDINGS_LOCATION,
@@ -1505,16 +1506,30 @@ def cache():
 
 
 # The schema index, the record of the last refresh of the tables, and the temporary files
-# a save interrupted by a crash leaves (see replace_files())
+# a save interrupted by a crash leaves (see replace_files()). The .pkl files are those of
+# 0.2.6 and earlier
 SCHEMA_INDEX_FILES = (
     "schema_index.faiss",
+    "schema_metadata.json",
     "schema_metadata.pkl",
     "refresh_state.json",
     "schema_index.faiss.tmp",
+    "schema_metadata.json.tmp",
     "schema_metadata.pkl.tmp",
     "refresh_state.json.tmp",
 )
-EXAMPLE_INDEX_FILES = ("examples_index.faiss", "examples_metadata.pkl")
+EXAMPLE_INDEX_FILES = (
+    "examples_index.faiss",
+    "examples_metadata.json",
+    "examples_metadata.pkl",
+    "examples_index.faiss.tmp",
+    "examples_metadata.json.tmp",
+    # Those that could not be used, kept by the save that took their place
+    "examples_index.faiss.damaged",
+    "examples_metadata.json.damaged",
+    "examples_metadata.pkl.damaged",
+)
+TABLES_CACHE_SUFFIXES = (".json", ".pkl")
 
 
 @dataclass
@@ -1568,10 +1583,19 @@ def find_cache_files(database_url: Optional[str] = None, schema: str = "public")
         schema_names = _cached_schema_names(database_url, schema)
         index_names = [index_directory_name(database_url, name) for name in schema_names]
         tables_dir = tables_cache_directory_name(database_url)
-        tables_caches = [base / tables_dir / f"tables_cache_{schema_names[0]}.pkl" for base in embedding_bases]
+        tables_caches = [
+            base / tables_dir / f"tables_cache_{schema_names[0]}{suffix}"
+            for base in embedding_bases
+            for suffix in TABLES_CACHE_SUFFIXES
+        ]
         tables_caches = [path for path in tables_caches if path.is_file()]
     else:
-        tables_caches = sorted(path for base in embedding_bases for path in base.glob("*/tables_cache_*.pkl"))
+        tables_caches = sorted(
+            path
+            for base in embedding_bases
+            for suffix in TABLES_CACHE_SUFFIXES
+            for path in base.glob(f"*/tables_cache_*{suffix}")
+        )
 
     return CacheFiles(
         bases=embedding_bases + example_bases,
@@ -1593,20 +1617,19 @@ def _echo_index_directories(title: str, directories: list[Path], file_names: tup
 
 
 def _echo_tables_caches(paths: list[Path]) -> None:
-    import pickle
-
     click.echo(f"\nTable caches: {len(paths) or 'none found'}")
     for path in paths:
+        if path.suffix == ".pkl":
+            click.echo(f"   {path.resolve()}: written by nlp2sql 0.2.6 or earlier, no longer read ({_size_of([path])})")
+            continue
         try:
-            with open(path, "rb") as f:
-                cache_data = pickle.load(f)
+            cache_data = read_json(path)
+            created_at = cache_data.get("created_at")
+            age = f", age: {(datetime.now() - created_at).total_seconds() / 3600:.1f}h" if created_at else ""
+            tables = cache_data.get("table_count", 0)
+            click.echo(f"   {path.resolve()}: {tables} tables (schema: {cache_data.get('schema_name', '?')}{age})")
         except Exception as e:
             click.echo(f"   {path.resolve()}: [ERROR] {e}")
-            continue
-        created_at = cache_data.get("created_at")
-        age = f", age: {(datetime.now() - created_at).total_seconds() / 3600:.1f}h" if created_at else ""
-        tables = cache_data.get("table_count", 0)
-        click.echo(f"   {path.resolve()}: {tables} tables (schema: {cache_data.get('schema_name', '?')}{age})")
 
 
 def _delete_files(paths: list[Path], keep_directories: list[Path]) -> list[Path]:
@@ -1692,7 +1715,7 @@ def cache_info(database_url: Optional[str], schema: str):
     if database_url:
         click.echo(f"Database: {mask_database_url(database_url)} (schema: {schema})")
     for env_var, *_ in (EMBEDDINGS_LOCATION, EXAMPLES_LOCATION):
-        click.echo(f"{env_var}: {os.getenv(env_var) or 'not set (./ or /tmp fallback)'}")
+        click.echo(f"{env_var}: {os.getenv(env_var) or 'not set (./, or its fallback)'}")
 
     _echo_index_directories("Schema indexes", found.schema_indexes, SCHEMA_INDEX_FILES)
     _echo_tables_caches(found.tables_caches)

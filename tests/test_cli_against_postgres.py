@@ -78,7 +78,7 @@ async def test_cache_commands_find_and_clear_what_connect_wrote(postgres_availab
     clear = CliRunner().invoke(cli, ["cache", "clear", "--all", "--database-url", postgres_available])
 
     assert info.exit_code == 0, info.output
-    for name in ("schema_index.faiss", "schema_metadata.pkl", "tables_cache_public.pkl", "examples_index.faiss"):
+    for name in ("schema_index.faiss", "schema_metadata.json", "tables_cache_public.json", "examples_metadata.json"):
         assert name in info.stdout, name
     assert clear.exit_code == 0, clear.output
     assert f"Cleared {len(written)} cache file(s)" in clear.stdout

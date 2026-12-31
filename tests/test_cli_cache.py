@@ -7,7 +7,6 @@ tests/test_cli_against_postgres.py and tests/test_cli_against_mysql_servers.py c
 commands on caches written by connect().
 """
 
-import pickle
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 
 from nlp2sql.cli import cli
+from nlp2sql.utils.cache_files import to_json
 from nlp2sql.utils.storage import index_directory_name, tables_cache_directory_name
 
 URL = "postgresql://analyst:s3cret@db.example.com:5432/warehouse"
@@ -31,7 +31,7 @@ def _write(path: Path, content: bytes = b"x" * 2048) -> Path:
 
 def _tables_cache(path: Path, table_count: int) -> Path:
     data = {"tables": [], "created_at": datetime.now(), "schema_name": "public", "table_count": table_count}
-    return _write(path, pickle.dumps(data))
+    return _write(path, to_json(data))
 
 
 @pytest.fixture
@@ -42,14 +42,14 @@ def caches(isolated_caches: Path) -> dict[str, Path]:
     example_index = examples / index_directory_name(URL, "public")
     return {
         "schema_index": _write(index / "schema_index.faiss"),
-        "schema_metadata": _write(index / "schema_metadata.pkl"),
+        "schema_metadata": _write(index / "schema_metadata.json"),
         "other_schema_index": _write(other_index / "schema_index.faiss"),
-        "tables": _tables_cache(embeddings / tables_cache_directory_name(URL) / "tables_cache_public.pkl", 9),
+        "tables": _tables_cache(embeddings / tables_cache_directory_name(URL) / "tables_cache_public.json", 9),
         "other_tables": _tables_cache(
-            embeddings / tables_cache_directory_name(OTHER_URL) / "tables_cache_public.pkl", 4
+            embeddings / tables_cache_directory_name(OTHER_URL) / "tables_cache_public.json", 4
         ),
         "example_index": _write(example_index / "examples_index.faiss"),
-        "example_metadata": _write(example_index / "examples_metadata.pkl"),
+        "example_metadata": _write(example_index / "examples_metadata.json"),
         "unrelated": _write(embeddings / "notes" / "README.txt"),
     }
 
@@ -113,6 +113,40 @@ def test_clear_all_never_touches_other_files(caches, isolated_caches):
     assert (isolated_caches / "embeddings").is_dir() and (isolated_caches / "examples").is_dir()
 
 
+def _old_caches(isolated_caches: Path) -> list[Path]:
+    """The files that 0.2.6 and earlier wrote for URL, and one that a crash in a save left."""
+    index = isolated_caches / "embeddings" / index_directory_name(URL, "public")
+    examples = isolated_caches / "examples" / index_directory_name(URL, "public")
+    tables = isolated_caches / "embeddings" / tables_cache_directory_name(URL)
+    names = [index / "schema_metadata.pkl", index / "schema_metadata.pkl.tmp", examples / "examples_metadata.pkl"]
+    return [_write(path) for path in [*names, tables / "tables_cache_public.pkl"]]
+
+
+@pytest.mark.parametrize("arguments", [[], ["--database-url", URL]], ids=["all", "one database"])
+def test_the_files_of_older_versions_are_listed_and_deleted(isolated_caches: Path, arguments: list[str]) -> None:
+    old = _old_caches(isolated_caches)
+
+    info = _run("info", *arguments)
+    clear = _run("clear", "--all", *arguments)
+
+    assert info.exit_code == 0, info.output
+    assert all(path.name in info.stdout for path in old)
+    assert "tables_cache_public.pkl: written by nlp2sql 0.2.6 or earlier, no longer read (2.0 KB)" in info.stdout
+    assert clear.exit_code == 0, clear.output
+    assert "Cleared 4 cache file(s)" in clear.stdout
+    assert not [path for path in isolated_caches.rglob("*") if path.is_file()]
+
+
+def test_info_goes_on_after_a_table_cache_it_cannot_read(caches: dict[str, Path]) -> None:
+    caches["tables"].write_bytes(b"[]")
+
+    result = _run("info")
+
+    assert result.exit_code == 0, result.output
+    assert "[ERROR]" in result.stdout
+    assert "4 tables (schema: public" in result.stdout
+
+
 def test_clear_needs_to_be_told_what(caches):
     assert _run("clear").exit_code == 1
 
@@ -145,7 +179,7 @@ class MySQLCaches:
     of_another_database: list[Path]
 
 
-def _mysql_caches(folder: Path, url: str, tables_file: str = "tables_cache_shop.pkl") -> MySQLCaches:
+def _mysql_caches(folder: Path, url: str, tables_file: str = "tables_cache_shop.json") -> MySQLCaches:
     embeddings, examples = folder / "embeddings", folder / "examples"
     tables = embeddings / tables_cache_directory_name(url)
     filters = {"include_tables": ["orders"]}
@@ -160,7 +194,7 @@ def _mysql_caches(folder: Path, url: str, tables_file: str = "tables_cache_shop.
             _write(examples / index_directory_name(url, "public") / "examples_index.faiss"),
         ],
         of_another_database=[
-            _tables_cache(tables / "tables_cache_sales.pkl", 4),
+            _tables_cache(tables / "tables_cache_sales.json", 4),
             _write(embeddings / index_directory_name(url, "sales") / "schema_index.faiss"),
         ],
     )
@@ -214,7 +248,7 @@ def test_another_mysql_database_does_not_take_the_caches_of_the_url(isolated_cac
 
 def test_mysql_database_name_is_read_decoded_from_the_url(isolated_caches: Path) -> None:
     url = "mysql://analyst:s3cret@db.example.com/caf%C3%A9%20shop"
-    _mysql_caches(isolated_caches, url, tables_file="tables_cache_café shop.pkl")
+    _mysql_caches(isolated_caches, url, tables_file="tables_cache_café shop.json")
 
     result = _run("clear", "--tables", "--database-url", url)
 
@@ -253,7 +287,7 @@ def test_mysql_caches_are_found_without_the_driver(isolated_caches: Path, monkey
 
 def test_postgresql_schema_named_like_the_database_is_another_schema(isolated_caches: Path) -> None:
     embeddings = isolated_caches / "embeddings"
-    named = _tables_cache(embeddings / tables_cache_directory_name(URL) / "tables_cache_warehouse.pkl", 3)
+    named = _tables_cache(embeddings / tables_cache_directory_name(URL) / "tables_cache_warehouse.json", 3)
     index = _write(embeddings / index_directory_name(URL, "warehouse") / "schema_index.faiss")
 
     default = _run("clear", "--all", "--database-url", URL)

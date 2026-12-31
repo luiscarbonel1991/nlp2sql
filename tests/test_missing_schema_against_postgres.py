@@ -9,7 +9,6 @@ The provider here is tests/fakes/fake_openai.py, which records every request.
 """
 
 import json
-import pickle
 import uuid
 from collections.abc import Iterator
 from datetime import datetime
@@ -29,6 +28,7 @@ from nlp2sql import NLP2SQL, ProviderConfig, create_repository
 from nlp2sql.adapters.postgres_repository import SCHEMA_CACHE_VERSION, PostgreSQLRepository
 from nlp2sql.cli import cli
 from nlp2sql.exceptions import QueryGenerationException, SchemaException, SchemaNotFoundException
+from nlp2sql.utils.cache_files import to_json
 
 pytestmark = pytest.mark.integration
 
@@ -211,7 +211,7 @@ def test_an_empty_list_cached_by_an_older_release_does_not_hide_the_error(
         "table_count": 0,
         "version": SCHEMA_CACHE_VERSION,
     }
-    path.write_bytes(pickle.dumps(cache))
+    path.write_bytes(to_json(cache))
 
     # inspect reads the tables cache as it finds it: the empty list must not be read back
     result = CliRunner().invoke(
