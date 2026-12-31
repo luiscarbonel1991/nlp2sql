@@ -6,7 +6,7 @@ import numbers
 import re
 import string
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -41,27 +41,142 @@ DANGEROUS_SQL_PATTERNS = [
     r"\bLOCK\s+IN\s+SHARE\s+MODE\b",
 ]
 
-# Functions that run SQL on another connection or from a string the check cannot see
-# into, or that have effects outside the transaction. A quoted name ("pg_sleep") counts.
+# Functions of PostgreSQL and its own extensions that run SQL the check cannot see, or that
+# act outside the query, where neither a read-only session nor a rollback undoes it on every
+# version. One that only reads or computes stays out, and so does pg_notify(), which a
+# rollback cancels. A quoted name ("pg_sleep") counts.
 DANGEROUS_SQL_FUNCTIONS = [
+    # SQL on another connection
     "dblink",
     "dblink_exec",
     "dblink_send_query",
-    "pg_terminate_backend",
-    "pg_cancel_backend",
-    "pg_reload_conf",
-    "pg_read_file",
-    "pg_read_binary_file",
-    "lo_import",
-    "lo_export",
-    "set_config",
-    "setval",
-    "nextval",
-    "pg_sleep",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_open",
+    "dblink_fetch",
+    "dblink_close",
+    # SQL in a string, or a cursor named in one
     "query_to_xml",
     "query_to_xml_and_xmlschema",
     "query_to_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
     "ts_stat",
+    "ts_rewrite",
+    "crosstab",
+    "crosstab2",
+    "crosstab3",
+    "crosstab4",
+    "connectby",
+    "xpath_table",
+    # Processes and settings of the server
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "set_config",
+    "pg_log_backend_memory_contexts",
+    "autoprewarm_start_worker",
+    # Files and folders of the server
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_read_file_old",
+    "pg_stat_file",
+    "pg_ls_dir",
+    "pg_ls_archive_statusdir",
+    "pg_ls_logdir",
+    "pg_ls_logicalmapdir",
+    "pg_ls_logicalsnapdir",
+    "pg_ls_replslotdir",
+    "pg_ls_summariesdir",
+    "pg_ls_tmpdir",
+    "pg_ls_waldir",
+    "pg_file_read",
+    "pg_file_length",
+    "pg_file_write",
+    "pg_file_sync",
+    "pg_file_rename",
+    "pg_file_unlink",
+    "pg_logdir_ls",
+    "lo_import",
+    "lo_export",
+    "pg_rotate_logfile",
+    "pg_rotate_logfile_old",
+    "pg_logfile_rotate",
+    "autoprewarm_dump_now",
+    # Large objects: a read-only session refuses these since PostgreSQL 16 only
+    "lo_creat",
+    "lo_create",
+    "lo_from_bytea",
+    "lo_put",
+    "lo_truncate",
+    "lo_truncate64",
+    "lo_unlink",
+    "lowrite",
+    # Sequences, and waits
+    "setval",
+    "nextval",
+    "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
+    # Advisory locks
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_all",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+    # Write-ahead log, recovery and backups
+    "pg_logical_emit_message",
+    "pg_create_restore_point",
+    "pg_switch_wal",
+    "pg_log_standby_snapshot",
+    "pg_promote",
+    "pg_wal_replay_pause",
+    "pg_wal_replay_resume",
+    "pg_backup_start",
+    "pg_backup_stop",
+    "pg_start_backup",
+    "pg_stop_backup",
+    # Replication slots and origins
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot",
+    "pg_drop_replication_slot",
+    "pg_replication_slot_advance",
+    "pg_logical_slot_get_changes",
+    "pg_logical_slot_get_binary_changes",
+    "pg_sync_replication_slots",
+    "pg_replication_origin_create",
+    "pg_replication_origin_drop",
+    "pg_replication_origin_advance",
+    "pg_replication_origin_session_setup",
+    "pg_replication_origin_session_reset",
+    "pg_replication_origin_xact_setup",
+    "pg_replication_origin_xact_reset",
+    # Statistics resets
+    "pg_stat_reset",
+    "pg_stat_reset_shared",
+    "pg_stat_reset_slru",
+    "pg_stat_reset_single_table_counters",
+    "pg_stat_reset_single_function_counters",
+    "pg_stat_reset_replication_slot",
+    "pg_stat_reset_subscription_stats",
+    "pg_stat_reset_backend_stats",
+    "pg_stat_statements_reset",
+    # Upkeep of an index or a table, which a rollback keeps
+    "brin_summarize_new_values",
+    "brin_summarize_range",
+    "brin_desummarize_range",
+    "gin_clean_pending_list",
+    "heap_force_freeze",
+    "heap_force_kill",
+    "pg_truncate_visibility_map",
 ]
 
 # MySQL and MariaDB, on top of the lists above
@@ -123,8 +238,19 @@ _SET_OPERATIONS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
 # PostgreSQL's whitespace. Other Unicode spaces are identifier characters to it.
 _WHITESPACE = " \t\n\r\f\v"
 _LINE_END = re.compile(r"[\r\n]")
+# A NUL ends the text for some drivers and servers and not for others, and half a surrogate
+# pair is not a character: no server reads them the way Python does
+_NOT_TEXT = re.compile("[\0\ud800-\udfff]")
 _NUMBER = re.compile(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+# A number with a point and an exponent without digits: 1.e, 1.0e+ or .5E
+_EMPTY_EXPONENT = re.compile(r"(?:[0-9]+\.[0-9]*|\.[0-9]+)[eE](?![+-]?[0-9])")
+# The same after a number with a signed exponent: MySQL reads t.5e-1.e as t.5e - 1.e, and
+# t.5e-1e5.1e as t.5e - 1e5 .1e
+_EMPTY_EXPONENT_AFTER_A_SIGN = re.compile(
+    r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)[eE][+-][0-9]+(?:\.|\.?[eE][0-9]+\.[0-9]+)[eE](?![+-]?[0-9])"
+)
 _DIGITS = re.compile(r"[0-9]+")
+_DASHES_BEFORE_NON_ASCII = re.compile(r"--(?=[^\x00-\x7f])")
 _DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)?\$")
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
@@ -135,6 +261,9 @@ class _Dialect:
 
     patterns: tuple[str, ...]
     functions: frozenset[str]
+    whitespace: str = _WHITESPACE
+    # What ends a -- or # comment
+    line_end: re.Pattern[str] = _LINE_END
     # $tag$...$tag$ is a string literal. Where it is not, its content is code.
     dollar_quotes: bool = True
     # "..." can be a string with backslash escapes (MySQL) or a name (ANSI_QUOTES)
@@ -143,6 +272,13 @@ class _Dialect:
     hash_comments: bool = False
     # MySQL: -- starts a comment only before whitespace, so 5--1 is 5 - (-1)
     dash_comment_needs_space: bool = False
+    # Characters with no meaning outside literals and names, or one that depends on the
+    # server: MariaDB reads \N as NULL and, with sql_mode MSSQL, [a b] as a name
+    refused_symbols: str = ""
+    # Whether an exponent without digits is refused: MariaDB finds an error there, MySQL reads on
+    exponent_needs_digits: bool = False
+    # A name after a dot can be a function
+    calls_after_a_dot: bool = False
     # /*! ... */ and /*M! ... */ are run as code, /*+ ... */ can change session settings
     comments_that_run: tuple[str, ...] = ()
     # CHARACTER SET names an encoding (CAST(x AS CHAR CHARACTER SET utf8mb4)); it sets nothing
@@ -151,15 +287,25 @@ class _Dialect:
     insert_function: bool = False
 
 
-_POSTGRES = _Dialect(patterns=tuple(DANGEROUS_SQL_PATTERNS), functions=frozenset(DANGEROUS_SQL_FUNCTIONS))
+_POSTGRES = _Dialect(
+    patterns=tuple(DANGEROUS_SQL_PATTERNS),
+    functions=frozenset(DANGEROUS_SQL_FUNCTIONS),
+    calls_after_a_dot=True,
+)
 _MYSQL = _Dialect(
     patterns=(*DANGEROUS_SQL_PATTERNS, *MYSQL_DANGEROUS_SQL_PATTERNS),
     functions=frozenset(DANGEROUS_SQL_FUNCTIONS) | frozenset(MYSQL_DANGEROUS_SQL_FUNCTIONS),
+    # A no-break space is a space on a latin1 connection. On a utf8mb4 one it is part of a
+    # name, which nobody means outside quotes
+    whitespace=_WHITESPACE + "\u00a0",
+    line_end=re.compile("\n"),
     dollar_quotes=False,
     double_quoted_strings=True,
     backtick_names=True,
     hash_comments=True,
     dash_comment_needs_space=True,
+    refused_symbols="\\[",
+    exponent_needs_digits=True,
     comments_that_run=("/*!", "/*M!", "/*+"),
     character_set_clause=True,
     insert_function=True,
@@ -239,18 +385,27 @@ def _literal_end(sql: str, start: int, dialect: _Dialect) -> int | None:
 
 
 def _starts_line_comment(sql: str, start: int, dialect: _Dialect) -> bool:
+    """Whether a # or -- comment starts at ``start``.
+
+    MySQL wants whitespace, a control character or the end of the text after --. Which
+    characters outside ASCII are one depends on the connection's character set.
+    """
     if dialect.hash_comments and sql[start] == "#":
         return True
     if not sql.startswith("--", start):
         return False
     after = sql[start + 2 : start + 3]
-    return not dialect.dash_comment_needs_space or after == "" or after in _WHITESPACE or ord(after) < 32  # noqa: PLR2004
+    if not dialect.dash_comment_needs_space or after == "":
+        return True
+    if not after.isascii():
+        raise _UnreadableQueryError("-- must be followed by a space to start a comment")
+    return after in _WHITESPACE or not after.isprintable()
 
 
 def _comment_end(sql: str, start: int, dialect: _Dialect) -> int | None:
     """End of the line or /* */ comment at ``start``, or None if none starts there."""
     if _starts_line_comment(sql, start, dialect):
-        line_end = _LINE_END.search(sql, start)
+        line_end = dialect.line_end.search(sql, start)
         return line_end.start() if line_end else len(sql)
     if not sql.startswith("/*", start):
         return None
@@ -286,9 +441,31 @@ def _name_token(sql: str, start: int, dialect: _Dialect) -> _Token | None:
     return _Token("identifier", sql[start + 1 : end - 1].replace(quote * 2, quote), start, end)
 
 
-def _word_end(sql: str, start: int) -> int:
+def _follows_a_name(tokens: list[_Token], start: int) -> bool:
+    """Whether an unquoted name ends right before ``start``: MySQL reads t.1er as the column 1er of t.
+
+    Not after `t`, where it reads .1er as a number, nor after 0xFF or 0b1.
+    """
+    if not tokens or tokens[-1].kind != "word" or tokens[-1].end != start:
+        return False
+    if len(tokens) == 1 or tokens[-2].kind != "number" or tokens[-2].end != tokens[-1].start:
+        return True
+    # A number and a word that touch are a name, such as 2024_sales
+    return re.search(r"(?:^|[+-])0$", tokens[-2].text) is None or tokens[-1].text[0] not in "xXbB"
+
+
+def _number_end(sql: str, start: int, dialect: _Dialect, *, after_a_name: bool) -> int:
+    if dialect.exponent_needs_digits and (
+        _EMPTY_EXPONENT_AFTER_A_SIGN.match(sql, start) or (not after_a_name and _EMPTY_EXPONENT.match(sql, start))
+    ):
+        raise _UnreadableQueryError("A number has an exponent without digits")
+    # A number ends where a word starts: in "1INTO", INTO is a keyword
+    return _NUMBER.match(sql, start).end()
+
+
+def _word_end(sql: str, start: int, dialect: _Dialect) -> int:
     end = start + 1
-    while end < len(sql) and _is_word_char(sql[end]):
+    while end < len(sql) and _is_word_char(sql[end]) and sql[end] not in dialect.whitespace:
         end += 1
     # U&"d\0061ta" spells a name with escapes the check would have to decode
     if sql[start:end].upper() == "U" and sql.startswith('&"', end):
@@ -300,14 +477,16 @@ def _tokenize(sql: str, dialect: _Dialect = _POSTGRES) -> list[_Token]:
     """Split a query the way the server's lexer does, as far as the safety check needs.
 
     Raises:
-        _UnreadableQueryError: A literal, quoted name or comment is unterminated or could
-            be read differently by another server.
+        _UnreadableQueryError: A literal, quoted name or comment is unterminated, or the
+            text could be read differently by another server.
     """
+    if _NOT_TEXT.search(sql):
+        raise _UnreadableQueryError("Query has a NUL or half a surrogate pair")
     tokens: list[_Token] = []
     i = 0
     while i < len(sql):
         ch = sql[i]
-        if ch in _WHITESPACE:
+        if ch in dialect.whitespace:
             i += 1
             continue
         if (end := _comment_end(sql, i, dialect)) is not None:
@@ -317,12 +496,13 @@ def _tokenize(sql: str, dialect: _Dialect = _POSTGRES) -> list[_Token]:
         elif (name := _name_token(sql, i, dialect)) is not None:
             token = name
         elif _is_digit(ch) or (ch == "." and _is_digit(sql[i + 1 : i + 2])):
-            # A number ends where a word starts: in "1INTO", INTO is a keyword
-            end = _NUMBER.match(sql, i).end()
+            end = _number_end(sql, i, dialect, after_a_name=_follows_a_name(tokens, i))
             token = _Token("number", sql[i:end], i, end)
         elif _is_word_start(ch):
-            end = _word_end(sql, i)
+            end = _word_end(sql, i, dialect)
             token = _Token("word", sql[i:end], i, end)
+        elif ch in dialect.refused_symbols:
+            raise _UnreadableQueryError(f"{ch} is not allowed outside a string or a quoted name")
         else:
             token = _Token("symbol", ch, i, i + 1)
         tokens.append(token)
@@ -487,17 +667,21 @@ def has_write_keyword(sql: str, *, dialect: object = None) -> bool:
     ``drop.col``), or a word the query defines with AS, used again where no statement can
     start (``ORDER BY drop``). A statement can start first, after ``;`` or ``)``, at the
     start of a CTE (``AS (DELETE``) and after EXPLAIN, ANALYZE (or ANALYSE) or VERBOSE, so
-    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text the check
-    cannot read does not count. A write with none of these keywords, such as
-    ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
+    the second DELETE of ``SELECT 1 AS delete; DELETE FROM t`` counts. Text with a
+    literal, quoted name or comment whose end is not sure does not count. A write with none
+    of these keywords, such as ``SELECT ... INTO`` or MySQL's ``REPLACE INTO``, has none.
 
     Args:
         sql: The SQL query.
         dialect: The DatabaseType of the server, or its name, as in is_safe_query.
     """
     rules = _dialect_of(dialect)
+    # A query that is_safe_query refuses for one of these still shows its keywords. A -- right
+    # before a character that is not ASCII is refused too: here it starts a comment
+    readable = replace(rules, refused_symbols="", exponent_needs_digits=False)
+    text = _DASHES_BEFORE_NON_ASCII.sub("-- ", _NOT_TEXT.sub(" ", sql))
     try:
-        tokens = _tokenize(sql, rules)
+        tokens = _tokenize(text, readable)
     except _UnreadableQueryError:
         return False
     code = [token for token in tokens if token.kind != "comment"]
@@ -545,9 +729,9 @@ def is_safe_query(sql: str, *, dialect: object = None) -> tuple[bool, str]:
         if re.search(pattern, code_text, re.IGNORECASE):
             return False, "Query contains prohibited operation"
 
-    for current, following in pairwise(code):
-        is_call = current.kind in ("word", "identifier") and following.kind == "symbol" and following.text == "("
-        if is_call and current.text.lower() in rules.functions:
+    for previous, current, following in zip([None, *code], code, [*code[1:], None], strict=False):
+        is_call = _is_symbol(following, "(") or (rules.calls_after_a_dot and _is_symbol(previous, "."))
+        if is_call and current.kind in ("word", "identifier") and current.text.lower() in rules.functions:
             return False, f"Query calls prohibited function {current.text.lower()}()"
 
     # Check for multiple statements (SQL injection protection); a trailing ; is fine
@@ -623,35 +807,14 @@ def _body_in_parentheses(code: list[_Token], depths: list[int]) -> bool:
     )
 
 
-def _code_in_a_mysql_line_comment(sql: str, tokens: list[_Token]) -> bool:
-    """Whether code follows a # or -- comment on its line as MySQL reads lines.
-
-    The tokenizer ends a line comment at a carriage return or a line feed, as PostgreSQL
-    does. MySQL and MariaDB end it at a line feed only, so the code after a lone carriage
-    return is part of the comment there, and so is a LIMIT appended after that code.
-    """
-    # Where MySQL ends the last line comment
-    comment_end = -1
-    for token in tokens:
-        if token.kind != "comment":
-            if token.start < comment_end:
-                return True
-        elif not token.text.startswith("/*"):
-            line_feed = sql.find("\n", token.end)
-            comment_end = len(sql) if line_feed == -1 else line_feed
-    return False
-
-
 def _outer_code(sql: str, rules: _Dialect) -> tuple[list[_Token], list[int]] | None:
     """The code of ``sql`` and how many parentheses each token is inside.
 
-    None for EXPLAIN and when in doubt: text the check cannot read, parentheses that do not
-    match and, under MySQL rules, code after a lone carriage return that ends a comment.
+    None for EXPLAIN and when in doubt: text the check cannot read and parentheses that do
+    not match.
     """
     code = _code_of(sql, rules)
     if not code or _is_word(code[0], "EXPLAIN"):
-        return None
-    if rules is _MYSQL and _code_in_a_mysql_line_comment(sql, _tokenize(sql, rules)):
         return None
     depths = _depths(code)
     if depths is None:
@@ -686,9 +849,7 @@ def can_append_limit(sql: str, *, dialect: object = None) -> bool:
     False when the outer query (outside every parenthesis) has a LIMIT, FETCH or OFFSET,
     a row lock, MariaDB's FOR SYSTEM_TIME, Redshift's SELECT TOP or, under MySQL rules,
     PROCEDURE; for EXPLAIN; when the body is one query in parentheses, alone or before an
-    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; under MySQL rules, when code
-    follows a lone carriage return that ends a # or -- comment (MySQL reads that code as
-    part of the comment); and when the check
+    ORDER BY, and not part of a UNION, INTERSECT or EXCEPT; and when the check
     cannot read the query or its parentheses do not match. A LIMIT inside a CTE or a
     subquery, a literal, a quoted name or a comment does not count, and neither does a
     word after a dot (``t.offset``).

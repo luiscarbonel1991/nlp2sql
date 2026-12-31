@@ -31,12 +31,70 @@ def test_keywords_inside_literals_are_allowed(sql):
         "SELECT set_config('statement_timeout', '0', false)",
         "SELECT nextval('orders_id_seq')",
         "SELECT pg_sleep(600)",
+        "SELECT pg_sleep_for('10 minutes')",
+        "SELECT pg_sleep_until('tomorrow')",
+        # PostgreSQL's attribute notation: (value).name is name(value)
+        "SELECT (600::float8).pg_sleep",
+        'SELECT (600::float8) . /* s */ "pg_sleep"',
+        "SELECT s.pg_sleep FROM CAST(600 AS float8) AS s",
     ],
 )
 def test_side_effecting_functions_are_rejected(sql):
     is_safe, error = is_safe_query(sql)
     assert is_safe is False
     assert "prohibited function" in error
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "dblink_connect('dbname=prod')",
+        "pg_log_backend_memory_contexts(pid)",
+        "pg_ls_dir('.')",
+        "pg_stat_file('postgresql.conf')",
+        "pg_rotate_logfile()",
+        "lo_unlink(4242)",
+        "pg_advisory_lock(1)",
+        "pg_try_advisory_xact_lock(1, 2)",
+        "pg_logical_emit_message(false, 'a', 'b')",
+        "pg_switch_wal()",
+        "pg_backup_start('nightly')",
+        "pg_drop_replication_slot('standby')",
+        "pg_replication_origin_advance('a', '0/1')",
+        "pg_stat_reset()",
+        "gin_clean_pending_list('posts_body_idx')",
+    ],
+)
+def test_functions_that_act_outside_the_query_are_rejected(call: str) -> None:
+    assert is_safe_query(f"SELECT {call}") == (False, f"Query calls prohibited function {call.split('(')[0]}()")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "pg_size_pretty(pg_total_relation_size('orders'))",
+        "pg_get_viewdef('monthly_sales')",
+        "txid_current()",
+        "currval('orders_id_seq')",
+        "pg_current_wal_lsn()",
+        "random()",
+        "clock_timestamp()",
+        "lo_get(4242)",
+        # Sent at the COMMIT, and execute_query() ends with a ROLLBACK
+        "pg_notify('orders', 'read')",
+    ],
+)
+def test_functions_that_only_read_or_compute_are_allowed(call: str) -> None:
+    assert is_safe_query(f"SELECT {call}") == (True, "")
+
+
+@pytest.mark.parametrize("dialect", [None, DatabaseType.MYSQL])
+@pytest.mark.parametrize("character", ["\0", "\ud800", "\udca0", "\udfff"], ids=["nul", "first", "raw-byte", "last"])
+def test_text_with_a_character_no_server_reads_as_one_is_rejected(character: str, dialect: object) -> None:
+    is_safe, error = is_safe_query(f"SELECT 'a{character}b' AS a", dialect=dialect)
+
+    assert is_safe is False
+    assert "NUL or half a surrogate pair" in error
 
 
 def test_statement_hidden_after_a_literal_is_still_rejected():
@@ -74,6 +132,10 @@ def test_literals_and_comments_cannot_hide_code(sql, reason):
         "SELECT pg_sleep/**/(5)",
         "SELECT query_to_xml('select pg_read_file(''/etc/passwd'')', true, true, '')",
         "SELECT * FROM ts_stat('select to_tsvector(body) from posts')",
+        "SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')",
+        "SELECT * FROM crosstab('SELECT region, month, total FROM sales') AS t(region text, jan int, feb int)",
+        "SELECT * FROM connectby('staff', 'id', 'boss_id', '1', 3) AS t(id int, boss_id int, level int)",
+        "SELECT * FROM xpath_table('id', 'body', 'posts', '/a', 'true') AS t(id int, a text)",
     ],
 )
 def test_prohibited_functions_are_found_however_they_are_written(sql):
@@ -234,6 +296,8 @@ def test_statements_that_write_have_a_write_keyword(sql: str) -> None:
         ("SELECT id INTO copy FROM orders", None),
         # Unterminated: what is code and what is a literal cannot be told
         ("DELETE FROM orders WHERE note = 'open", None),
+        ("There is no column for the last update, so I can't answer", None),
+        ("--\u00faltimo update\nSELECT id FROM [orders]", DatabaseType.MYSQL),
         ("", None),
     ],
     ids=[
@@ -246,11 +310,47 @@ def test_statements_that_write_have_a_write_keyword(sql: str) -> None:
         "hash-comment-mysql",
         "select-into",
         "unreadable",
+        "words",
+        "comment-without-a-space-mysql",
         "empty",
     ],
 )
 def test_reads_and_unreadable_text_have_no_write_keyword(sql: str, dialect: object) -> None:
     assert has_write_keyword(sql, dialect=dialect) is False
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect"),
+    [
+        ("DELETE FROM orders WHERE note = 'a\0b'", None),
+        ("DELETE FROM orders WHERE note = '\ud83d'", None),
+        ("UPDATE [orders] SET status = 'done'", DatabaseType.MYSQL),
+        ("WITH old AS (SELECT [id] FROM [orders]) DELETE FROM orders", DatabaseType.MYSQL),
+        ("SELECT id FROM [orders]; DELETE FROM [orders]", DatabaseType.MYSQL),
+        (r"DELETE FROM order\_items WHERE id = 1", DatabaseType.MYSQL),
+        (r"\ DELETE FROM orders", DatabaseType.MYSQL),
+        ("SELECT 1.e; UPDATE orders SET discount = 1.e", DatabaseType.MYSQL),
+        ("--\u00e9limine\nDELETE FROM orders WHERE id < 10", DatabaseType.MYSQL),
+        ("DELETE FROM orders --\u00a0all of them", DatabaseType.MYSQL),
+        ("SELECT 5--1; DELETE FROM orders", DatabaseType.MYSQL),
+    ],
+    ids=[
+        "nul",
+        "half-a-surrogate-pair",
+        "bracket-mysql",
+        "after-a-cte-with-brackets-mysql",
+        "second-statement-mysql",
+        "backslash-mysql",
+        "after-a-backslash-mysql",
+        "empty-exponent-mysql",
+        "after-dashes-without-a-space-mysql",
+        "no-break-space-mysql",
+        "two-minus-signs-mysql",
+    ],
+)
+def test_a_write_in_a_text_that_servers_read_differently_has_a_write_keyword(sql: str, dialect: object) -> None:
+    assert is_safe_query(sql, dialect=dialect)[0] is False
+    assert has_write_keyword(sql, dialect=dialect) is True
 
 
 @pytest.mark.parametrize(

@@ -285,6 +285,17 @@ async def test_a_query_the_mysql_check_rejects_never_reaches_the_server(driver: 
     assert driver.statements == sent_before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("charset", ["sjis", "UJIS"])
+async def test_a_yen_sign_is_read_as_the_backslash_the_server_gets(driver: FakeDriver, charset: str) -> None:
+    sql = "SELECT '\u00a5' AS sign, 'a' AS note"
+
+    with pytest.raises(SecurityException, match="ambiguous"):
+        await MySQLRepository(f"{URL}?charset={charset}").execute_query(sql)
+
+    assert (await MySQLRepository(URL).execute_query(sql))["executed_sql"] == f"{sql} LIMIT 1001"
+
+
 def test_missing_driver_says_how_to_install_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "pymysql", None)
 

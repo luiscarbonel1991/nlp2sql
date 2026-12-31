@@ -1,4 +1,4 @@
-"""Read at most the row cap of a query, plus one row, on a psycopg2 connection (#160).
+"""Check and read a query on a psycopg2 connection: at most the row cap, plus one row (#160).
 
 Shared by the PostgreSQL and Redshift repositories.
 """
@@ -8,17 +8,52 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from psycopg2.extensions import encodings
+
 from ..core.result_columns import unique_column_names
 from ..core.row_limit import cut_rows
+from ..core.sql_safety import is_safe_query
+from ..exceptions import SecurityException
+from ..utils.logger import get_logger
 from ._client_limit import no_limit
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection, cursor
 
+logger = get_logger(__name__)
+
 # The name of the server-side cursor; each connection opens one
 CURSOR_NAME = "nlp2sql_rows"
 # PostgreSQL reads the count of FETCH FORWARD n as a 32-bit integer: 2147483648 is a syntax error
 POSTGRES_MAX_FETCH = 2_147_483_647
+
+
+def check_as_sent(conn: connection, sql: str) -> None:
+    """Check ``sql`` again when the encoding of ``conn`` sends a character as another one of ASCII.
+
+    EUC_JP and SHIFT_JIS_2004 do so with a yen sign. The encoding can come from the URL, the
+    environment, the role or the database, so only the open connection knows it; psycopg2
+    keeps it, so nothing is asked of the server.
+
+    Raises:
+        SecurityException: If the text that the server gets contains prohibited operations
+    """
+    codec = None if sql.isascii() else encodings.get(conn.encoding)
+    if codec is None:
+        return
+    sent = "".join(ch if ch.isascii() else _as_sent(ch, codec) for ch in sql)
+    if sent == sql:
+        return
+    is_safe, error_message = is_safe_query(sent)
+    if not is_safe:
+        logger.warning("Unsafe query rejected", sql=sql[:100], reason=error_message)
+        raise SecurityException(f"Query rejected: {error_message}")
+
+
+def _as_sent(ch: str, codec: str) -> str:
+    # "?" for a character that the encoding does not have: psycopg2 refuses to send it
+    sent = ch.encode(codec, "replace")
+    return sent.decode("ascii") if sent.isascii() else ch
 
 
 def read_rows(  # noqa: PLR0913 - max_fetch and restart_limit have defaults
